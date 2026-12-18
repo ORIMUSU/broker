@@ -23,6 +23,16 @@ export function buildActuateStatement(f){
   return Buffer.from(ACTUATE_MAGIC+canon(obj)+'\n','utf8');
 }
 export const statementSha=(bytes)=>sha256(Buffer.from(bytes));
+// batch approval: one owner signature over the list of cards it approves. Same namespace and principal as a single card; another MAGIC,
+// so a batch signature is never a card signature and the other way round. Each entry names the card's request id and the sha256 of that
+// card's exact statement bytes (which carry its nonce, target, body hash, bind and expiry).
+export const BATCH_MAGIC='IMMUNE-ACTUATE-BATCH-v1\n';
+export const BATCH_MAX=10;
+/** @returns {Buffer} */
+export function buildBatchStatement({op_kind,cards}){
+  const obj={v:1,kind:'actuate-batch',op_kind,cards:cards.map((c)=>({request_id:c.request_id,statement_sha256:c.statement_sha256}))};
+  return Buffer.from(BATCH_MAGIC+canon(obj)+'\n','utf8');
+}
 
 // owner approval + signature required. The Guard runs in the agent's process, so the Broker does not trust what that process
 // merely says. An actuate request is admitted only with ONE of:
@@ -72,7 +82,7 @@ export async function preCheckGuardProof(proof,{verifier,mode,now}){
 }
 /** operation kinds whose owner-signed statement must name the operation kind (op_kind). The Guard puts op_kind on every Broker card;
  *  for these kinds there is no older statement form to accept. */
-export const SIGNED_OP_REQUIRED=Object.freeze(new Set(['slack.post','resource.delete','authority.grant']));
+export const SIGNED_OP_REQUIRED=Object.freeze(new Set(['slack.post','resource.delete','authority.grant','git.push_commits','mcp.call','github.pr_create']));
 /** synchronous (no await between the Broker's single-use check and its mark). st = preCheckGuardProof(...).st */
 export function matchGuardProof(st,plan,op_kind){
   const files=st.preview?.files;

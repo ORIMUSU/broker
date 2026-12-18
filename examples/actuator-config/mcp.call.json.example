@@ -1,0 +1,35 @@
+{
+  "upstreams": {
+    "github": {
+      "command": "/usr/local/bin/github-mcp-server",
+      "args": [
+        "stdio"
+      ],
+      "env_allowlist": [
+        "PATH",
+        "HOME",
+        "LANG"
+      ],
+      "env_files": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "/var/lib/guard-broker/secrets/github-mcp.token"
+      }
+    }
+  },
+  "classes": {
+    "github/get_*": "ALLOW",
+    "github/search_*": "ALLOW",
+    "github/list_*": "LOGGED",
+    "github/create_issue": "APPROVE",
+    "github/create_pull_request": "APPROVE",
+    "github/delete_*": "DENY",
+    "*": "DENY"
+  },
+  "pins": {
+    "github": {
+      "get_file_contents": "<sha256 printed by guard pin mcp>",
+      "create_issue": "<sha256 printed by guard pin mcp>"
+    }
+  },
+  "receipts": {},
+  "call_timeout_ms": 10000
+}

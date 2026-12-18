@@ -6,8 +6,8 @@
 //   Authorization header at all -- a credential reached this host).
 // mode 'redirect': every request gets 301 to `redirectTo` (a different host:port) -- used to prove a redirect never carries the
 // credential to another host.
-// startFake() runs the server in a CHILD process (fork + IPC): the actuator's resolveTarget is synchronous (spawnSync), so an
-// in-process server could not answer while it blocks. The token reaches the child over the IPC channel only (not argv / env);
+// startFake() runs the server in a CHILD process (fork + IPC), so the server never shares an event loop with the code under test
+// (a synchronous step there could not stall it). The token reaches the child over the IPC channel only (not argv / env);
 // the child exits when the IPC channel closes (its parent died or stopped it).
 import {createServer} from 'node:https';
 import {spawn,spawnSync,fork} from 'node:child_process';

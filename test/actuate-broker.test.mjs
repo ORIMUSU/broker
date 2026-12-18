@@ -3,7 +3,7 @@
 // the test runs as that uid, so the same process plays agent and owner: the uid split itself is not measured here).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,writeFileSync,readFileSync,chmodSync,mkdirSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync,readFileSync,chmodSync,mkdirSync,existsSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {createConnection} from 'node:net';
 import {join} from 'node:path';
@@ -116,6 +116,14 @@ test('quit is an owner-only op (same gate as the other owner ops): the Broker ui
   const {cl,b}=await broker(['ok'],[D()]);
   const r=await cl.call({op:'quit'});assert.deepEqual([r.ok,r.bye],[true,true]);cl.close();
   const e=await b.exited;assert.equal(e.code,0);
+});
+test('quit stops the Broker within 2 s even while another connection stays open, and removes its socket file',async()=>{
+  const {cl,b,sock}=await broker(['ok'],[D()]);
+  const idle=createConnection(sock);idle.on('error',()=>{});await new Promise((ok)=>idle.once('connect',ok));
+  const t0=Date.now();const r=await cl.call({op:'quit'});assert.deepEqual([r.ok,r.bye],[true,true]);
+  const e=await Promise.race([b.exited,new Promise((ok)=>setTimeout(()=>ok('timeout'),2000))]);
+  assert.notEqual(e,'timeout','the Broker still ran 2 s after quit');assert.equal(e.code,0);assert.ok(Date.now()-t0<2000);
+  assert.equal(existsSync(sock),false,'socket file removed');idle.destroy();cl.close();
 });
 test('S3 guard_host_uids: Broker uid overlap, agents-table overlap, legacy guard_uids, and both keys refuse to start when enabled; disabled still starts',async()=>{
   const m=await startMock(base);kids.push(m.stop);

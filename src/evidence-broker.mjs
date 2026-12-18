@@ -12,6 +12,7 @@
 // The socket path is not a secret (it names no key); it comes from createGuard({evidenceBrokerSocket}) or the env below.
 import {Worker,MessageChannel,receiveMessageOnPort} from 'node:worker_threads';
 import {isAbsolute,normalize} from 'node:path';
+import {ACTUATE_CALL_TIMEOUT_MS} from './actuate-limits.mjs';
 
 export const BROKER_SOCKET_ENV='IMMUNE_GUARD_EVIDENCE_BROKER_SOCKET';
 export const DEFAULT_BROKER_TIMEOUT_MS=5000;
@@ -136,7 +137,7 @@ export function connectEvidenceBroker(sock,{timeoutMs=DEFAULT_BROKER_TIMEOUT_MS}
 // times on fast transport failures, never on a timeout. After that a failure latches this channel dead.
 export function openBrokerChannel(sock,{timeoutMs=DEFAULT_BROKER_TIMEOUT_MS,firstOp={op:'webhook_health'}}={}){
   if(typeof sock!=='string'||!sock||!isAbsolute(sock)||normalize(sock)!==sock)throw fail('EVIDENCE_BROKER_UNAVAILABLE');
-  const ms=Number.isInteger(timeoutMs)&&timeoutMs>0&&timeoutMs<=60000?timeoutMs:DEFAULT_BROKER_TIMEOUT_MS;
+  const ms=Number.isInteger(timeoutMs)&&timeoutMs>0&&timeoutMs<=ACTUATE_CALL_TIMEOUT_MS?timeoutMs:DEFAULT_BROKER_TIMEOUT_MS;   // up to the actuate call limit: an operation on a real network endpoint takes seconds per step
   const reconnects=[];let t,first;
   for(let attempt=0;;attempt++){
     t=transport(sock);let cause=null;

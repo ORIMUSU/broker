@@ -18,6 +18,8 @@
 //   journal more than ONE line ahead of the anchor             -> codes.behind (one line ahead = a crash between the line's fsync
 //                                                                 and the anchor rename; the anchor is then rewritten)
 // checkAnchor() is the same decision for a receiver (src/actuate-record-verify.mjs).
+// This per-line anchor file is Tier 1 of the anchor sinks (src/anchor/): createLocalAnchorSink reads and writes the same bytes; an
+// external (Tier 2) sink holds copies of the same body somewhere this process cannot rewrite (src/anchor/policy.mjs).
 import {lstatSync,openSync,fstatSync,writeSync,fsyncSync,readFileSync,existsSync,renameSync,closeSync,unlinkSync,constants as FS} from 'node:fs';
 import {dirname,basename,join} from 'node:path';
 import {randomBytes} from 'node:crypto';
@@ -47,10 +49,18 @@ export function checkAnchor(anchor,macs,stats,codes){
   if(n===anchor.seq){const {v,journal,seq,last_mac,...a}=anchor;if(canonLine(a)!==canonLine(stats??{}))return {ok:false,code:codes.diverged};}
   return {ok:true,rewrite:n===anchor.seq+1};
 }
+/** the anchor body of an open journal state (what the tail anchor file and every anchor sink hold, before the mac) */
+export function anchorBodyOf(st){return anchorBody(st);}
+/** the exact anchor file text for a body: canonical body + mac (the bytes every Tier 1 anchor file holds) */
+export function anchorTextOf(body,hmac,domain){return anchorText(body,hmac,domain);}
 function anchorBody(st){return {v:1,journal:basename(st.file),seq:st.seq,last_mac:st.prev,...(st.spec.anchorStats?st.spec.anchorStats(st):{})};}
 function writeAnchor(st,hmac){
-  const a=st.spec.anchor,file=anchorPathOf(st.file),dir=dirname(file);
-  const text=anchorText(anchorBody(st),hmac,a.domain);
+  const a=st.spec.anchor;
+  writeAnchorFile(anchorPathOf(st.file),anchorText(anchorBody(st),hmac,a.domain));
+}
+/** atomic replace of an anchor file with text: temp file in the same directory (O_EXCL|O_NOFOLLOW, 0600), fsync, rename, fsync the directory */
+export function writeAnchorFile(file,text){
+  const dir=dirname(file);
   const tmp=join(dir,'.'+basename(file)+'.tmp-'+process.pid+'-'+randomBytes(6).toString('hex'));
   let fd=null;
   try{fd=openSync(tmp,FS.O_WRONLY|FS.O_CREAT|FS.O_EXCL|FS.O_NOFOLLOW,0o600);writeSync(fd,text);fsyncSync(fd);closeSync(fd);fd=null;
@@ -59,12 +69,14 @@ function writeAnchor(st,hmac){
   catch(e){if(fd!==null)try{closeSync(fd);}catch{}try{unlinkSync(tmp);}catch{}throw e;}
 }
 /** read the anchor file: undefined = absent, null = present but not acceptable, else the body */
-function readAnchor(st,hmac){
-  const file=anchorPathOf(st.file);let l;try{l=lstatSync(file);}catch(e){return e&&e.code==='ENOENT'?undefined:null;}
+function readAnchor(st,hmac){return readAnchorFile(anchorPathOf(st.file),hmac,st.spec.anchor.domain);}
+/** read an anchor file directly (same rules as at open): undefined = absent, null = present but not acceptable, else the body */
+export function readAnchorFile(file,hmac,domain){
+  let l;try{l=lstatSync(file);}catch(e){return e&&e.code==='ENOENT'?undefined:null;}
   const uid=typeof process.getuid==='function'?process.getuid():null;
   if(l.isSymbolicLink()||!l.isFile()||(l.mode&0o077)||(uid!==null&&l.uid!==uid)||l.size>4096)return null;
   let text;try{text=readFileSync(file,'utf8');}catch{return null;}
-  return parseAnchor(text,hmac,st.spec.anchor.domain);
+  return parseAnchor(text,hmac,domain);
 }
 export function canonLine(o){return JSON.stringify(Object.keys(o).sort().reduce((a,k)=>(a[k]=o[k],a),{}));}
 /**
@@ -88,6 +100,7 @@ export function openJournal(file,hmac,spec){
       st.prev=mac;st.seq=rest.seq;macs.push(mac);spec.apply(st,rest);
     }
   }
+  st.macsAtOpen=macs;   // the chain as read at open (an external anchor is compared against it)
   // the tail anchor (stats compared BEFORE afterLoad, which only changes in-memory outcomes)
   let anchorAct=null;
   if(spec.anchor){

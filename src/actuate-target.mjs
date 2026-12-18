@@ -23,5 +23,16 @@ export function contentOf(meta,args){
   const v=a&&Object.prototype.hasOwnProperty.call(a,c)?a[c]:undefined;
   return typeof v==='string'?v:null;
 }
+/** the line the signed preview must contain for an actuator whose body is built by the Broker but names one argument verbatim
+ *  (meta.target_from.bound_arg, e.g. a commit id): "<arg>: <value>". undefined when it declares none; null = declared but unusable.
+ *  Checked before a network resolve, so a statement for another value is refused without being consumed. */
+export function boundLineOf(meta,args){
+  const f=meta&&meta.target_from;const b=f&&typeof f==='object'?f.bound_arg:undefined;
+  if(b===undefined)return undefined;
+  if(typeof b!=='string'||!ARG_RE.test(b))return null;
+  const a=args&&typeof args==='object'&&!Array.isArray(args)?args:null;
+  const v=a&&Object.prototype.hasOwnProperty.call(a,b)?a[b]:undefined;
+  return typeof v==='string'&&VAL_RE.test(v)?b+': '+v:null;
+}
 /** true when the actuator says its resolveTarget may use a credential or the network (then the statement is consumed first) */
 export const resolvesOverNetwork=(meta)=>!!(meta&&meta.resolve_network===true);

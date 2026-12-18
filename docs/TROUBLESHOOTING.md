@@ -67,7 +67,7 @@ GUARD_DEBUG=1 ./node_modules/.bin/guard init ./blocking --limited     # prints c
 ```
 **2.3 `guard --help` exits 2** — it prints usage; exit 2 is the "usage" code. **2.4 `guard doctor` / `status` show `UNRESOLVED`** — they report the most recent decision; after the README's `unresolved` example that is expected.
 
-**2.5 `sha256sum -c SHA256SUMS` in the git clone reports 4 `FAILED open or read`** — the file also lists the four release tarballs, which are not in the clone: `sha256sum -c --ignore-missing SHA256SUMS`. Verify a tarball you downloaded with the line in the README.
+**2.5 `sha256sum -c SHA256SUMS`** — `SHA256SUMS` lists every file of this repository and nothing else, so a plain `sha256sum -c SHA256SUMS` passes in a clone or an extracted source tarball (exit 0). If it reports `FAILED`, a file was changed after checkout; if it reports a missing file, the copy is incomplete. The SHA-256 of each Guard CLI release tarball is in `release-manifest.json` and in the README; check a downloaded tarball against that value. (`--ignore-missing` is only for checking a subset, and it hides missing files, so do not use it for a full check.)
 
 ## 3. Real setup (docs/DISCORD-QUICKSTART.md)
 

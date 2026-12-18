@@ -24,9 +24,9 @@ test('every registered actuator declares boolean reversible and widens_authority
     assert.equal(typeof m.reversible,'boolean',k);assert.equal(typeof m.widens_authority,'boolean',k);
     assert.deepEqual({reversible:m.reversible,widens_authority:m.widens_authority},{...AXES[k]},k);
     assert.deepEqual([...m.target_ns],[...TARGET_NS[k]],k);n++;}
-  assert.equal(n,12,'12 registered kinds');
+  assert.equal(n,15,'15 registered kinds');
   assert.deepEqual(Object.entries(AXES).filter(([,a])=>a.reversible).map(([k])=>k).sort(),['file.delete','file.move']);
-  assert.deepEqual(Object.entries(AXES).filter(([,a])=>a.widens_authority).map(([k])=>k),['authority.grant']);
+  assert.deepEqual(Object.entries(AXES).filter(([,a])=>a.widens_authority).map(([k])=>k),['authority.grant','mcp.call']);
   assert.ok(Object.isFrozen(AXES)&&Object.isFrozen(TARGET_NS)&&Object.values(AXES).every(Object.isFrozen));
   assert.deepEqual({...axesOf('no.such')},{reversible:false,widens_authority:true},'unknown kind: strictest');
 });

@@ -2,6 +2,7 @@
   "version": 1,
   "expose": [
     "git_push",
+    "git_push_commits",
     "mail_send",
     "discord_post",
     "http_request",
@@ -32,7 +33,21 @@
   "guard_wiring": {
     "s4_dir": "/opt/immune-guard",
     "s4_src_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-    "host_module": "/opt/immune-guard-host/guard-host.mjs",
-    "host_options": {}
+    "host_module": "/opt/immune-guard/src/mcp/prod-host.mjs",
+    "host_options": {
+      "profile": "strict",
+      "broker_socket": "/run/immune-guard/broker.sock",
+      "agent": "agent:main",
+      "delegations": {"git.push_commits": "0000000000000000000000000000000000000000000000000000000000000000"},
+      "charter_dir": "/etc/immune-guard/charter",
+      "charter_id": "main",
+      "signer": {
+        "allowed_signers": "/etc/immune-guard/allowed_signers",
+        "krl": "/etc/immune-guard/revoked.krl",
+        "deployment_profile": "/etc/immune-guard/signer-profile",
+        "sig_dir": "/var/lib/immune-guard-mcp/sig"
+      },
+      "labels": "/opt/immune-guard/config/labels.default.json"
+    }
   }
 }

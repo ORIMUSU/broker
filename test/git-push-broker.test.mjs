@@ -155,7 +155,7 @@ async function scenario({root=ROOT,helper=HELPER,traced=true,verifyRoot=ROOT}={}
   // the Guard side (test process): resolve once for the bind, then the owner signs the Guard approval statement (uses the fake: done
   // BEFORE each measured window)
   const stmt=(text,bind,extra={})=>guardStatement(fx.target.id,text,extra.exp,undefined,bind?{bind_sha256:bindSha256(bind)}:{});
-  const sign=(text,o={})=>{const rt=act.resolveTarget({request_id:RID(),op_kind:KIND,agent:'agent:c1',args:fx.args(text)},{config:r.cfg});
+  const sign=async(text,o={})=>{const rt=await act.resolveTarget({request_id:RID(),op_kind:KIND,agent:'agent:c1',args:fx.args(text)},{config:r.cfg});
     const plan=rt&&rt.ok?rt.plan:null;const st=stmt(text,declaredBind(plan),o);return {statement:st,sig:ap.sign(Buffer.from(st)),plan};};
   let B;const start=async()=>{B=boot(root,d,log);lives.push(B);await B.up;};
   const call=async(o)=>{const a=await B.call(o);answers.push(a);return JSON.parse(a);};
@@ -171,7 +171,7 @@ async function scenario({root=ROOT,helper=HELPER,traced=true,verifyRoot=ROOT}={}
     R[name]={verdict:a.verdict,outcome:a.outcome,reason:a.reason,reasons:a.reasons,code:a.code??null,request_id:a.request_id,record_ref:a.record_ref??null,verify:a.verify??null,delta:delta(s0,s1)};return a;};
   // all signatures first (the Guard side's resolve uses the fake), then the measured requests
   const T={valid:'s43 valid one',bad:'s43 bad signature',exp:'s43 expired approval',dexp:'s43 expired delegation',scope:'s43 out of scope',tc:'s43 other target',moved:'s43 tip moved'};
-  const pV=sign(T.valid),pBad=sign(T.bad),pE=sign(T.exp,{exp:Date.now()-1000}),pD=sign(T.dexp),pS=sign(T.scope),pT=sign(T.tc);
+  const pV=await sign(T.valid),pBad=await sign(T.bad),pE=await sign(T.exp,{exp:Date.now()-1000}),pD=await sign(T.dexp),pS=await sign(T.scope),pT=await sign(T.tc);
   pBad.sig=ap.sign(Buffer.from(pBad.statement+' '));   // a real signature by the test key, over OTHER bytes
   await start();
   await window('missing_signature',()=>ask(dels.valid,'s43 no proof'));
@@ -184,7 +184,7 @@ async function scenario({root=ROOT,helper=HELPER,traced=true,verifyRoot=ROOT}={}
   const v=await window('valid',()=>ask(dels.valid,T.valid,{proof:pV}));
   await window('replayed_approval',()=>ask(dels.valid,T.valid,{proof:pV}));
   // the remote tip moves after the owner signed (someone else pushed): the bind (old_sha) no longer matches
-  const pM=sign(T.moved);
+  const pM=await sign(T.moved);
   {const tip=g(r.bare,['rev-parse',REF]);const blob=g(r.bare,['hash-object','-w','--stdin'],'other writer\n');const tree=g(r.bare,['mktree'],`100644 blob ${blob}\tOTHER\n`);
    const c=g(r.bare,['commit-tree',tree,'-p',tip,'-m','someone else']);g(r.bare,['update-ref',REF,c,tip]);}
   await window('tip_moved_after_signing',()=>ask(dels.valid,T.moved,{proof:pM}));
@@ -355,7 +355,7 @@ async function rollbackScenario({root=ROOT,helper=HELPER,traced=true}={}){
   const cfg=JSON.parse(readFileSync(join(d,'guard-broker.json'),'utf8'));
   Object.assign(cfg,{delegations_path:join(d,'delegations.json'),agents:{'agent:c1':[UID]},actuators:{[KIND]:{}},guard_uids:[],approval:ap.cfg});
   writeFileSync(join(d,'guard-broker.json'),JSON.stringify(cfg),{mode:0o600});writeFileSync(join(d,'delegations.json'),JSON.stringify(Object.values(dels)),{mode:0o600});
-  const text='s43 r2 used once';const rt=act.resolveTarget({request_id:RID(),op_kind:KIND,agent:'agent:c1',args:fx.args(text)},{config:r.cfg});const bind=declaredBind(rt&&rt.ok?rt.plan:null);
+  const text='s43 r2 used once';const rt=await act.resolveTarget({request_id:RID(),op_kind:KIND,agent:'agent:c1',args:fx.args(text)},{config:r.cfg});const bind=declaredBind(rt&&rt.ok?rt.plan:null);
   const st=guardStatement(fx.target.id,text,undefined,undefined,bind?{bind_sha256:bindSha256(bind)}:{});const P={statement:st,sig:ap.sign(Buffer.from(st))};
   const ask=(B)=>B.call({op:'actuate',request_id:RID(),agent:'agent:c1',op_kind:KIND,delegation_sha:delegationSha(dels.valid),args:fx.args(text),proof:P}).then((a)=>JSON.parse(a));
   const B0=boot(root,d,null);await B0.up;const first=await ask(B0);B0.stop('SIGTERM');await B0.exited;

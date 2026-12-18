@@ -64,12 +64,12 @@ const key=()=>randomBytes(32).toString('hex');
 const total=async(f)=>(await f.stats()).requests;const N=(f)=>f.stats();
 
 test('https: resolve -> execute -> verify against the loopback fake; exactly one authorized push; no token in results or the work repo',async()=>{
-  const r=await remote();const rt=act.resolveTarget(req('https one'),{config:r.cfg});
+  const r=await remote();const rt=await act.resolveTarget(req('https one'),{config:r.cfg});
   assert.equal(rt.ok,true,JSON.stringify(rt.code));assert.equal(rt.plan.bind.remote,r.cfg.remote);assert.equal(rt.plan.bind.old_sha,r.first);assert.equal(rt.plan.bind.bare,undefined);
   const pushes0=(await N(r.fake)).pushes;const ex=await act.execute(rt.plan,key(),{config:r.cfg});
   assert.equal(ex.outcome,'DELIVERED',JSON.stringify(ex.code));assert.equal((await N(r.fake)).pushes-pushes0,1,'the fake received exactly one authorized push');
   assert.equal(r.records(),1);assert.equal(g(r.bare,['rev-parse',REF]),ex.record_ref);
-  const v=await act.verify({record_ref:ex.record_ref},{config:r.cfg});assert.deepEqual([v.reachable,v.found,v.observed.on_ref],[true,true,true]);
+  const v=await act.verify({record_ref:ex.record_ref,target_id:rt.plan.target_id},{config:r.cfg});assert.deepEqual([v.reachable,v.found,v.observed.on_ref],[true,true,true]);
   assert.equal((await N(r.fake)).authBad,0);
   for(const o of [rt,ex,v])assert.deepEqual(hitsIn(JSON.stringify(o),[r.token],DET),[]);
   for(const f of walk(r.cfg.work))assert.deepEqual(hitsIn(readFileSync(f,'latin1'),[r.token],DET),[],'work repo file '+f.slice(r.d.length));
@@ -79,7 +79,7 @@ test('https: resolve -> execute -> verify against the loopback fake; exactly one
 });
 
 test('refusals before anything is sent: config / token / env / protocol / host / repo (the fake sees 0 requests)',async()=>{
-  const r=await remote();const R=async(cfg,expectSend=false)=>{const n0=await total(r.fake);const x=act.resolveTarget(req('refuse'),{config:cfg});if(!expectSend)assert.equal(await total(r.fake),n0,'nothing sent: '+JSON.stringify(x.code));return x.ok?'OK':x.code;};
+  const r=await remote();const R=async(cfg,expectSend=false)=>{const n0=await total(r.fake);const x=await act.resolveTarget(req('refuse'),{config:cfg});if(!expectSend)assert.equal(await total(r.fake),n0,'nothing sent: '+JSON.stringify(x.code));return x.ok?'OK':x.code;};
   const C=(o)=>({...r.cfg,...o});const host=r.fake.host;
   const cases=[
     ['userinfo in URL',C({remote:`https://x:${r.token}@${host}/${REPO}`}),'GIT_TOKEN_IN_URL'],
@@ -118,7 +118,7 @@ test('refusals before anything is sent: config / token / env / protocol / host /
   const ro=join(r.d,'token-ro');writeFileSync(ro,r.token+'\n',{mode:0o600});chmodSync(ro,0o400);cases.push(['0400 token is accepted',C({token_path:ro}),'OK']);
   const got=[];for(const [n,c,e] of cases)got.push([n,await R(c,e==='OK')]);assert.deepEqual(got,cases.map(([n,,e])=>[n,e]));
   // dangerous GIT_* in the Broker env: refused in resolveTarget AND execute (and verify reports unreachable), nothing sent
-  const rt=act.resolveTarget(req('env ok'),{config:r.cfg});assert.equal(rt.ok,true);
+  const rt=await act.resolveTarget(req('env ok'),{config:r.cfg});assert.equal(rt.ok,true);
   for(const v of ['GIT_ASKPASS','GIT_CONFIG_COUNT','GIT_CONFIG_PARAMETERS','GIT_CONFIG_GLOBAL','GIT_SSH_COMMAND','GIT_TRACE','GIT_TRACE_CURL','GIT_TRACE_PACKET','GIT_CURL_VERBOSE','GIT_PROXY_COMMAND','GIT_EXEC_PATH','SSH_ASKPASS']){
     process.env[v]='/bin/true';try{const n0=await total(r.fake);assert.equal(await R(r.cfg),'GIT_ENV_UNSAFE',v);
       const e=await act.execute(rt.plan,key(),{config:r.cfg});assert.deepEqual([e.outcome,e.code],['NOT_SENT','GIT_ENV_UNSAFE'],v);
@@ -129,13 +129,13 @@ test('refusals before anything is sent: config / token / env / protocol / host /
 
 test('target change: a plan approved for one remote never sends to another (no request, no credential at the other)',async()=>{
   const a=await remote();const b=await remote({token:a.token});
-  const rt=act.resolveTarget(req('target a'),{config:a.cfg});assert.equal(rt.ok,true);
+  const rt=await act.resolveTarget(req('target a'),{config:a.cfg});assert.equal(rt.ok,true);
   const nA=await total(a.fake),nB=await total(b.fake);
   // the config now names another allowed remote (other host:port), another repo (same host), or the file mode
   const moved=[{...b.cfg},{...a.cfg,remote:`https://${a.fake.host}/own/x.git`,allow_repo:'own/x.git'}];
   for(const cfg of moved){const e=await act.execute(rt.plan,key(),{config:cfg});assert.deepEqual([e.outcome,e.code],['NOT_SENT','TARGET_CHANGED']);}
   const fileCfg={bare:a.bare,work:join(a.d,'file-work.git'),refs:[REF]};const e2=await act.execute(rt.plan,key(),{config:fileCfg});assert.deepEqual([e2.outcome,e2.code],['NOT_SENT','TARGET_CHANGED']);
-  const fplan=act.resolveTarget(req('file plan'),{config:fileCfg});assert.equal(fplan.ok,true);
+  const fplan=await act.resolveTarget(req('file plan'),{config:fileCfg});assert.equal(fplan.ok,true);
   const e3=await act.execute(fplan.plan,key(),{config:a.cfg});assert.deepEqual([e3.outcome,e3.code],['NOT_SENT','TARGET_CHANGED']);
   assert.equal(await total(a.fake),nA,'A: nothing sent after the change');assert.equal(await total(b.fake),nB,'B: nothing sent');assert.equal((await N(b.fake)).authSeen,0,'no credential reached B');
   assert.equal(a.records()+b.records(),0);
@@ -143,7 +143,7 @@ test('target change: a plan approved for one remote never sends to another (no r
 
 test('redirect to another host: refused, the credential never reaches the other host',async()=>{
   const b=await remote();const a=await remote({mode:'redirect',redirectTo:`https://${b.fake.host}`,token:b.token});
-  const x=act.resolveTarget(req('redirect'),{config:a.cfg});assert.deepEqual([x.ok,x.code],[false,'GIT_REMOTE_FAILED']);
+  const x=await act.resolveTarget(req('redirect'),{config:a.cfg});assert.deepEqual([x.ok,x.code],[false,'GIT_REMOTE_FAILED']);
   const na=await N(a.fake),nb=await N(b.fake);
   assert.ok(na.requests>=1,'the redirecting host was asked');assert.equal(na.authSeen,0,'no credential to the redirecting host before a 401');
   assert.equal(nb.requests,0,'the redirect target was never contacted');assert.equal(nb.authSeen,0);
@@ -198,11 +198,11 @@ async function brokerScenario({root=ROOT,helper=HELPER}={}){
   writeFileSync(join(d,'guard-broker.json'),JSON.stringify(cfg),{mode:0o600});writeFileSync(join(d,'delegations.json'),JSON.stringify(Object.values(dels)),{mode:0o600});
   const dirs=[d,r.d];const before=new Map(dirs.flatMap(walk).map((f)=>[f,digest(f)]));
   const log=join(mkdtempSync(join(base,'log-')),'trace.log');const answers=[],lives=[];
-  const sign=(text)=>{const rt=act.resolveTarget(req(text),{config:r.cfg});const b=declaredBind(rt&&rt.ok?rt.plan:null);
+  const sign=async(text)=>{const rt=await act.resolveTarget(req(text),{config:r.cfg});const b=declaredBind(rt&&rt.ok?rt.plan:null);
     const st=guardStatement(fx.target.id,text,undefined,undefined,b?{bind_sha256:bindSha256(b)}:{});return {statement:st,sig:ap.sign(Buffer.from(st))};};
   let B;const start=async()=>{B=boot(root,d,log);lives.push(B);await B.up;};
   const call=async(o)=>{const a=await B.call(o);answers.push(a);return JSON.parse(a);};
-  const ask=(dl,text,extra={})=>call({op:'actuate',request_id:RID(),agent:'agent:c1',op_kind:KIND,delegation_sha:delegationSha(dl),args:fx.args(text),proof:sign(text),...extra});
+  const ask=async(dl,text,extra={})=>call({op:'actuate',request_id:RID(),agent:'agent:c1',op_kind:KIND,delegation_sha:delegationSha(dl),args:fx.args(text),proof:await sign(text),...extra});
   await start();
   const a1=await ask(dels.valid,'https canary one');await ask(dels.card,'https canary waits');await call({op:'actuate_pending'});
   B.stop('SIGTERM');await B.exited;await start();
@@ -259,7 +259,7 @@ test('selfcheck: every token-leaking mutant is caught by the same detection',asy
   {const m=mutantTree('helper host check off + redirects on','sh','[ "$host" != "$want_host" ] ||','');
     const p=join(m,'src/actuators/git-push.mjs');writeFileSync(p,readFileSync(p,'utf8').split("'-c','http.followRedirects=false',").join("'-c','http.followRedirects=true',"));
     const mod=await import(join(m,'src/actuators/git-push.mjs'));const b=await remote();const a=await remote({mode:'redirect',redirectTo:`https://${b.fake.host}`,token:b.token});
-    mod.resolveTarget(req('mutant redirect'),{config:a.cfg});probes++;const nb=await N(b.fake);caught.push(['helper host check off + redirects on',nb.authSeen>0,['credential at another host: '+nb.authSeen]]);}
+    await mod.resolveTarget(req('mutant redirect'),{config:a.cfg});probes++;const nb=await N(b.fake);caught.push(['helper host check off + redirects on',nb.authSeen>0,['credential at another host: '+nb.authSeen]]);}
   if(process.env.CX_EVIDENCE)console.error('S42_MUTANTS '+JSON.stringify({mutants:caught.length,caught:caught.filter((c)=>c[1]).length,probes,detail:caught}));
   assert.deepEqual(caught.filter((c)=>!c[1]).map((c)=>c[0]),[],'every mutant caught: '+JSON.stringify(caught));
 });

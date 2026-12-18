@@ -57,7 +57,7 @@ test('env: gitEnv(): allowlist only; every polluting variable in process.env is 
 });
 test('env: structural: every spawn in git-push.mjs takes its env from gitEnv(); nothing reads process.env except the https refusal check',()=>{
   const src=readFileSync(join(ROOT,'src/actuators/git-push.mjs'),'utf8');
-  const sp=[...src.matchAll(/\bspawn(?:Sync)?\(([^\n]*)/g)].map((m)=>m[0]);assert.equal(sp.length,3,'three spawn sites: '+sp.length);
+  const sp=[...src.matchAll(/\bspawn(?:Sync)?\(([^\n]*)/g)].map((m)=>m[0]);assert.equal(sp.length,1,'one spawn site (the async runner): '+sp.length);
   for(const s of sp)assert.ok(/env:gitEnv\(/.test(s),'spawn site without gitEnv: '+s.slice(0,80));
   const pe=src.split('\n').filter((l)=>/process\.env/.test(l)&&!/^\s*\/\//.test(l));assert.equal(pe.length,1,'process.env used once: '+pe.length);assert.ok(/ENV_UNSAFE/.test(pe[0]));
   assert.ok(!/\.\.\.process\.env/.test(src));
@@ -111,10 +111,10 @@ async function scenario({mode,gitVars,root=ROOT}){
   const cfg=JSON.parse(readFileSync(join(d,'guard-broker.json'),'utf8'));
   Object.assign(cfg,{delegations_path:join(d,'delegations.json'),agents:{'agent:c1':[UID]},actuators:{[KIND]:{}},guard_uids:[],approval:ap.cfg});
   writeFileSync(join(d,'guard-broker.json'),JSON.stringify(cfg),{mode:0o600});writeFileSync(join(d,'delegations.json'),JSON.stringify(Object.values(dels)),{mode:0o600});
-  const log=join(mkdtempSync(join(base,'log-')),'trace.log');const sign=(text)=>{const rt=act.resolveTarget({request_id:RID(),op_kind:KIND,agent:'agent:c1',args:fx.args(text)},{config:t.cfg});
+  const log=join(mkdtempSync(join(base,'log-')),'trace.log');const sign=async(text)=>{const rt=await act.resolveTarget({request_id:RID(),op_kind:KIND,agent:'agent:c1',args:fx.args(text)},{config:t.cfg});
     const b=declaredBind(rt&&rt.ok?rt.plan:null);const st=guardStatement(fx.target.id,text,undefined,undefined,b?{bind_sha256:bindSha256(b)}:{});return {statement:st,sig:ap.sign(Buffer.from(st))};};
   const B=boot(root,d,log,p.env);await B.up;const answers=[];
-  for(const text of ['env one','env two']){const a=JSON.parse(await B.call({op:'actuate',request_id:RID(),agent:'agent:c1',op_kind:KIND,delegation_sha:delegationSha(dels.valid),args:fx.args(text),proof:sign(text)}));answers.push(a);}
+  for(const text of ['env one','env two']){const a=JSON.parse(await B.call({op:'actuate',request_id:RID(),agent:'agent:c1',op_kind:KIND,delegation_sha:delegationSha(dels.valid),args:fx.args(text),proof:await sign(text)}));answers.push(a);}
   const bpid=B.pid();B.stop('SIGTERM');await B.exited;
   const {recs}=parseTrace(existsSync(log)?readFileSync(log,'latin1'):'');
   const execs=[];const cur=new Map();for(const r of recs){if(r.tag==='EXEC'){cur.set(r.pid,{pid:r.pid,argv:argvOf(r.body)});}

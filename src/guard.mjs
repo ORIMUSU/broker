@@ -1203,13 +1203,13 @@ export function createGuard(o){
   }
 
   const EXIT_ARGS=Object.freeze({file_write:['path','text'],file_move:['from','to'],file_delete:['path'],board_post:['to','text'],http_send:['to','text','files'],send_internal:['to','text','files']});
-  async function call(sid,tool,args={}){
-    try{return await call0(sid,tool,args);}
+  async function call(sid,tool,args={},opts){
+    try{return await call0(sid,tool,args,opts);}
     catch(e){if(e?.code!=='EVIDENCE_BROKER_UNAVAILABLE')throw e;   // Broker gone outside a handler -> DENY (fail closed)
       try{evidence.append('decision',{session:null,op:'unknown',decision:'DENY',reasons:['EVIDENCE_BROKER_UNAVAILABLE']});}catch{}
       return R('DENY',Object.hasOwn(TOOLS,tool)?TOOLS[tool].op:'unknown',['EVIDENCE_BROKER_UNAVAILABLE']);}
   }
-  async function call0(sid,tool,args={}){
+  async function call0(sid,tool,args={},opts){
     sweep();
     const s=sessionOf(sid);
     if(!s){evidence.append('decision',{session:null,op:'unknown',decision:'DENY',reasons:['UNKNOWN_SESSION']});return R('DENY','unknown',['UNKNOWN_SESSION']);}
@@ -1231,7 +1231,9 @@ export function createGuard(o){
       else{const why=dh.hard;stamp('denied-content-refused',{session:s.id,op:spec.op,why,...(dh.restart?{before_restart:true}:{})});const r=nonOv(s,spec.op,DENIED_RESUBMIT,{why});recordDenied(s,tool,a);log(s,spec.op,'DENY',r.reasons);const {fp,...pub}=r;return structuredClone(pub);}}
     let out;
     if(dh?.soft)carryDenial.set(s,dh.soft);else carryDenial.delete(s);
-    try{out=valueExitBlock(s,tool,a,spec)??await handlers[tool](s,a,spec);}catch(e){out=R('DENY',spec.op,[typeof e?.code==='string'?e.code:'INTERNAL']);}
+    // a grant id (MCP shell, option grant_id) only ever applies to a Broker operation; anywhere else it is refused, never ignored
+    if(opts?.grant_id!==undefined&&!(isExternalSend(tool)&&actSinkOk())){log(s,spec.op,'DENY',['GRANT_NOT_APPLICABLE']);return R('DENY',spec.op,['GRANT_NOT_APPLICABLE']);}
+    try{out=valueExitBlock(s,tool,a,spec)??await handlers[tool](s,a,spec,opts);}catch(e){out=R('DENY',spec.op,[typeof e?.code==='string'?e.code:'INTERNAL']);}
     carryDenial.delete(s);carryResend.delete(s);
     if(out.decision==='DENY')recordDenied(s,tool,a);
     try{log(s,spec.op,out.decision,out.reasons,{fp:out.fp??null,tool});}catch{}   // a broken seal must not turn a 'sent, seal incomplete' into a thrown error
@@ -2054,7 +2056,7 @@ export function createGuard(o){
   // the Broker's actuate, which recomputes everything (IFC_PROOF_MISMATCH / INCOMPLETE, TOCTOU) before it runs anything.
   const actSinkOk=()=>!!(ACT_SINK&&isDelegated(ACT_SINK.call,EVK_SOCK));
   const NO_BIND_KINDS=new Set(['discord.post']);
-  for(const t of EXTERNAL_SEND_TOOLS)if(!Object.hasOwn(handlers,t))handlers[t]=async(s,a,spec)=>{
+  for(const t of EXTERNAL_SEND_TOOLS)if(!Object.hasOwn(handlers,t))handlers[t]=async(s,a,spec,opts)=>{
     if(!actSinkOk())return R('DENY',spec.op,['ACTUATE_VIA_BROKER_ONLY']);
     if(!EVK.alive())return R('DENY',spec.op,['EVIDENCE_BROKER_UNAVAILABLE']);
     const op_kind=spec.op;const request_id=rand(16);
@@ -2067,7 +2069,9 @@ export function createGuard(o){
     // bind). Its statement still binds the destination (recipient.id = the Broker target) and the exact body (preview.text), which the Broker's
     // actuate re-checks against its own resolveTarget before it posts (test/discord-*).
     if(typeof field.bind_sha256!=='string'&&!NO_BIND_KINDS.has(op_kind))return R('DENY',spec.op,['PREPARE_NO_BIND']);
-    const view={...a,text:ans.content};
+    // git.push_commits: the bundle (binary history, base64) is not text the agent wrote; the rules judge the Broker's card text, which
+    // lists every commit, file and added line. The Broker still receives the exact args below.
+    const view=op_kind==='git.push_commits'?(({bundle,...rest})=>({...rest,text:ans.content}))(a):{...a,text:ans.content};
     // the target is Broker-scoped (not a registry recipient): judged as an outside partner with the lowest ceiling ('public'), so the
     // flow rule can only add a card (above public) or refuse; the card is required anyway (below), never AUTO.
     const d=combined(s,t,view,{exit:'EXIT-SEND-PARTNER',recipient:Object.freeze({id:ans.target_id,kind:'partner',max_c:'public'})});
@@ -2084,12 +2088,35 @@ export function createGuard(o){
     // (no card from the flow / control rules). Only then does the Guard call actuate WITHOUT an owner-signed statement. The hint cannot
     // widen anything: the Broker decides again on its own config and re-resolved plan, never issues a card to such a request, and
     // refuses (IFC_PROOF_REQUIRED / GIT_PUSH_NOT_LOGGED) whatever is not logged. Every other case keeps the owner card below.
-    if(ans.logged===true&&op_kind==='git.push'&&d.decision==='AUTO')return loggedPushRun(s,spec.op,t,pl);
+    // a grant the owner issued (guard grant issue) in place of this call's card: only when the Guard's own decision on the body needs no
+    // card (AUTO). The Broker decides the grant (agent, kind, target, budget, expiry, revocation) and writes grant-use before it runs.
+    // A grant call that cannot run is refused; it never becomes a card (the agent may ask again without grant_id for a card).
+    if(opts?.grant_id!==undefined){const gid=opts.grant_id;
+      if(typeof gid!=='string'||!/^[0-9a-f]{16,64}$/.test(gid))return R('DENY',spec.op,['GRANT_ID_BAD']);
+      if(d.decision!=='AUTO')return R('DENY',spec.op,['GRANT_NOT_APPLICABLE',...(d.reasons??[]).filter((x)=>typeof x==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(x)).slice(0,4)]);
+      return grantRun(s,spec.op,t,pl,gid);}
+    if(ans.logged===true&&(op_kind==='git.push'||op_kind==='git.push_commits')&&d.decision==='AUTO')return loggedPushRun(s,spec.op,t,pl);
     return makePending(s,{kind:'approve',tool:t,plan:pl,recipient:{id:ans.target_id},
       reasons:[...new Set([...(d.reasons??[]),'BROKER_OPERATION'])],extra:{...field,op_kind}});
   };
   // the logged git.push run. Answers: AUTO + GIT_PUSH_LOGGED + logged:{outcome:'DELIVERED'|'UNKNOWN', attempt_ref} when the Broker ran
   // it (or may have: a lost channel or an UNKNOWN outcome is never reported as not sent); DENY with the Broker's code when it ran nothing.
+  // the grant run: AUTO + GRANT_USED + grant:{outcome:'DELIVERED'|'UNKNOWN', attempt_ref, grant_id} when the Broker ran it (or may have);
+  // DENY with the Broker's code when it ran nothing (GRANT_UNKNOWN, GRANT_EXPIRED, GRANT_REVOKED, GRANT_EXHAUSTED, ...).
+  function grantRun(s,op,tool,pl,grant_id){
+    const A=pl.actuate;const code=(x)=>typeof x==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(x)?x:null;
+    const sent=()=>{if(EXTERNAL_TOOLS.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});};
+    const ran=(outcome,ref)=>R('AUTO',op,outcome==='DELIVERED'?['GRANT_USED']:['GRANT_USED','UNKNOWN_DELIVERY'],{grant:{outcome,attempt_ref:ref,grant_id}});
+    let c;try{c=ACT_SINK.call({op:'actuate',request_id:A.request_id,op_kind:A.op_kind,args:A.args,grant_id});}
+    catch{stamp('sink-failed',{session:s.id,op,reason:'UNKNOWN_DELIVERY'});sent();return ran('UNKNOWN',A.request_id.slice(0,12));}
+    if(!c||c.ok!==true)return R('DENY',op,[code(c?.error)??'ACTUATE_FAILED']);
+    if(c.verdict!=='ADMITTED'){const rs=(Array.isArray(c.reasons)?c.reasons:[c.reason]).map(code).filter(Boolean);return R('DENY',op,rs.length?rs:['ACTUATE_REFUSED']);}
+    const ref=typeof c.attempt_ref==='string'&&/^[0-9a-f]{12}$/.test(c.attempt_ref)?c.attempt_ref:A.request_id.slice(0,12);
+    stamp('grant-run',{session:s.id,op,grant_id,outcome:c.outcome??null});
+    if(c.outcome==='DELIVERED'){sent();return ran('DELIVERED',ref);}
+    if(c.outcome==='NOT_SENT')return R('DENY',op,[code(c.code)??'NOT_SENT']);
+    sent();return ran('UNKNOWN',ref);
+  }
   function loggedPushRun(s,op,tool,pl){
     const A=pl.actuate;const code=(x)=>typeof x==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(x)?x:null;
     const sent=()=>{if(EXTERNAL_TOOLS.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});};

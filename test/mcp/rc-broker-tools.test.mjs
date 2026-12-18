@@ -40,11 +40,11 @@ const BAD={
     {target:'ssh:trial-ci',principal:'svc-trial',scopes:'repo:read',ttl_seconds:60},{target:'apikey:other-ci',principal:'svc-trial',scopes:'repo:read',ttl_seconds:60}],
   payment_refund:[{payment_intent:'pi_x',amount:'1200',note:''},{payment_intent:'pi_x',amount:12.5,note:''},{payment_intent:'pi_x',amount:0,note:''},{payment_intent:'pi_x',amount:-1,note:''},{payment_intent:'ch_x',amount:1,note:''},{payment_intent:'pi_x',amount:9007199254740992,note:''}],
 };
-test('RC table: ten gated tools; every one maps to an external-send Guard tool; none maps to http_send; discord_post -> discord_post, file_delete -> broker_file_delete',()=>{
-  assert.deepEqual([...KNOWN_GATED_TOOLS],['git_push','mail_send','discord_post','http_request','file_delete','github_release','payment_refund','slack_post','resource_delete','authority_grant']);
+test('RC table: eleven gated tools; every one maps to an external-send Guard tool; none maps to http_send; discord_post -> discord_post, file_delete -> broker_file_delete',()=>{
+  assert.deepEqual([...KNOWN_GATED_TOOLS],['git_push','git_push_commits','mail_send','discord_post','http_request','file_delete','github_release','payment_refund','slack_post','resource_delete','authority_grant']);
   const all=[...KNOWN_GATED_TOOLS];const seen=[];
   const t=createToolTable({expose:all,isExternalSend:(g)=>{seen.push(g);return isExternalSend(g);},pinnedListSha256:computeListSha256(all)});
-  assert.deepEqual(seen,['git_push','mail_send','discord_post','http_request','broker_file_delete','github_release','payment_refund','slack_post','resource_delete','authority_grant']);
+  assert.deepEqual(seen,['git_push','git_push_commits','mail_send','discord_post','http_request','broker_file_delete','github_release','payment_refund','slack_post','resource_delete','authority_grant']);
   for(const n of all)assert.notEqual(t.get(n).guardTool,'http_send',n);
   assert.equal(t.get('discord_post').guardTool,'discord_post');assert.equal(t.get('file_delete').guardTool,'broker_file_delete');
   assert.equal(isExternalSend('http_send'),true,'http_send stays an external send in s4, but the MCP table never exposes it');

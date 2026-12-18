@@ -20,7 +20,9 @@
 // (outcome-map.mjs; SINK_FAILED -> unknown, write-once); if that write fails the session is dead (M8_RECORD_FAILED) and the shell stops (rc 2).
 // The raw recordOutcome is not exposed. The owner clear itself is the offline admin command: mcp-shell-admin owner-clear.
 // env: {loadConfig(path), hostUids(config), ownerUid, now, rootUid, sshKeygen (TEST-ONLY), pid/proc/fs (TEST-ONLY), caps (TEST-ONLY), createGuard (TEST-ONLY fake factory;
-//       null in production), wireGuard(guard_wiring, {rootUid}), warn(line)}.
+//       null in production), wireGuard(guard_wiring, {rootUid, profile}), warn(line)}.
+// A config with profile "light" (one OS user) checks the signer files and the Guard wiring against the shell's own uid instead of root;
+// see config-core.mjs and launcher-prod.mjs. Without it (or with "strict") nothing changes.
 // The Guard's close runs first in undo, so a refused start or a closed session also ends the Guard session.
 import {createHash} from 'node:crypto';
 import {createClearVerifier} from './clear-verifier.mjs';
@@ -59,13 +61,13 @@ export function createBlockGate({host,table,expose,blockStore,nonceStore,onFatal
     return {key:idempotencyKey({serverPin:table.serverPin,tool:e.name,inputSchemaSha256:e.inputSchemaSha256,argsSha:argsSha256(v.canonical)}),tool:e.name};};
   const gated=Object.freeze({
     isExternalSend:(t)=>host.isExternalSend(t),
-    request:async(tool,args)=>{
+    request:async(tool,args,opts)=>{
       if(dead!==null)return deny(G.DEAD);
       if(integrityBad())return stop(G.INTEGRITY);   // re-read both stores before every gated call
       const k=keyOf(tool,args);if(k===null)return deny(G.ARGS);
       if(blockStore.isBlocked(k.key)!==null)return deny(G.BLOCKED);   // REREQUEST_BLOCKED, durable
       if(blockStore.full())return deny(G.FULL);
-      const res=await host.request(tool,args);
+      const res=opts===undefined?await host.request(tool,args):await host.request(tool,args,opts);
       if(res&&res.decision==='APPROVE'&&res.pending&&typeof res.pending.nonce==='string')cards.set(res.pending.nonce,k);
       // a logged git.push the Broker ran (or may have run) without a card: its outcome goes to the durable store FIRST, like an approved
       // card's (an UNKNOWN one also blocks the same request until the signed owner clear). A failed write stops the shell.
@@ -77,6 +79,15 @@ export function createBlockGate({host,table,expose,blockStore,nonceStore,onFatal
           const o=blockStore.recordOutcome({nh,status:unknown?'unknown':'executed',code:unknown?'UNKNOWN_DELIVERY':'GIT_PUSH_LOGGED',attempt_ref:ref});if(!o||!o.ok)return stop(G.RECORD);
         }catch{return stop(G.RECORD);}
       }
+      // a run under an owner grant (grant_id): recorded the same way (an UNKNOWN one blocks the same request until the signed owner clear)
+      if(res&&res.decision==='AUTO'&&res.grant&&typeof res.grant==='object'&&(res.grant.outcome==='DELIVERED'||res.grant.outcome==='UNKNOWN')){
+        const ref=typeof res.grant.attempt_ref==='string'&&/^[0-9a-f]{12}$/.test(res.grant.attempt_ref)?res.grant.attempt_ref:'none';
+        const nh=sha('grant-run\u0000'+k.key+'\u0000'+ref+'\u0000'+String(res.grant.grant_id));const unknown=res.grant.outcome==='UNKNOWN';
+        try{
+          if(unknown){const b=blockStore.recordBlock({key:k.key,cause:'OUTCOME_UNKNOWN',nh,tool:k.tool});if(!b||!b.ok)return stop(G.RECORD);}
+          const o=blockStore.recordOutcome({nh,status:unknown?'unknown':'executed',code:unknown?'UNKNOWN_DELIVERY':'GRANT_USED',attempt_ref:ref});if(!o||!o.ok)return stop(G.RECORD);
+        }catch{return stop(G.RECORD);}
+      }
       return res;
     },
     isPending:(n)=>host.isPending(n),
@@ -86,21 +97,23 @@ export function createBlockGate({host,table,expose,blockStore,nonceStore,onFatal
 }
 /** -> {ok:false,rc:2,code,stderr} | {ok:true,session}. Never throws. */
 export async function startShellCore(argv,env){
-  const refuse=(code)=>({ok:false,rc:2,code,stderr:code+'\n'});
+  // the code line comes first; a refusal with a detail (a socket path that is too long) adds one GUARD_HINT line naming it
+  const refuse=(code,detail)=>({ok:false,rc:2,code,stderr:code+'\n'+(typeof detail==='string'&&detail?'GUARD_HINT: '+detail+'\n':'')});
   let lock=null,bs=null,ns=null,gwClose=null;
   const undo=()=>{try{gwClose&&gwClose();}catch{}gwClose=null;try{ns&&ns.close();}catch{}try{if(bs)bs.close();else if(lock)lock.release();}catch{}ns=null;bs=null;lock=null;};
   try{
     if(!Array.isArray(argv)||argv.length!==1||typeof argv[0]!=='string'||argv[0].length===0)return refuse(LC.USAGE);
     if(!env||typeof env.loadConfig!=='function'||typeof env.hostUids!=='function'||typeof env.now!=='function')return refuse(LC.INTERNAL);
-    const c=env.loadConfig(argv[0]);if(!c||c.ok!==true)return refuse(lineCode(c,LC.INTERNAL));
+    const c=env.loadConfig(argv[0]);if(!c||c.ok!==true)return refuse(lineCode(c,LC.INTERNAL),c&&typeof c.detail==='string'?c.detail:undefined);
     const cfg=c.config;
     const h=env.hostUids(cfg);if(!h||h.ok!==true)return refuse(lineCode(h,LC.INTERNAL));
-    try{createClearVerifier(cfg.owner_clear,{rootUid:env.rootUid,sigDir:cfg.nonce_store.dir,sshKeygen:env.sshKeygen});}   // set-up only; the clear is the admin command
+    const light=cfg.profile==='light';   // one-user install: the signer files belong to the shell's own uid (config-core.mjs); not isolation
+    try{createClearVerifier(cfg.owner_clear,{rootUid:light?env.ownerUid:env.rootUid,sigDir:cfg.nonce_store.dir,sshKeygen:env.sshKeygen});}   // set-up only; the clear is the admin command
     catch(e){return refuse(codeOf(e?.code,LC.INTERNAL));}
     let createGuard=env.createGuard;
     if(cfg.guard_wiring!==undefined){                                                                    // the config names the real Guard wiring
       if(typeof env.wireGuard!=='function')return refuse(LC.NO_GUARD);
-      let w;try{w=await env.wireGuard(cfg.guard_wiring,{rootUid:env.rootUid});}catch{w=null;}
+      let w;try{w=await env.wireGuard(cfg.guard_wiring,{rootUid:env.rootUid,profile:light?'light':'strict'});}catch{w=null;}
       if(!w||w.ok!==true||typeof w.createGuard!=='function')return refuse(lineCode(w,LC.INTERNAL));   // before anything is written
       createGuard=w.createGuard;
     }
@@ -154,7 +167,7 @@ export async function startShellCore(argv,env){
       const rcv=createApprovalReceiver({cards:live,journal,approve:(n,s,o)=>session.approveAndRecord(n,s,o),withdraw:(n)=>gate.host.withdraw(n),
         refused:(n,code)=>server.trusted.recordOutcome(n,{status:'refused',code}),now:typeof env.receiverNow==='function'?env.receiverNow:env.now});   // receiverNow: TEST-ONLY clock seam
       const lr=await listenApprovalReceiver(rcv,cfg.approval_receiver.socket_path,{uid:typeof env.ownerUid==='number'?env.ownerUid:process.getuid()});
-      if(!lr.ok){session.close();return refuse(lr.code);}
+      if(!lr.ok){session.close();return refuse(lr.code,lr.detail);}
       receiverClose=lr.close;
     }
     return {ok:true,rc:0,session};

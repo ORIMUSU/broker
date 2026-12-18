@@ -49,7 +49,7 @@ test('policy parser: default is empty (fail closed); feature/* and exact refs be
   assert.deepEqual(parseRefPolicy({logged_refs:[],protected_refs:[]}),{ok:true,logged:[],protected:[]});
   const p=parseRefPolicy({logged_refs:['refs/heads/feature/*','refs/heads/bot/sync'],protected_refs:['refs/heads/staging']});assert.equal(p.ok,true);assert.equal(p.logged.length,2);
   assert.deepEqual([...HARD_PROTECTED],['refs/heads/main','refs/heads/master','refs/heads/release/*','refs/tags/*']);
-  assert.ok(LOGGED_OPS.has('git.push')&&LOGGED_OPS.size===1,'only git.push may take the logged path');
+  assert.deepEqual([...LOGGED_OPS].sort(),['git.push','git.push_commits','slack.post'],'only the two git push kinds and slack.post (logged_channels) may take the logged path');
 });
 test('hard-protected refs, wildcards that cover them and case variants are refused at config validation: PROTECTED_REF_IN_LOGGED_REFS',()=>{
   const bad=['refs/heads/main','refs/heads/master','refs/heads/release/*','refs/heads/release/v1','refs/heads/release','refs/tags/*','refs/tags/v1','refs/heads/*','refs/*','*',
@@ -129,7 +129,7 @@ test('every other condition is required: card delegation, non-host caller, force
   {const E=engine(R.cfg,{approval:'card'});const r=await E.ask(args(FEATURE));assert.deepEqual([r.verdict,r.reason],['UNRESOLVED','CARD_PENDING'],'card delegation keeps the card');}
   {const E=engine(R.cfg);const r=await E.ask(args(FEATURE),AGENT);assert.deepEqual([r.verdict,r.reason],['DENIED','IFC_PROOF_REQUIRED'],'an agent uid without a signed statement is refused');}
   {const E=engine(R.cfg);for(const f of [true,1,'yes','--force']){const r=await E.ask({...args(FEATURE),force:f});assert.deepEqual([r.verdict,r.code],['UNRESOLVED','GIT_FORCE_REFUSED'],String(f)+' '+JSON.stringify(r));}
-   for(const f of [true,'+'])assert.equal(A.resolveTarget({args:{...args(f==='+'?'+'+FEATURE:FEATURE),...(f===true?{force:true}:{})}},{config:R.cfg}).code,'GIT_FORCE_REFUSED');
+   for(const f of [true,'+'])assert.equal((await A.resolveTarget({args:{...args(f==='+'?'+'+FEATURE:FEATURE),...(f===true?{force:true}:{})}},{config:R.cfg})).code,'GIT_FORCE_REFUSED');
    {const r=await E.ask(args('+'+FEATURE));assert.notEqual(r.verdict,'ADMITTED');}
    assert.equal((await E.ask(args('refs/heads/feature/unlisted'))).code,'GIT_UNKNOWN_REF','logged_refs does not widen the configured refs');
    assert.equal(E.lines().filter((l)=>l.type==='git-push-logged').length,0);}
@@ -137,8 +137,8 @@ test('every other condition is required: card delegation, non-host caller, force
 });
 test('non-fast-forward is never possible: the tip moved after resolve -> NOT_SENT TARGET_CHANGED (logged path too), the ref untouched',async()=>{
   const R=repo();R.cfg.logged_refs=['refs/heads/feature/*'];
-  const plan=A.resolveTarget({args:args(FEATURE)},{config:R.cfg}).plan;assert.equal(A.policy.loggedPush(plan,{config:R.cfg}).ok,true);
-  const other=A.resolveTarget({args:args(FEATURE,'someone else')},{config:R.cfg}).plan;assert.equal((await A.execute(other,'a'.repeat(32),{config:R.cfg})).outcome,'DELIVERED');
+  const plan=(await A.resolveTarget({args:args(FEATURE)},{config:R.cfg})).plan;assert.equal(A.policy.loggedPush(plan,{config:R.cfg}).ok,true);
+  const other=(await A.resolveTarget({args:args(FEATURE,'someone else')},{config:R.cfg})).plan;assert.equal((await A.execute(other,'a'.repeat(32),{config:R.cfg})).outcome,'DELIVERED');
   const before=g(R.bare,'rev-parse',FEATURE);const x=await A.execute(plan,'b'.repeat(32),{config:R.cfg});
   assert.deepEqual([x.outcome,x.code],['NOT_SENT','TARGET_CHANGED']);assert.equal(g(R.bare,'rev-parse',FEATURE),before);
   assert.equal(A.policy.loggedPush({...plan,bind:{...plan.bind,old_sha:'zz'}},{config:R.cfg}).code,'GIT_PLAN_BAD');

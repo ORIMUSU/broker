@@ -1,4 +1,40 @@
-# First operation: JavaScript and TypeScript
+# Quickstart
+
+This repository has two commands that are both called `guard`. They are different programs:
+
+| | Where | What it is |
+|---|---|---|
+| **`node bin/guard.mjs`** (this repository, Linux) | a clone or an extracted release tarball of the Broker pack | the first-run command for the Broker pack and the MCP shell: a real Broker process, owner-signed cards, a local practice repository |
+| **`./node_modules/.bin/guard`** (package `0.1.0-preview.4`, Linux, macOS, Windows) | the installed Guard CLI package | the local test harness with a simulated Broker, described in the second part of this page |
+
+## Part 1: the guard command (Linux, Node.js 22.15 or newer)
+
+Needs `git`, `ssh-keygen` and a C compiler (`cc`). No network, no account, no file to edit by hand.
+
+```sh
+node bin/guard.mjs init --dir ~/guard-ws     # owner key, signer files, Broker state, a signed charter, MCP config with pins, a client snippet
+node bin/guard.mjs try  --dir ~/guard-ws     # card -> owner signature -> push to a local practice repository -> read-back -> journal check
+node bin/guard.mjs doctor --dir ~/guard-ws   # PASS / WARN / FAIL with one next step each; never prints a key or a token
+```
+
+Then run `node bin/guard.mjs up --dir ~/guard-ws` (stop it with `guard down`) before you paste the client snippet from `~/guard-ws/client/` into your MCP client; `guard try` can be repeated. `guard init` uses the **light profile**: the owner's signature is required for every card, but a program running as the same OS user with a shell (your agent included) can read the Broker's files and any credential it holds. Before you add real GitHub or Slack credentials use the strict profile (`guard init --profile strict --broker-user NAME`, which prints the root steps and never runs them). Details: [docs/MCP-QUICKSTART.md](docs/MCP-QUICKSTART.md).
+
+Owner tools of release candidate `0.3.0-rc10.3` (all run with the workspace owner key, never by the agent):
+
+```sh
+node bin/guard.mjs approve --dir ~/guard-ws --list          # waiting cards; approve one by id, --batch ID,ID,... (up to 10, same kind, no high risk), or -i
+node bin/guard.mjs grant issue --dir ~/guard-ws --op git.push_commits --target 'git-commits:refs/heads/feature/*' --uses 5 --ttl 2h   # --json prints the grant_id
+node bin/guard.mjs journal policy --dir ~/guard-ws          # policy changes the Broker journaled (delegations, settings, grants)
+git init --bare /abs/path/anchor.git                       # an anchor repository you own (or a witness daemon: --witness-socket)
+node bin/guard.mjs harden --dir ~/guard-ws --git-anchor-bare /abs/path/anchor.git --apply   # strict Broker config with a required Tier 2 anchor
+node bin/guard.mjs doctor --profile strict --dir ~/guard-ws # checks the active Broker config; FAIL until harden --apply
+```
+
+**Limit: policy is decided per tool, not per argument.** In the generic MCP gate (`guard mcp serve`), a level (`ALLOW`, `LOGGED`, `APPROVE`, `DENY`) applies to every call of a tool, whatever its arguments. For example, a memory server's add tool is either `ALLOW` or `APPROVE` as a whole: the gate cannot tell a work memory add from a non-work (personal) memory add, so either both run without a card or both need one. To treat them differently, run two memory servers with separate storage and register them as two upstreams with their own rules (for example `work-memory/*` set to `ALLOW` (except its delete tools, below) and `personal-memory/*` set to `APPROVE`). In that setup, set the delete tool(s) of `work-memory` (for example `delete_entities`, `delete_relations` and `delete_observations`) to `DENY` or `APPROVE`, not `ALLOW`: a rule `work-memory/*` set to `ALLOW` would let the agent delete work memory without a card, so list each delete tool with its own, more specific rule. The agent chooses which store to write to, so if a non-work (personal) memory add is sent to `work-memory`, Guard cannot stop it. Details: docs/MCP-QUICKSTART.md, section 13, and docs/LIMITATIONS.md. From 0.3.0-rc7 the gate also keeps a write ledger for memory servers, flags grant_id-shaped values, refuses credential-looking writes and marks every read as memory; see [docs/MEMORY-OPS.md](docs/MEMORY-OPS.md).
+
+What each of them does, and its limits: README, "What's new in 0.3.0" and "Which part, and where each card is approved" (cards from an MCP client are approved with `node tools/guard-approve-mcp.mjs`, not `guard approve`). Pass `--dir` with a normal directory you can write (not under `/proc`, `/sys`, `/tmp`), short enough for the Broker socket path (107 bytes).
+
+## Part 2: First operation with the Guard CLI package (JavaScript and TypeScript)
 
 Use a **new, empty directory** with Node.js >=22 and npm. Download `ground-immune-guard-0.1.0-preview.4.tgz` from the GitHub release at `https://github.com/ORIMUSU/ground-immune-guard/releases/tag/v0.1.0-preview.4` and check its SHA-256 (`6bdc758c1059b2e530393e9f9a61706bbb097410ab88afb80adde55668e88168`, also in `SHA256SUMS`). There is no registry download or real credential setup in this guide.
 
@@ -58,4 +94,4 @@ Needs Linux, `git`, **Node.js 22.15 or newer** (the Broker needs `process.execve
 
 ## MCP shell (Linux)
 
-For agents that speak MCP: `node examples/mcp-loopback-demo.mjs` (Node.js 22.15 or newer; no sudo, no network). Client configs and setup: [docs/MCP-QUICKSTART.md](docs/MCP-QUICKSTART.md).
+For agents that speak MCP: `node bin/guard.mjs init` (Part 1 above) or `node examples/mcp-loopback-demo.mjs` (Node.js 22.15 or newer; no sudo, no network). Client configs and setup: [docs/MCP-QUICKSTART.md](docs/MCP-QUICKSTART.md).

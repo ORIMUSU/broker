@@ -9,6 +9,7 @@ import {pathToFileURL} from 'node:url';
 import {ROOT,seamEnv} from './u9-fx.mjs';
 import {REAL} from './clear-fx.mjs';
 import {loadGuardWiring,s4SrcPin} from '../../../src/mcp/guard-wiring.mjs';
+import {sockDir} from '../../helpers/sock-dir.mjs';
 export const S4=process.env.MCP_S4_DIR||ROOT;
 export const S4_SKIP=process.env.MCP_S4_SKIP==='1'||!existsSync(join(S4,'src','guard.mjs'))?'s4 checkout absent (MCP_S4_DIR) or MCP_S4_SKIP=1':false;
 export const HOST=join(ROOT,'test','mcp','helpers','u11-host.mjs');
@@ -24,7 +25,7 @@ export async function startS4Broker(base,behaviours=['ok']){
   const cfg=JSON.parse(readFileSync(join(d,'guard-broker.json'),'utf8'));
   Object.assign(cfg,{delegations_path:join(d,'delegations.json'),agents:{'agent:c1':[REAL]},actuators:{'git.push':{}},guard_uids:[],approval:ap.cfg});
   writeFileSync(join(d,'guard-broker.json'),JSON.stringify(cfg),{mode:0o600});writeFileSync(join(d,'delegations.json'),JSON.stringify([dels.valid]),{mode:0o600});chmodSync(join(d,'delegations.json'),0o600);
-  const r=mkdtempSync(join(base,'r-'));chmodSync(r,0o700);const sock=join(r,'b.sock');
+  const r=sockDir('r-');const sock=join(r,'b.sock');
   const b=await rig.startBroker(base,d,sock,join(r,'b.ready'));
   const {delegationSha}=await import(s4u('src/delegation.mjs'));
   return {sock,ap,dels,delSha:delegationSha(dels.valid),records:bc.records,bare:bc.canary,

@@ -1,5 +1,350 @@
 # Changelog
 
+## 0.3.0-rc10.3 — Broker pack and MCP shell (release candidate, Linux; pre-release)
+
+Push verification now checks the approved target ref, and the documentation says which runs were done against real services, under which profile credentials are isolated, and what the generic MCP gate does and does not cover. `src/guard.mjs` is unchanged.
+
+### Fixed
+
+- **Push verification checks the approved target ref.** After a `git.push` or `git.push_commits` push, the Broker reads the counterparty back (`verify`). Before, `git.push_commits` counted the new commit as on the ref when it was the tip of any branch the remote lists, or contained in any allowed branch (HTTPS), or contained in any `refs/heads/` branch (local); `git.push` counted it when it was an ancestor of any configured ref (local and HTTPS). A commit that landed only on another branch could therefore read back as MATCH. Now the check uses the target ref that `resolveTarget` determined and the approval bound: `on_ref` is true only when that ref's tip equals the pushed commit (local: `rev-parse` of the ref; HTTPS: `ls-remote` of the ref for `git.push_commits`, the fetched copy of that ref for `git.push`). A commit that is on another branch only, or only an ancestor of the target's tip, reads back as MISMATCH; the commit still counts as found, so this is MISMATCH, not NOT_FOUND.
+  - Design: an exact tip match, not ancestry. Verification runs right after the push, and the approval binds one commit to one ref. Accepting an ancestor, or any branch, would let a later or unrelated commit mask a push that went to the wrong place. A concurrent push by someone else between the push and the read-back gives a false MISMATCH; that fails closed (the attempt is listed for the owner), which is acceptable.
+  - The common layer passes the resolved target to this read-back (`target_id`). The journal's `begin` line now also records the resolved `target_id`, so a later read-back of the attempt (`actuate_verify`, also after a Broker restart) checks the same approved ref. An attempt whose `begin` line was written by an earlier version has no recorded target, and its later read-back counts as on_ref false (MISMATCH).
+  - Change: `src/actuate.mjs`, `src/actuators/git-push.mjs`, `src/actuators/git-push-commits.mjs`.
+- Version 0.3.0-rc10.3 (`package.json`, `src/mcp/tool-table.mjs`, so the tool-table pin changes with it) and the version mentions in the documentation.
+
+### Documentation
+
+- README, `docs/LIMITATIONS.md` and `ROADMAP.md` no longer say that runs against real GitHub and Slack are absent from the recorded verification. They now list each run against real services on its own line, with its date, its version and what was done:
+  - 2026-12-13, 22:35–22:43 JST (commit 49887ff): a post to real Slack succeeded. The run as a whole was pass=false, because the GitHub push and the pull request failed. No read-back verdict was recorded for the Slack post.
+  - 2026-12-14, 00:06 JST (Cycle 2): a push to a real GitHub repository and one pull request, pass=true. This run did not include Slack. The read-back after the push used the verification before the 0.3.0-rc10.3 fix.
+  - 2026-12-14, end-to-end run (rc4d-2): an external Git anchor and rollback detection (a real journal of 23 lines, a rolled-back copy of 15 lines, `ANCHOR_ROLLBACK_DETECTED`, anchored up to line 20), whose verdict was a conditional pass.
+  - 2026-12-15 (rc6-doc2, commit ea05eed): two pushes, each read back as MATCH; one post to real Slack, HTTP 200, read back as MATCH; the pull request was not sent (HTTP 422). The run as a whole failed. The read-back used the verification before the 0.3.0-rc10.3 fix.
+  - 2026-12-15–16 (0.3.0-rc9): a real push and a pull request, with the read-back before the 0.3.0-rc10.3 fix; landing on the specified branch was confirmed separately on GitHub. The procedure of that run as a whole is recorded as FAIL, because its records were insufficient.
+  - 0.3.0-rc10.x: a first-install trial of the distributed package in a fresh HOME (`init`, `try`, `doctor`).
+- Light and strict profiles: credential isolation holds only in the strict profile (the Broker runs as a separate OS user, the agent cannot touch the keys or the signing keys, and sudo does not cross that boundary). What `guard doctor` checks is listed.
+- Generic MCP gate: local stdio servers, a policy per tool, and pinning of six fields of each tool definition. It does not look at permissions or at behaviour changes that do not show in the definition, and it has not been demonstrated on third-party servers.
+- Memory write ledger: it keeps the arguments of each write call it records, except in three cases, where only the SHA-256 digest of the arguments (`args_sha256`) is kept: arguments that look like they carry a credential, arguments whose credential scan could not be completed, and arguments longer than 64 Ki characters. How to view it and what is deleted by hand is described.
+- External anchor of the execution journal: what the external anchor showed in the recorded verification is checkpointing of the Broker's execution journal, not of the memory write ledger. An external anchor guarantees the journal only up to the last pinned checkpoint (for example, of 23 lines, pinned up to line 20).
+- Internal finding numbers were removed from this changelog and from `docs/MEMORY-OPS.md`.
+
+### Upgrade note
+
+- **Upgrade note.** Re-verifying, with 0.3.0-rc10.3, a push attempt whose journal `begin` line was written by an earlier version can show MISMATCH, because that line records no target ref; a MISMATCH on such a later check alone does not mean the push failed at the time. The MCP tool table pins (`tool_table_pin`) change with 0.3.0-rc10.3; compute them again as in [docs/MCP-QUICKSTART.md](docs/MCP-QUICKSTART.md) section 4.
+
+### Tests
+
+- `test/rc10.3-push-verify-target.test.mjs`: for `git.push` and `git.push_commits`, local and HTTPS (a loopback HTTPS fake): the commit only on a non-target branch is MISMATCH, on the target tip it is MATCH; an ancestor of the target tip, a missing target and a target the config does not allow give on_ref false; the common layer passes the plan's target to the read-back. These tests fail on 0.3.0-rc10.2.
+
+## 0.3.0-rc10.2 — internal release candidate, not released; superseded by 0.3.0-rc10.3
+
+Rework of the memory-ledger fix after the rc10.1 verification (a failed rename left the ledger `card` row with the complete arguments). Everything else is as in 0.3.0-rc10.1. `src/guard.mjs` is unchanged.
+
+### Fixed
+
+- With a memory server configured (`memory` in `gate.json`), the approval card is written under a temporary name (`.<card id>.json.tmp` in the cards directory) first, then renamed to its final name `<card id>.json`, and only then is the ledger's `card` row appended. In rc10.1 the `card` row was appended between the temporary file and the rename. What happens in each case:
+  - The card cannot be written (temporary file): no ledger row, no card, nothing sent; answered with JSON-RPC `-32603` (`MCP_GATE_INTERNAL`), as before.
+  - The rename fails: nothing is written to the ledger (no `card` row, no argument text), the temporary card is removed, no card, nothing sent; answered `-32603` (`MCP_GATE_INTERNAL`), the same answer as before. In rc10.1 this case left the `card` row with the complete arguments and a `card_failed` row.
+  - The ledger cannot record the `card` row: the card is removed again (its final name), no card, nothing sent; refused with `MCP_MEMORY_LEDGER_FAILED` ("could not record this write, so no card was issued"), the same answer as before. If the card cannot be removed, it stays without a row and is not usable (below).
+  - Normal path: unchanged answers (`MCP_APPROVAL_REQUIRED` with the card id); the card exists under its final name. The `card` row keeps the complete arguments and `args_sha256` as before, and now also carries the `card_id`.
+  - Servers without a `memory` entry write no ledger rows; for them the card is also written under the temporary name and renamed, with the same answers as before.
+  - The rc10 `card_failed` row is no longer written: no case writes to the ledger for a card that does not exist. Rows written by rc10 or rc10.1 stay in old ledgers and are read as before.
+- **Card without its ledger row:** since the row comes last, a gate that stops after the rename and before the row leaves a card under its final name with no `card` row. Such a card of a memory write is now refused by every reader: `guard mcp show`, `approve` and `deny` stop with `MCP_CARD_NOT_RECORDED` and do not show or sign it; `guard mcp cards` lists it as `unrecorded` without its arguments; the gate does not reuse it as the pending card and does not consume it when it is signed (it issues a new card instead). A card counts as recorded when the ledger has a `card` row with its `card_id` and server. A ledger that cannot be read, or whose chain does not verify, counts as not recorded. Cards of servers without a `memory` entry, and cards of tools that are not memory writes, have no ledger row and are not checked. A card issued before 0.3.0-rc10.2 has no `card_id` in its `card` row, so it counts as not recorded; the agent asks again and gets a new card.
+  - If the gate process stops between the temporary file and the rename, `.<card id>.json.tmp` stays in the cards directory; no reader accepts that name, as in rc10.1.
+  Change: `src/mcp/generic-gate.mjs` (the card write path and the card lookup), `src/cli/guard-mcp-cli.mjs` (`show`, `approve`, `deny`, `cards`).
+- Version 0.3.0-rc10.2 (`package.json`, `src/mcp/tool-table.mjs`, so the tool-table pin changes with it) and the version mentions in the documentation.
+
+### Tests
+
+- `test/rc10-l20-card-ledger.test.mjs`, now five tests:
+  - normal path: as before, and the `card` row names the card (`card_id`);
+  - the card cannot be written (cards directory mode 0500): unchanged;
+  - the ledger cannot be appended (ledger file mode 0400): unchanged;
+  - the rename fails: a test-only preload, given to the gate process with `node --require`, makes `fs.renameSync` fail in the cards directory; the ledger gains no row and holds no argument text of the call, no card or temporary file is left, the call is answered `-32603`, nothing reaches the upstream. This test fails on rc10.1 (d0b096e: the ledger gains `card` and `card_failed`) and passes on rc10.2;
+  - a card without its ledger `card` row (its row removed from the ledger by the test): `show`, `approve` and `deny` refuse it with `MCP_CARD_NOT_RECORDED`, `cards` lists it as `unrecorded` without its arguments, the gate issues a new card instead of reusing it, and a signed card whose row is removed is not consumed; with the row back, the signed card is consumed once.
+  The mode 0500 and 0400 cases are skipped when the tests run as root.
+
+## 0.3.0-rc10.1 — internal release candidate, not released
+
+Rework of the memory-ledger fix after the rc10 verification. Everything else is as in 0.3.0-rc10. `src/guard.mjs` is unchanged.
+
+### Fixed
+
+- As the verification asked: with a memory server configured (`memory` in `gate.json`), the approval card is now written under a temporary name (`.<card id>.json.tmp` in the cards directory) first, then the ledger's `card` row is appended, then the card is renamed to its final name `<card id>.json`. In rc9 and rc10 the `card` row, with the complete arguments, was appended before the card was written. What happens in each case:
+  - The card cannot be written: no ledger row (so no argument text in the ledger), no card, nothing sent; answered with JSON-RPC `-32603` (`MCP_GATE_INTERNAL`), as in rc9 and rc10.
+  - The ledger cannot record the `card` row: the temporary card is removed, no card, nothing sent; refused with `MCP_MEMORY_LEDGER_FAILED` ("could not record this write, so no card was issued"), the same answer as before.
+  - The rename fails after the row was recorded: the temporary card is removed, a `card_failed` row follows (code `MCP_CARD_WRITE_FAILED`, same `args_sha256`, `args_omitted: "card_not_issued"`), nothing sent; answered `-32603` (`MCP_GATE_INTERNAL`). In this case the `card` row keeps the complete arguments. This is the only remaining use of the rc10 `card_failed` row.
+  - Normal path: unchanged answers (`MCP_APPROVAL_REQUIRED` with the card id); the `card` row has the same fields as before (complete arguments, `args_sha256`) and the card exists under its final name.
+  - Servers without a `memory` entry write no ledger rows; for them the card is also written under the temporary name and renamed, with the same answers as before.
+  - If the gate process stops between the temporary file and the rename, `.<card id>.json.tmp` stays in the cards directory. No reader of the cards directory accepts that name (the gate, `guard mcp cards`, `show`, `approve` and `deny` read `<32 hex>.json` only), so it is never shown, signed or used.
+  Change: `src/mcp/generic-gate.mjs` (the card write path only).
+- Version 0.3.0-rc10.1 (`package.json`, `src/mcp/tool-table.mjs`, so the tool-table pin changes with it) and the version mentions in the documentation.
+
+### Tests
+
+- `test/rc10-l20-card-ledger.test.mjs`, rewritten as three tests:
+  - normal path: the `card` row carries the complete arguments and the call's `args_sha256`, the card exists under its final name, and no temporary file is left;
+  - the card cannot be written (cards directory mode 0500): the ledger gains no row and holds no argument text of the call, no card or temporary file is left, the call is answered `-32603`, nothing reaches the upstream;
+  - the ledger cannot be appended (ledger file mode 0400): `MCP_MEMORY_LEDGER_FAILED`, no ledger row, no card or temporary file, nothing reaches the upstream.
+  The second test fails on rc9 (0ccb73e) and on rc10 (4b7f79a) and passes on rc10.1. The failed rename is not tested (it cannot be caused from outside without a test hook).
+
+## 0.3.0-rc10 — internal release candidate, not released
+
+Fix for a memory-ledger finding of the rc9 verification, a smaller package, and a correction to the rc9 notes. `src/guard.mjs` is unchanged.
+
+### Fixed
+
+- With a memory server configured (`memory` in `gate.json`), the gate writes the ledger's `card` row, with the complete arguments, before it writes the approval card. When the card could not be written, rc9 left that `card` row as the last row for the call, so the ledger said a card was issued although none existed. The order is unchanged (the ledger row still comes first). When writing the card fails, the gate now appends a `card_failed` row: code `MCP_CARD_WRITE_FAILED`, the same `args_sha256`, and `args_omitted: "card_not_issued"` instead of the arguments. The call is still answered with JSON-RPC `-32603` (`MCP_GATE_INTERNAL`), no card exists and nothing is sent. The `card` row keeps the complete arguments, as every write row does. If the `card_failed` row cannot be written either, the call is answered the same way and the ledger keeps only the `card` row. Servers without a `memory` entry write no ledger rows, so nothing changes for them. Change: `src/mcp/generic-gate.mjs` (the card write is wrapped; no other code path changed). (Superseded in 0.3.0-rc10.1: the `card` row with the complete arguments stayed in the ledger for a card that was not written; rc10.1 writes the card first.)
+
+### Changed
+
+- `tools/run-tests.mjs`, the repository's test runner, is no longer in the package (`"!tools/run-tests.mjs"` in `package.json` `files`). The package has no `test/` directory, so it could only report that there were no tests. It stays in the repository and in the source archive. `npm test` of the package still runs the two demos.
+- Version 0.3.0-rc10 (`package.json`, `src/mcp/tool-table.mjs`, so the tool-table pin changes with it) and the version mentions in the documentation.
+
+### Not changed
+
+- `tools/discord-mock-receiver.mjs` (a local mock of the Discord webhook endpoint) stays in the package: `examples/loopback-demo.mjs` starts it, and `npm test` of the package runs that demo. It binds 127.0.0.1 only.
+- `tools/guard-live-e2e.mjs` and `tools/live-e2e-brief.mjs` stay: `--mode live` works from the package. `--mode fake` needs the source checkout and says so (`FAKE_MODE_NEEDS_CHECKOUT`).
+
+### Tests
+
+- `test/rc10-l20-card-ledger.test.mjs`: a memory server with write tools at `APPROVE`; the cards directory is made unwritable (mode 0500) from outside, with no test hook in the product. The call is answered `-32603` `MCP_GATE_INTERNAL`; nothing reaches the upstream; no card is written; the ledger gains exactly a `card` row and a `card_failed` row (`MCP_CARD_WRITE_FAILED`, same `args_sha256`, no argument text, no `card_id`); the ledger chain stays intact. With the directory writable again, the same call gets its card and one more `card` row, with no failure row. The test fails on the rc9 code (the ledger gains only the `card` row) and passes on rc10.
+
+## 0.3.0-rc9 — internal release candidate, not released
+
+Fix for a deep-nesting finding of the rc8 verification. `src/guard.mjs` is unchanged.
+
+### Fixed
+
+- A memory write nested 5000 levels or more left the gate without an answer (1000 levels was refused correctly). Cause, confirmed by reproduction: the argument digest is computed with the canonical JSON before the scan, the canonical JSON (`src/canon.mjs`) was recursive and overflowed the call stack from about 3000 levels, and the rejected request was dropped by the request loop's `catch`. Both canonical JSON implementations (`src/canon.mjs`, `src/mcp/canon.mjs`) are now loops with an explicit stack; their output is unchanged (compared with the recursive versions on random values). A write past the scan limits is answered `MCP_MEMORY_SCAN_INCOMPLETE` at any depth.
+- A failure while the gate handles a request is no longer dropped: the request is answered with a JSON-RPC error (`-32603`, `MCP_GATE_INTERNAL`), fail closed. (Correction, written for 0.3.0-rc10: when this failure is a card that could not be written for a memory write, the ledger already holds that call's `card` row; rc9 added nothing after it. See 0.3.0-rc10.1.)
+
+### Changed
+
+- A memory write whose scan is incomplete is refused (`MCP_MEMORY_SCAN_INCOMPLETE`) even when `secret_scan` is `"off"`. Before, it was let through and flagged in the ledger.
+
+### Tests
+
+- `test/rc9-gate-internal.test.mjs`: a failure while handling a call is answered with JSON-RPC `-32603` (`MCP_GATE_INTERNAL`); the next ping is answered; nothing reaches the upstream; no argument text is left in the ledger or the cards. (Correction, written for 0.3.0-rc10: the test's server has no `memory` entry, so no ledger row was involved. With a `memory` entry, the ledger kept a `card` row with the complete arguments for the card that was not written. That was fixed in 0.3.0-rc10.1.) The failure is caused from outside, without a test hook in the product: the cards directory is made unwritable (mode 0500) so that writing the approval card throws. The product code has no test switch, so nothing of this kind exists in production.
+- `test/rc9-deep-nesting.test.mjs`: writes nested 5000 and 100000 levels, as objects and as arrays, with `secret_scan` on and off, are answered without a timeout; the gate answers the next request; nothing reaches the upstream; the ledger keeps no arguments; a deep argument on a read tool is answered; 64 levels still pass the scan and 65 do not; both canonical JSON copies serialise 100000 levels.
+
+## 0.3.0-rc8 — internal release candidate, not released
+
+Fixes for the findings of the rc7 verification (verdict: conditional, provisional). `src/guard.mjs` is unchanged.
+
+### Fixed
+
+- the memory write scan could be passed by nesting. A `ghp_`-shaped token nested 70 levels deep was not seen and was stored in the upstream and in the ledger. The scan now reads at most 64 nesting levels, 100000 values and 4 MiB of text; a write that goes past a limit, or whose scan stops for any reason, is refused (`MCP_MEMORY_SCAN_INCOMPLETE`, nothing sent, arguments not kept in the ledger row, `args_omitted: "scan_incomplete"`). With `secret_scan: "off"` the row is flagged instead. The limits are in docs/MEMORY-OPS.md ("What the scan covers").
+- the notice-prefix check for memory writes compares after NFKC normalisation, lower-casing, removal of zero-width and other invisible format characters and white-space collapsing.
+
+### Added
+
+- the response summary of a failed request has four more message classes: `not_all_refs_readable`, `already_exists`, `no_commits_between` (now also for an errors[] entry) and `invalid_head_base`. Each errors[] entry now also carries `message_class` (the class of that entry's own message, `null` when it has none, `other` when it is not on the list); an entry with field head or base and code `invalid` is `invalid_head_base`. The raw text is still never kept.
+- the credential patterns include a 40-digit hex string and an AWS access key id (`AKIA`/`ASIA` + 16), in the memory write scan and in the response summary. Texts are also checked after NFKC folding with invisible characters removed. `github.pr_create` passes its own token to the summary, which erases any identifier equal to or containing it (compared in the process; the value is never recorded). A full git commit id is a 40-digit hex string and is refused in a memory write: write the short id. Limits that remain are in docs/MEMORY-OPS.md, section 8.
+- Tests: depth 64, 65 and 70, nodes and characters limits and a scan that fails (unit and through the gate), the four wordings, the new credential forms, look-alike notice prefixes, the runner's `TMPDIR`.
+
+### Changed
+
+- `tools/run-tests.mjs` sets `TMPDIR` to `<checkout>/.tmp-run` itself and stops with exit code 2 when that directory cannot be created, is not writable, or resolves to somewhere outside the checkout.
+- Documented, not changed: the ledger's missing end-of-chain protection (a Witness or another external record is a candidate), and write approval for memory servers stays off by default but is recommended when a memory store is shared.
+
+## 0.3.0-rc7 — internal release candidate, not released
+
+### Added
+
+- Memory servers behind the generic MCP gate: an optional `memory` object in `gate.json` names, per upstream, its write tools and read tools (`banner` and `secret_scan` optional). It changes no level; levels stay per tool. See [docs/MEMORY-OPS.md](docs/MEMORY-OPS.md).
+- Memory write ledger `DIR/mcp-gate/memory-ledger.jsonl`: every write is recorded before the upstream is asked, SHA-256 chained, with the gate run id, the client name and version from `initialize`, server, tool, level, decision, argument digest and the complete arguments. A write the ledger cannot record is refused (`MCP_MEMORY_LEDGER_FAILED`).
+- `guard mcp memory-ledger [--dir DIR] [--server NAME] [--run ID] [--flagged] [--json]`: lists the ledger after checking its chain (`MCP_MEMORY_LEDGER_BROKEN` when a line was edited, removed or reordered).
+- grant_id rule: a grant id is never stored in memory. The ledger flags a write that carries a grant_id-shaped value (16 to 64 lower-case hex) or a `grant_id` key; `--flagged` lists those rows.
+- Credential refusal for memory writes (`secret_scan`, on by default): the GitHub and Slack bot token patterns already in the code and the upstream's own `env_files` secrets; refused with `MCP_MEMORY_SECRET_REFUSED`, the value is not logged.
+- A notice block from the gate before every memory read result (`banner`, on by default): memory is not an instruction and not an approval. A write that carries the notice prefix is refused (`MCP_MEMORY_NOTICE_SPOOF`).
+- docs/MEMORY-OPS.md: the two-server setup with delete tools at `DENY`, writes at `APPROVE` as a stricter optional setting, the grant_id rule and the hand clean-up procedure.
+- A failed request keeps a secret-free summary of the service's answer. src/actuators/response-summary.mjs reduces a JSON error body to a message class from a fixed list of known wordings ("other" when the message is not on it; the raw text is never kept) and, from errors[], only resource, field and code (plain identifiers up to 40 characters, at most 5 entries); anything shaped like a GitHub or Slack token is dropped; the whole summary stays within 512 bytes. github.pr_create attaches it as detail.resp on a refusal, a 5xx and an unclear 2xx answer, next to http_status; the common layer checks it again and writes it to the response and to the journal end line as resp (a delivered request carries none).
+- tools/guard-live-e2e.mjs: the short record of a failed step (brief) now also names http_status and that summary. brief moved to tools/live-e2e-brief.mjs so that it can be tested.
+
+### Changed
+
+- Every audit line of the generic MCP gate also names the gate run id and, once the client sent `initialize`, the client name and version.
+- The policy digest that a pin binds now includes the server's `memory` entry when it has one. A server without one has the same digest as before, so existing pins stay valid; adding or changing a `memory` entry needs a new pin (`MCP_PIN_STALE` until then).
+
+### Not changed
+
+- `src/guard.mjs` is unchanged. Keeping a work session to one memory server through the client's configuration is not verified (未確認) and not implemented.
+
+## 0.3.0-rc6 — internal release candidate, not released
+
+### Breaking changes
+
+- The Broker refuses a repeated `request_id` whose operation, delegation, agent or arguments differ from the first request (`REQUEST_ID_REUSED`, nothing runs). Before, such a repeat was answered with the earlier result. A repeat of the same request still gets the earlier answer (`duplicate: true`). Requests journaled by an earlier version are compared by operation kind only.
+
+### Fixed
+
+- `quit` now stops the Broker about 100 ms after it answers, even while other connections stay open, and removes the socket and ready files (as on SIGTERM). Before, the Broker kept running until every connection closed.
+- The `SHA256SUMS` file in the source tree did not match 33 files and did not list 7 new ones. It is regenerated, and a test checks that it lists exactly the files of the tree with their current sha256.
+
+### Added
+
+- `packaging/update-sums.sh` (regenerate or `--check` `SHA256SUMS`) and `packaging/build-source-archive.sh <commit> <outdir>`, which builds the source archive and refuses it unless the archive's own `SHA256SUMS` lists exactly its files with matching sha256.
+
+### Changed
+
+- QUICKSTART and LIMITATIONS state that the generic MCP gate decides per tool, not per argument, with the example of a memory server: a work memory add and a non-work memory add cannot be told apart; run two memory servers as two upstreams to treat them differently.
+- Documentation only (later addition, same version): the two-memory-server example now says to set the delete tool(s) of `work-memory` to `DENY` or `APPROVE`, not `ALLOW`, and that the agent chooses which store to write to, so a non-work memory add sent to `work-memory` cannot be stopped by Guard. Section 13 of docs/MCP-QUICKSTART.md now carries the same memory example and the two-server workaround.
+- Documentation only (later addition, same version): the delete-tool example now names `delete_observations` as well as `delete_entities` and `delete_relations`, and the `work-memory/*` set to `ALLOW` example in QUICKSTART, LIMITATIONS and section 13 of docs/MCP-QUICKSTART.md now says "(except its delete tools, below)".
+
+## 0.3.0-rc5 — internal release candidate, not released
+
+Tool definitions in the generic MCP gate are decided one definition at a time, with a review card that shows what changed; cards can be shown and denied from the command line; MCP shell tools can use the owner's grants; the Broker refuses unknown request fields and journals policy changes; the test suite passes from a long checkout path.
+
+**Breaking changes**
+- The generic MCP gate's pin file has a new format. A pin written by an earlier version is not used: calls are refused with `MCP_PIN_OUTDATED`, and the message names the pin file. Run `guard pin mcp` again to re-pin, then decide each tool again (`guard pin mcp --decide SERVER/TOOL=LEVEL`, or `guard mcp approve --card ID --decide LEVEL` on its review card). `DENY` rules in `gate.json` are kept.
+- Pinning again no longer carries a level over to a tool whose definition changed: that tool is `UNDECIDED` until you decide it.
+- Seven MCP shell tools have a new optional `grant_id` argument, so their tool list changed: recompute `tool_table_pin` (section 4 of docs/MCP-QUICKSTART.md).
+- The Broker refuses an `actuate` / `actuate_prepare` request with a field or argument it does not know (`REQUEST_FIELD_UNKNOWN`, `ARGS_UNKNOWN_FIELD`); `git.push` also refuses one in its own checks (`GIT_ARGS_BAD`). A client that sent extra fields must stop sending them.
+
+**Fixed**
+- `git.push` ignored arguments it does not know: a request with `force_with_lease: true` (or a misspelt key) under a pre-approving delegation ran a normal fast-forward push without a card. It is now refused and nothing runs; the same holds for every built-in operation kind and for unknown top-level request fields.
+- In the generic MCP gate, a tool whose definition changed kept the level the owner had set for the old definition after a new pin. Each definition now needs its own decision.
+- The test suite failed from a checkout path longer than about 100 bytes, because test Unix sockets went over the 107-byte limit. Test sockets now go to a short directory (the checkout's `.tmp-run`, then `TMPDIR`, or `GUARD_TEST_SOCK_DIR`), with a clear error when none is short enough.
+
+**Added**
+- Review cards in the generic MCP gate: a call to a new or changed tool sends nothing and returns a card showing each changed field before and after. Changed definitions are not offered in `tools/list` until decided.
+- `guard mcp show --card ID` (the whole card) and `guard mcp deny --card ID [--reason TEXT] [--yes]` (refuse it; the same call stays refused until the card expires). `guard pin mcp --decide SERVER/TOOL=LEVEL` and `--accept-new`; `guard mcp approve --decide LEVEL` on a review card.
+- A change journal for the generic MCP gate (`DIR/mcp-gate/policy-journal.jsonl`): pins, decisions, card approvals and denials, with definitions before and after, the time, the OS user and the command. Lines are chained by SHA-256.
+- The Broker journals policy changes: each change of the delegations file (before and after SHA-256, delegations added and removed, file owner) before it decides a request on it, the Broker settings at start (one SHA-256 per setting), and the OS user and command for grants issued and revoked. A failed journal write refuses the request (`POLICY_JOURNAL_FAILED`). `guard journal policy [--dir DIR] [--json]` shows them after the journal chain check.
+- MCP shell tools `git_push`, `git_push_commits`, `mail_send`, `discord_post`, `http_request`, `github_release` and `slack_post` take an optional `grant_id`. With a grant the owner issued, the call runs without a card inside the grant's limits; a grant call that cannot run is refused and never becomes a card. `payment_refund`, `resource_delete`, `authority_grant` and `file_delete` always take a card.
+- `guard grant issue --json` prints the new grant as one JSON line (`grant_id`, kind, target, uses, expiry) for scripts.
+
+**Changed**
+- Card displays and approve / deny / grant result lines start with the time in ISO 8601 with milliseconds and this machine's UTC offset (for example `2026-12-15T10:00:00.123+09:00`).
+- `guard --help` lists the new commands and options.
+
+## 0.3.0-rc4 — internal release candidate, not released
+
+Fixes to the strict doctor, to how `guard` creates directories, to the built-in MCP shell's tool pin, to `guard try` without a terminal, and to the commands `guard` prints. The Guard CLI package `0.1.0-preview.4` is unchanged.
+
+**Fixed**
+- `guard doctor --profile strict` passed any Broker user that exists and is not root or the user running the check, such as `nobody` or `daemon`, even when the Broker's files belonged to someone else. It now compares the declared Broker user's uid with the real owner of the Broker directory, the socket directory, the active Broker config and the secret files (evidence key, anchor repository token, witness key). The owner is read without following symlinks. A mismatch fails and names the path, the expected user and the owner's uid.
+- The secret files used to be required to belong to the user running the check, which a separate Broker user can never satisfy. In a strict workspace they must now belong to the Broker user. The Broker directory is private (`0700`), so run the check as the Broker user or as root; as another user the files cannot be inspected and show as missing.
+- In the layout the strict profile recommends, the check failed when run as the Broker user (the only user that can read the Broker's config) and failed a workspace with search bits for group or others, which the Broker user and the agent need to reach `broker/`, the signer files and the socket. Running as the Broker user now passes when `guard.json` declares a separate agent user and the workspace belongs to the owner; the recommended mode is `0710` with the Broker user and the agent user in the workspace group (`o+x` is not needed when they share it), and the check accepts `0710` and `0711`, while read or write bits for group or others still fail. New rows check the folders above the workspace (`parent folders`) and the folders holding the signer files (`signer folder`). A Broker config this user cannot read now says to run the check as the Broker user or root. `guard init --profile strict` prints the matching steps (`chmod 0710` on the workspace and `owner/`, the agent's group on `run/`, `--socket-mode 0660`, and the check as the Broker user).
+- A Unix socket path over 107 bytes was refused without saying why for the approval receiver's `socket_path`, `guard-anchor-witness serve --socket` and the Broker config's `anchor.witness_socket.path`. Each now says the path is too long, with its length and the 107-byte limit. The codes: the approval receiver's path is now also checked when the config is loaded, and there the refusal is `STARTUP_CONFIG_BAD_VALUE` (before, such a path reached the receiver and failed with `M8_RECEIVER_SOCKET_UNSAFE`); at listen the receiver still refuses it with `M8_RECEIVER_SOCKET_UNSAFE`; witness serve with `WITNESS_SOCKET_BAD`; the Broker's `anchor.witness_socket.path` with `ANCHOR_CONFIG_BAD`.
+- The Broker user name is looked up only when it is a plain account name (letters, digits, `_`, `.`, `-`; no leading `-`).
+- It now also checks the owner-side files: `guard.json` and the owner signer files must belong to the workspace owner or root, never to the Broker user, and must not be writable by group or others; the workspace directory must not belong to the Broker user.
+- A folder swapped for a symbolic link between the `/proc` and `/sys` check and the mkdir was followed: the directories were created outside the checked path, and a link to `/proc/self` made the command hang. Directories are now made one level at a time, each through the open directory above it and never through a symlink. A swapped folder fails with `PATH_CHANGED` and what had already been made is removed; limits on the number of levels and on time (`PATH_TOO_DEEP`, `PATH_TIMEOUT`) mean it can no longer wait forever. Each path component is checked (not empty, not `.` or `..`, no `/` or NUL).
+- `guard init --profile strict` now refuses, before it creates anything, a location below a folder that does not belong to this user, the Broker user or root, or that group or others can write to (`GUARD_DIR_UNTRUSTED`). `guard doctor` warns that with a single OS user the ownership of the parent folders cannot be guaranteed.
+- Where `/proc/self/fd` cannot be used, the same steps run on paths: a swap is found afterwards, what was created is removed where it can still be reached, and the cleanup is written to a journal when the caller gives one. A directory can briefly exist in the wrong place in that case (see `docs/LIMITATIONS.md`).
+- `guard init --profile strict --agent-user NAME` records the OS user the agent runs as (`agent_user` in `guard.json`). `guard init` refuses to run as that user (`GUARD_RUNNING_AS_AGENT`), and `guard doctor --profile strict` fails when it runs as that user or when it is the Broker user; without `agent_user` it warns.
+- The built-in MCP shell's `tool_table_pin` covered only each tool's name and input schema, so a changed description or annotation started without complaint. It now covers name, title, description, input and output schema and annotations, like the generic gate's pins.
+- `guard try` without a terminal signed the practice card with the owner key and pushed without asking. It now signs nothing unless `--yes` is given.
+- The commands `guard mcp wrap-config` prints (unwrap-config, pin) now carry the `--dir` it used; before, the printed restore command failed with `GUARD_MCP_BACKUP_MISSING` for any workspace other than the default one. The README's generic gate lines now use the quickstart's `--dir ~/guard-ws`.
+- `guard init --profile strict` followed a symbolic link that already existed in the workspace path, and checked only the folders above the link's target. A path through a symbolic link is now refused before anything is created (`GUARD_DIR_UNTRUSTED`), also when the link appears or disappears while the path is being checked, and the folders above the path as written must belong to this user, the Broker user or root. The light profile still follows a link that exists when the command starts (see `docs/LIMITATIONS.md` for the measured figure).
+- A directory made and then moved or replaced before it could be opened was not recorded, and the error said nothing was created. It is now removed when it can still be identified, and otherwise named in the error as left over and written to the cleanup journal.
+- `guard doctor` showed a symbolic link in place of a key file or directory as mode `777`; it now says it is a symbolic link. When `guard init` stops because a folder was replaced, the message names any folders it could not remove.
+- `guard-metrics` reports an empty journal as `empty journal(s) (0 rows)` instead of a file that is not Guard evidence.
+- `guard-mcp --explain` knows `GRANT_FORBIDDEN_OP`, `GRANT_UNKNOWN`, `BATCH_CARD_NOT_PENDING`, `REFUSED`, `APPROVE_NS_MISMATCH`, `GUARD_DIR_NOT_WRITABLE`, `GUARD_INTERNAL_ERROR` and `GUARD_MCP_BACKUP_MISSING`.
+- The MCP tool list and instructions are plain English (the Japanese copy of the approval sentence is removed).
+- `examples/first-operation.mjs` run from this pack says it needs the Guard CLI package instead of failing with `ERR_MODULE_NOT_FOUND`.
+- `guard doctor` reports podman as an INFO row: it is only looked up, never run.
+
+**Changed**
+- A `tool_table_pin` made by an earlier version is refused with `TOOL_TABLE_PIN_OUTDATED`; compute it again as in `docs/MCP-QUICKSTART.md` section 4 (`guard doctor` says so too). Because the tool descriptions changed, a pin made by 0.3.0-rc4 before this fix gives `TOOL_TABLE_PIN_MISMATCH` and needs the same step.
+
+## 0.3.0-rc3 — internal release candidate, not released
+
+Fixes from a first-user check of 0.3.0-rc2. The Guard CLI package `0.1.0-preview.4` is unchanged.
+
+**Fixed**
+- The `/proc` and `/sys` check resolved the path as text, so a symlink followed by `..` (for example `LINK/../x` with `LINK` pointing into `/proc`) passed the check while mkdir went into `/proc`. The check now resolves the path the way the kernel does (existing parts through their real path, `..` applied to the resolved directory) and mkdir creates exactly the path that was checked.
+- `tools/guard-charter.mjs init --dir` and `examples/loopback-demo.mjs --workdir` now use the same check (`CHARTER_DIR_PSEUDO_FS`; the demo exits 2 with a next step). Every recursive mkdir of a directory named on a command line (`--dir`, `--workdir`, `--evidence-dir`) goes through it; the remaining ones create subdirectories inside a directory the tool made or checked itself.
+- `examples/loopback-demo.mjs` exits 130 on SIGTERM, SIGINT or SIGHUP after removing its working directory; a second signal, or a clean-up longer than 8 s, ends it at once.
+- `guard-metrics` on a workspace made by `guard init` stopped at `broker/delegations.json` ("not a Guard evidence row", exit 2). A directory scan now takes a `*.json` / `*.jsonl` file only when it reads as Guard rows (a JSON array of rows, or JSON Lines whose first line is a row) and never known configuration files; the files it left out are named on stderr. A file named directly is still read as before.
+- `guard doctor --profile strict` passed a strict workspace whose Broker user is `root`. It now fails when the Broker user is root (uid 0), does not exist, or is the user running the check.
+- `guard mcp approve` without a terminal signed without asking. It now signs only with `--yes` there; on a terminal it asks `[y/N]` as before. There is no `guard mcp deny`: an unsigned card never runs and expires on its own (900 s by default).
+- `guard-approve-mcp approve --statement ... --sig-file ...`: a refused signature now names the SSH namespace the workspace verifies and the `ssh-keygen -Y sign -n` form to use.
+
+## 0.3.0-rc2 — internal release candidate, not released
+
+Fixes from a first-user rehearsal of 0.3.0-rc1. The Guard CLI package `0.1.0-preview.4` is unchanged.
+
+**Fixed**
+- A `--dir` or `--evidence-dir` under `/proc` or `/sys` made `guard init` and `tools/guard-live-e2e.mjs` hang (a recursive mkdir that never returns there). A shared check now runs before the recursive mkdir of the directories `guard` and `tools/guard-live-e2e.mjs` are given: it walks up to the nearest existing directory in a bounded number of steps and refuses `/proc` and `/sys`, also behind a symlink (`GUARD_DIR_PSEUDO_FS`, `EVIDENCE_DIR_PSEUDO_FS`). Regression tests run these commands with a hard timeout. (0.3.0-rc3 closes the remaining cases below.)
+- `guard-approve-mcp approve --key ... --confirm ...` in a light workspace was refused without a reason: the light profile verifies the namespace `immune-guard-test-v1`, the CLI signed in `immune-guard-approve-v1`. The namespace now comes from the workspace (`--dir`, or the workspace holding `--socket`); a different `--ns` is refused before signing (`APPROVE_NS_MISMATCH`), and a refusal after signing in the default namespace names the likely cause.
+- `guard approve --list` / `-i` was always empty for a `guard init` workspace without saying why: it lists the Broker's own cards only, and now prints where MCP-client cards (`guard-approve-mcp`) and generic-gate cards (`guard mcp cards`) wait. The README has a table of the three entry points.
+- `guard grant issue` said the agent names the grant in its request; it now says that clients of the Broker socket do, and that the MCP shell's tools do not take a `grant_id` in this release.
+- `guard doctor --profile strict` passed a hardened light workspace. It now fails it (`separate OS user`); a strict workspace passes only when its Broker user exists and is not the user running the check.
+- `guard-metrics DIR` on a Broker directory stopped at the pretty-printed `actuator-config/*.json` with advice about a torn line. In a directory it now skips `actuator-config/` and JSON object files; the advice for a file that is not a log names the journal.
+- `guard mcp approve` signed on a terminal even when the owner answered "n". It now asks `[y/N]` on a terminal and signs only after "y" (`--yes` skips the question).
+- `SHA256SUMS` listed the four historical Guard CLI tarballs, which are not in the repository, so a plain `sha256sum -c SHA256SUMS` exited 1. It now lists exactly the repository's files; the tarball digests stay in `release-manifest.json` and the README.
+- `guard init` into a directory the user cannot write ended with `GUARD_INTERNAL_ERROR EACCES`. It now stops first with `GUARD_DIR_NOT_WRITABLE`, the directory and a next step; any other permission error is reported as `GUARD_PERMISSION_DENIED` with the path.
+- A malformed revocation list (`krl`) for grants now stops the Broker at start (`GRANT_KRL_BAD`) instead of failing every later check.
+- The notification hook also removes URL userinfo written with an upper-case scheme, percent-encoded `/` or `@`, backslashes, a web scheme with one slash or none, or several `@`.
+- `guard <command> --help` prints the command list (exit 0) for every command, without needing a workspace.
+
+**Documentation**
+- README: which part of the repository you have and where each card is approved; grants and MCP clients; strict doctor and light workspaces. MCP quickstart: the light-workspace approval without `--ns`, `guard-metrics` on a workspace, the catch-all `"*": "DENY"` answering `MCP_TOOL_UNKNOWN`, audit lines of `ALLOW`, `GUARD_MCP_BACKUP_MISSING`. Limitations: socket path length (107 bytes), `/proc` and `/sys`, `guard try` without a terminal, grants and MCP clients, the three approval entry points.
+
+## 0.3.0-rc1 — internal release candidate, not released
+
+The Guard CLI package `0.1.0-preview.4` is unchanged. This release candidate adds real GitHub and Slack endpoints that the Broker owner enables, a generic MCP gate, approval tools (budgeted grants, per-kind logged paths, batch and interactive approval, a notification hook), Tier 2 journal anchors and a strict profile. Verified on one Linux machine with local repositories and local HTTPS fakes; runs against live accounts are not part of the recorded verification. Limits: [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+
+Correction, written for 0.3.0-rc10.3: runs against real GitHub and Slack services were done later. They are listed by date and version under 0.3.0-rc10.3 (Documentation).
+
+**Getting started**
+- New `guard` command (`bin/guard.mjs`): `guard init` creates a ready-to-run workspace with nothing to edit by hand (owner key, signer files, Broker state, an owner-signed charter, the MCP shell config with computed pins, a Claude Code / Cursor / generic client snippet, a local practice repository); `guard try` runs one protected push end to end (card, owner signature, push, read-back, journal check); `guard doctor` is an offline self-check; `guard up` / `guard down` start and stop the workspace's Broker by recorded pid; `guard anchor verify` checks a journal.
+- Eleven gated tools (the ten of `0.2.0-rc1` plus `git_push_commits`); the tool table, the server version (`0.3.0-rc1`) and so the pin changed, so existing configs need their pin recomputed (`guard init` does this for a new workspace).
+- The default `light` profile (`profile: "light"`, host option `signer_mode: "local"`) lets one OS user run the Broker, the MCP shell and the owner's signer files; the config written by `guard init` now starts `guard-mcp` as printed (checked by an automated test that starts the snippet and reads `tools/list`). The strict profile keeps root-owned signer files.
+- `guard try` can be run repeatedly: the journal is kept, a practice repository that already has the same content is handled, and a failure always names its reason. `guard init` removes what it created if a step fails (for example no C compiler), so the same command can be run again after the fix.
+- The light profile (one OS user) states its boundary in `guard init`, `guard doctor`, `guard up` and the README: the owner signature is enforced, but credentials are not isolated from an agent that runs as the same OS user with a shell. The strict profile (`--profile strict --broker-user NAME`) prints the root steps for a separate Broker user and never runs them.
+
+**Operations**
+- `git_push_commits` (`git.push_commits`): push existing commits (several commits and files, dotfiles included) as a git bundle, fast-forward only, with the new tip bound by the owner's signature; new branches only through `ref_patterns`; `protected_paths` keep workflow files off the logged path. `git_push` is unchanged.
+- `slack_post` now targets the Slack Bot API (`chat.postMessage`), classifies `ok:false` answers and HTTP 429 (`SLACK_NOT_IN_CHANNEL`, `SLACK_CHANNEL_NOT_FOUND`, `SLACK_AUTH_FAILED`, `SLACK_RATE_LIMITED` with `retry_after_s`, `SLACK_API_ERROR`). `github_release` sends the GitHub API version and user agent headers and reports `GITHUB_AUTH_FAILED`. Both accept the real service origin only with `real_endpoint: true`, accept loopback HTTPS with a private CA only for `127.0.0.1` (`test_only` + `test_ca_file`), verify certificates, never follow redirects, and keep the token in the Broker. Tests use a local HTTPS server only.
+- Production MCP host `src/mcp/prod-host.mjs` with an owner-signed charter (`tools/guard-charter.mjs`).
+- `github_pr_create` (`github.pr_create`, target `github-pr:<owner/name>`): open one pull request through the GitHub REST API (`POST /repos/{repo}/pulls`, read back by number). The owner's signed card binds the repository, head, base, title and the body's hash; `bases` and `head_patterns` limit where it can point. The real origin `https://api.github.com` is accepted only with `real_endpoint: true`; redirects are never followed and the token never appears in a card, the journal or an answer. Example: `examples/actuator-config/github.pr_create.json.example`.
+- `git_push_commits` over HTTPS is checked against a local HTTPS git server: the token file (0600) reaches git only through a file descriptor (never the URL, arguments, environment or git config), multi-commit and multi-file pushes to a new feature branch and fast-forwards are read back, and force, `+` refs, unlisted refs and tags are refused before any request.
+- `git_push_commits` against a real endpoint: the time limits now fit a real network (30 s per git call and 90 s per resolve or push by default, instead of 5 s / 20 s). `step_timeout_ms` (1000–60000) and `total_timeout_ms` (5000–120000) in `git.push_commits.json` can change them; a value outside the range, or a total below the step, is refused (`GIT_TIMEOUT_BAD`). The Broker's wait for the operation and the Guard's channel to the Broker (now up to 300 s) are longer than the actuator's own limit, so a slow push ends as `GIT_TIMEOUT` instead of being cut off first.
+- A slow or failed network read is no longer reported as a changed target: when the second look at the target right before sending fails (timeout, network or operation error, exception), the answer carries that failure's own code (`GIT_TIMEOUT`, `TARGET_RESOLVE_FAILED`, ...) with `UNRESOLVED` and nothing is sent; `TARGET_CHANGED` is kept for a second look that succeeds and finds something other than what the owner signed. The same holds for the last tip check inside the push.
+- `tools/guard-live-e2e.mjs`: an end-to-end check of the GitHub (push and pull request), Slack and Discord operations. A passed check now keeps non-secret audit facts in its summary (`branch`, `head_sha`, `pr_number`, `record_ref`); the token scan is unchanged. `--mode fake` (default) runs everything against local HTTPS fakes with a throwaway owner key and needs no network; `--mode live` drives a running Broker over its socket and signs with the owner's SSH key, can verify that a token file is unreadable for the current user (`--secret-check-path`), never prints a token, and exits 0 only when every check passed.
+- Journal anchors: an anchor-sink layer with the existing local tail anchor (byte-identical) and an optional independent witness that can be required, fail-closed, for high-risk operations; `tools/guard-anchor.mjs verify`.
+- The Broker now reads the top-level `anchor` config key (`require`, optional `witness`), so the two-tier anchor takes effect when the Broker starts; a bad policy or an unusable required witness stops the start. `guard anchor verify` applies the Broker's own permission rules: the journal, its anchor and the keys must have no group or other bits (`0600`), otherwise it reports `JOURNAL_BAD_PERMS` / `JOURNAL_ANCHOR_BAD_PERMS`.
+- Known limit, now documented: a witness log kept under the same OS user as the journal can have its tail cut together with the journal, and the witness alone cannot detect that; use another OS user or host for the witness.
+- Tier 2 anchors for real: `tools/guard-anchor-witness.mjs` is a witness daemon meant to run as its own OS user. It keeps its own HMAC-chained log under its own key, a MAC'd state file and an init sentinel, answers over a local Unix socket (mode 0660, optional peer-uid allowlist through SO_PEERCRED, optional non-dumpable preload), returns a receipt `{seq, last_mac, witness_mac}` for every confirmed anchor, refuses a lower seq or another body at a seq it holds, and refuses to start when its state is missing, rolled back or inconsistent with its log (the log and the state deleted together included). The Broker side (`anchor.witness_socket`: socket path and pinned key id) holds no witness key; an unreachable witness, a timeout or a receipt that does not match runs nothing.
+- `anchor.git`: an anchor repository. Each confirmed anchor is one hash-linked line appended as a new commit, pushed without force (a local bare repository, or HTTPS through the same token-on-a-file-descriptor transport as the git operations) and read back; a remote branch that moved back, was replaced or deleted, a lower seq or another body at the same seq is refused, and so is an unreachable remote.
+- `guard harden` writes the strict Broker config (a required Tier 2 anchor, no logged-path uids; `--apply` puts it in place and keeps the previous file). `guard doctor --profile strict` checks the strict invariants: the anchor requirement, every Tier 2 sink reachable and consistent, the owner signer and secret files, no group- or world-writable directory, socket or hook, every `logged_*` list empty and no test-only override.
+- `guard anchor verify` (`--witness-dir` / `--witness-receipt`, `--git-dir` / `--git-receipt`) and `tools/verify-actuate-record.mjs` (`tier2`) check the Tier 2 records offline: every record covered by the journal, every confirmation the journal names present at the sink, and a receipt's witness MAC or commit.
+
+**Approval tools**
+- `guard grant issue | list | revoke`: a budgeted, time-limited delegation (namespace `immune-guard-grant-v1`), signed with the owner key and checked by the Broker against the owner's own signer file; each use is journaled before the operation starts, so a restart never restores budget. Authority-widening and high-risk kinds, `mcp.call` and hard-protected refs are never grantable; no MCP tool can issue a grant.
+- Logged (no-card, journaled) paths per operation kind, empty by default: `logged_refs` (`git.push`, `git.push_commits`) and `logged_channels` (`slack.post`); `LOGGED` tools in the generic gate.
+- `guard approve --batch` (one signature, up to 10 cards of one kind, no high risk, used once), `guard approve -i` (interactive), `--list` and `--deny`.
+- Metadata-only notification hook (Broker key `notify`) and new `guard-metrics` figures: grant consumption rate, batch approval ratio and owner approval time.
+
+**Hardening**
+- Git calls to a remote no longer block the Broker: they run as asynchronous child processes, and other requests are answered while a slow remote is pending. The git time limits and the Guard's channel to the Broker are bounded consistently (fail-closed).
+- `github_pr_create`: an HTTP 2xx answer without a PR number is `UNKNOWN` (the pull request may exist), not `NOT_SENT`.
+- The grant verifier reads the owner signer file and the revocation list once at start and keeps them in memory; a symlinked or group/other-writable file is refused, so replacing them later cannot admit a forged grant.
+- `guard harden` never writes through a symlink (the `.tmp` file is created with `O_CREAT|O_EXCL|O_NOFOLLOW`, the destination and backup are checked with `lstat`).
+- `guard doctor --profile strict` checks the active `guard-broker.json` (an unapplied strict file does not count) and exits at once, without waiting on a timer.
+- Grant signature files go to a private workspace directory, never `os.tmpdir()`.
+- `tools/guard-live-e2e.mjs --evidence-dir` refuses a group- or world-writable directory, bundles the code version, a non-secret config snapshot and OS-isolation facts, and works from an extracted tarball without `.git`.
+- The notification hook removes URL userinfo (`https://user:secret@host`) from every target before anything else.
+
+**Generic MCP gate**
+- Any stdio MCP server can run behind the Guard: `guard mcp serve --server NAME` relays an upstream's tools and classifies every call as `ALLOW`, `LOGGED`, `APPROVE` (a card the owner signs, used once) or `DENY`; a tool the policy does not name, or one that is not pinned, is `DENY` (fail-closed). Audit lines record tool, argument digest and result digest, never a secret.
+- `guard pin mcp` records an owner-signed SHA-256 of every upstream tool definition and of the upstream start command and policy. A changed description or schema, or a new tool, disables that tool at once (`MCP_TOOL_DRIFT_DETECTED`); a bad or outdated pin is refused (`MCP_PIN_SIGNATURE_INVALID`, `MCP_PIN_STALE`).
+- `guard mcp wrap-config` / `unwrap-config` point an existing client config's stdio servers at the gate and back, with a byte-for-byte backup that `unwrap-config` verifies before restoring; `guard mcp cards` and `guard mcp approve --card ID` handle the cards.
+- New Broker operation `mcp.call` (`src/actuators/mcp-call.mjs`, example config `examples/actuator-config/mcp.call.json.example`): one tool call on a configured upstream, always with the owner's signed card, bound to the arguments, the pinned tool definition and the upstream start digest.
+- Upstream secrets go through `env_files` (0600 files, handed only to the upstream process, redacted from answers) with an environment allowlist. Light-profile limit, documented: a program of the same OS user can read those files, the backup that `wrap-config` keeps, and a running process's `/proc/<pid>/environ`.
+- `guard doctor` reports Linux isolation facilities read-only: `bwrap` and `unshare` are run once with a no-op command in new unprivileged namespaces, `podman` is only looked up; no `sudo` or package manager is run. Section 13 of `docs/MCP-QUICKSTART.md` describes the workflow.
+- `guard mcp approve` shows the complete arguments of a card (no cut-off), with bidi controls, zero-width and other invisible characters as visible `\uXXXX` escapes; a call whose arguments are too long to show in full gets no card (`MCP_ARGS_TOO_LARGE_FOR_REVIEW`), and a card whose text does not match its call's digest is not signed (`MCP_CARD_ARGS_MISMATCH`).
+- The gate checks its own files before trusting them: `mcp-gate` must be a `0700` directory of the user, and `gate.json`, `owner_signers` and the pin files regular files of the user that group and others cannot write; a symlink, another owner or a writable mode fails closed (`MCP_CONFIG_SYMLINK`, `MCP_CONFIG_NOT_OWNER`, `MCP_CONFIG_BAD_MODE`). `wrap-config` never writes through a symlink in `secrets/` (`GUARD_MCP_SECRETS_SYMLINK`).
+- Each upstream runs in its own process group, ended as a whole (`SIGTERM`, then `SIGKILL`) when the upstream exits early, the client disconnects or the gate gets a signal, so no grandchild process stays behind.
+- `guard mcp unwrap-config` stops without changing anything when the client config was edited after wrapping (`GUARD_MCP_CONFIG_EDITED`); `--force` restores the backup anyway.
+- `guard-mcp --explain` also covers the `GUARD_*`, `GIT_*`, `IFC_*` and `MCP_*` code families, and `guard-mcp` adds a `GUARD_HINT:` line (start the Broker first with `guard up`) after `STARTUP_GUARD_FAILED` / `PROD_HOST_SOCKET_BAD`.
+- Light-profile limit, stated plainly in the README and section 13: an agent with a shell as the same OS user can edit the gate's files or sign with the passphrase-less local owner key and so get around the gate; real isolation needs a separate OS user (strict profile).
+- The gate reads and checks `owner_signers` once at start and keeps it in memory; pin and card signatures are verified against that copy (written to a fresh private file for `ssh-keygen`), so swapping the file or a symlink in after start cannot make another key count as the owner's.
+- `guard mcp approve` and `guard mcp cards` also make Unicode tag characters, variation selectors, line and paragraph separators and blank filler characters (for example `U+3164`, `U+2800`, `U+034F`) visible as `\uXXXX` / `\u{XXXXX}` escapes.
+- The start-up warnings of `guard up`, the MCP shell and `guard mcp serve` state the light profile's same-OS-user limit in the same words. Documented POSIX limit of the process-group clean-up: a descendant that calls `setsid()`, or a gate killed with `SIGKILL`, can leave a process running.
+
 ## 0.2.0-rc1 — Broker pack and MCP shell (release candidate, Linux)
 
 The Guard CLI package `0.1.0-preview.4` is unchanged. This release candidate covers the rest of this repository: the Linux Broker pack and a new MCP shell, in one tree. It has been verified on one Linux machine and has not yet been run against real external services.

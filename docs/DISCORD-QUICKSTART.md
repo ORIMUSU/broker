@@ -15,7 +15,7 @@ An agent that can post to Discord holds a send tool. Here the agent calls the Gu
 
 **Supported and measured: one Linux machine, two OS users, Discord Webhook.** The Broker runs as `owner`; the agent runs as a different, sudo-less user `agent`. This is privilege separation by "a separate OS user the agent cannot read, or a separate machine" — and this procedure covers **only the first half: a separate OS user on a single machine.** A separate machine is not covered here. If your agent can run as `owner` (or become root), nothing below protects you.
 
-Not covered: Slack, email, payments, other chat services, a separate Broker machine, production approver mode (`createSshVerifier({mode:'prod'})`, root-owned config).
+Not covered here: Slack (the MCP shell's `slack_post` operation, see [MCP-QUICKSTART.md](MCP-QUICKSTART.md)), email, payments, other chat services, a separate Broker machine, production approver mode (`createSshVerifier({mode:'prod'})`, root-owned config).
 
 ## 0. Prerequisites
 

@@ -1,5 +1,6 @@
 {
-  "api_base": "http://127.0.0.1:8085",
+  "api_base": "https://slack.com",
+  "real_endpoint": true,
   "token_path": "/var/lib/guard-broker/secrets/slack-bot-token",
   "channels": {
     "ops-alerts": "C0123ABCD"

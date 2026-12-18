@@ -14,6 +14,6 @@ const {resolveTarget}=await import(pathToFileURL(join(root,'src/actuators/git-pu
 const HOST='127.0.0.1:9',REPO='own/repo.git';
 for(const c of cases){const i=c.indexOf('=');if(i<1||!isAbsolute(c.slice(i+1)))usage();
   const cfg={remote:`https://${HOST}/${REPO}`,allow_host:HOST,allow_repo:REPO,token_path:c.slice(i+1),work,refs:['refs/heads/trial']};
-  let code;try{const r=resolveTarget({request_id:'0'.repeat(32),op_kind:'git.push',agent:'agent:probe',args:{ref:'refs/heads/not-configured',path:'notes/probe.txt',content:'probe'}},{config:cfg});
+  let code;try{const r=await resolveTarget({request_id:'0'.repeat(32),op_kind:'git.push',agent:'agent:probe',args:{ref:'refs/heads/not-configured',path:'notes/probe.txt',content:'probe'}},{config:cfg});
     code=r&&r.ok===true?'RESOLVED_UNEXPECTED':String(r&&r.code);}catch(e){code='THREW';}
   process.stdout.write(JSON.stringify({case:c.slice(0,i),uid:process.getuid(),code})+'\n');}

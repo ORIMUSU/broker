@@ -7,7 +7,7 @@
 //   bind_sha256, ...} (src/approval.mjs buildStatement / parseStatement).
 // Rules here (fail-closed):
 //   DENY / SESSION_CLOSED            -> refused with the first well-formed reason code (else REFUSED)
-//   AUTO for git_push with reasons exactly ['GIT_PUSH_LOGGED'] (+ 'UNKNOWN_DELIVERY') and logged:{outcome, attempt_ref}, no card
+//   AUTO for git_push / git_push_commits with reasons exactly ['GIT_PUSH_LOGGED'] (+ 'UNKNOWN_DELIVERY') and logged:{outcome, attempt_ref}, no card
 //                                    -> executed / unknown: the Broker ran it on its logged path (its own git.push logged_refs policy,
 //                                       decided inside the Broker; the shell cannot ask for it and cannot widen it)
 //   AUTO in any other shape, for any other tool, or any other decision -> LATCH (no execution without a card for a Broker operation)
@@ -39,11 +39,23 @@ function loggedRun(res){
   if(lg.outcome==='UNKNOWN'&&res.reasons.length===2&&res.reasons[1]==='UNKNOWN_DELIVERY')return {kind:'unknown',code:'UNKNOWN_DELIVERY',attemptRef:ref};
   return {kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};
 }
-export function interpretGuardResult(res,{entry,args,now}){
+/** the Guard's answer for a grant run (no card): exactly the two shapes the Guard builds, for the grant id this call named, else LATCH */
+function grantRun(res,grantId){
+  const g=res.grant;
+  const ref=g&&typeof g==='object'&&!Array.isArray(g)&&typeof g.attempt_ref==='string'&&/^[0-9a-f]{12}$/.test(g.attempt_ref)?g.attempt_ref:null;
+  if(!ref||res.pending!==undefined||g.grant_id!==grantId)return {kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};
+  if(g.outcome==='DELIVERED'&&res.reasons.length===1)return {kind:'executed',attemptRef:ref,grantId};
+  if(g.outcome==='UNKNOWN'&&res.reasons.length===2&&res.reasons[1]==='UNKNOWN_DELIVERY')return {kind:'unknown',code:'UNKNOWN_DELIVERY',attemptRef:ref,grantId};
+  return {kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};
+}
+export function interpretGuardResult(res,{entry,args,now,grantId}){
   if(!res||typeof res!=='object'||Array.isArray(res))return {kind:'latch',code:'GUARD_RESULT_BAD'};
   const d=res.decision;
   if(REFUSE_DECISIONS.has(d))return {kind:'refused',code:safeCode(firstCode(res.reasons))};
-  if(d==='AUTO'&&entry&&entry.name==='git_push'&&entry.guardTool==='git_push'&&Array.isArray(res.reasons)&&res.reasons[0]==='GIT_PUSH_LOGGED')return loggedRun(res);
+  // a grant run answers only a call that named a grant (and that grant); a call with a grant never takes a card
+  if(d==='AUTO'&&Array.isArray(res.reasons)&&res.reasons[0]==='GRANT_USED')return typeof grantId==='string'&&entry&&entry.grantable===true?grantRun(res,grantId):{kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};
+  if(grantId!==undefined){if(d==='APPROVE'&&res.pending&&typeof res.pending.nonce==='string'&&NONCE_RE.test(res.pending.nonce))return {kind:'bad_card',code:'GRANT_CARD_UNEXPECTED',nonce:res.pending.nonce};return {kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};}
+  if(d==='AUTO'&&entry&&((entry.name==='git_push'&&entry.guardTool==='git_push')||(entry.name==='git_push_commits'&&entry.guardTool==='git_push_commits'))&&Array.isArray(res.reasons)&&res.reasons[0]==='GIT_PUSH_LOGGED')return loggedRun(res);
   if(d!=='APPROVE')return {kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};
   const p=res.pending;
   const nonce=p&&typeof p==='object'&&typeof p.nonce==='string'&&NONCE_RE.test(p.nonce)?p.nonce:null;

@@ -11,7 +11,7 @@ const old=JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/tools.c2e3f2
 // sends now carry their own tool names, appended after it in registry order (23 in all). Nothing before them moved.
 test('TOOLS = the c2e3f2a6 table (18, unchanged, same order) + the five per-op send tools from actuator meta (23)',()=>{
   assert.equal(Object.keys(old).length,18);assert.equal(JSON.stringify(BASE_TOOLS),JSON.stringify(old));
-  assert.deepEqual(Object.keys(TOOLS),[...Object.keys(old),'git_push','github_release','mail_send','http_request','payment_refund','slack_post','resource_delete','authority_grant','discord_post','broker_file_delete']);   // RC: + BROKER_CARD_TOOLS, appended last
+  assert.deepEqual(Object.keys(TOOLS),[...Object.keys(old),'git_push','git_push_commits','github_release','mail_send','http_request','payment_refund','slack_post','resource_delete','authority_grant','mcp_call','github_pr_create','discord_post','broker_file_delete']);   // RC: + BROKER_CARD_TOOLS, appended last
   assert.deepEqual(TOOLS.discord_post,{op:'discord.post',exit:'EXIT-SEND-PARTNER',control:['dest_id']});assert.deepEqual(TOOLS.broker_file_delete,{op:'file.delete',exit:'EXIT-SEND-PARTNER',control:['path'],destructive:true});
   assert.deepEqual(TOOLS.http_send,old.http_send,'http_send unchanged');assert.deepEqual(TOOLS.file_delete,old.file_delete,'file_delete unchanged');
   assert.deepEqual(Object.fromEntries(Object.entries(TOOLS).slice(0,18)),old);

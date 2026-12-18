@@ -19,6 +19,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomBytes} from 'node:crypto';
 import {delegationSha} from '../src/delegation.mjs';
+import {safeMkdirSync,checkMkdirTarget} from '../src/safe-mkdir.mjs';
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const wi=process.argv.indexOf('--workdir');
 if(wi>0&&(!process.argv[wi+1]||process.argv[wi+1].startsWith('--'))){console.error('demo cannot run: --workdir needs a directory.\nNext step: node examples/loopback-demo.mjs --workdir "$HOME/gd"  (a path that does not exist yet)');process.exit(2);}
@@ -28,7 +29,7 @@ if(wi<0&&sockLen(W)>SOCK_MAX){
   const cands=[];const x=process.env.XDG_RUNTIME_DIR;if(x&&x.startsWith('/'))cands.push(x);
   const h=process.env.HOME;if(h&&h.startsWith('/'))cands.push(join(h,'.cache'));
   const shared=(d)=>{let r;try{r=realpathSync(d);}catch{return true;}return ['/tmp','/var/tmp','/dev/shm'].some((t)=>r===t||r.startsWith(t+'/'));};   // never a shared temp dir
-  for(const c of cands){try{if(c===join(process.env.HOME??'','.cache'))mkdirSync(c,{recursive:true,mode:0o700});if(shared(c))continue;accessSync(c,FS.W_OK|FS.X_OK);
+  for(const c of cands){try{if(c===join(process.env.HOME??'','.cache'))safeMkdirSync(c,{mode:0o700});if(shared(c))continue;accessSync(c,FS.W_OK|FS.X_OK);
     const p=mkdtempSync(join(c,'igd-'));chmodSync(p,0o700);if(sockLen(join(p,'d'))>SOCK_MAX){rmSync(p,{recursive:true,force:true});continue;}FALLBACK=p;W=join(p,'d');break;}catch{}}
   if(!FALLBACK){console.error('demo cannot run: the Broker socket path under this directory would be '+sockLen(W)+' bytes (Unix limit 107), and no short writable directory was found ($XDG_RUNTIME_DIR, $HOME/.cache).\nNext step: node examples/loopback-demo.mjs --workdir "$HOME/gd"  (a short path that does not exist yet)');process.exit(2);}
   console.log('note: this working path is too long for a Unix socket ('+sockLen(resolve('.guard-demo'))+' > 107 bytes); using the short directory '+FALLBACK+' (removed at the end)');
@@ -37,6 +38,7 @@ const dropFallback=()=>{if(FALLBACK)try{rmSync(FALLBACK,{recursive:true,force:tr
 // Preflight (onboarding): fail with a readable message instead of a 15 s timeout.
 if(typeof process.execve!=='function'){dropFallback();console.error('demo cannot run: the Broker needs process.execve (Node >= 22.15.0 or >= 23.11.0); this is '+process.version+'.\nNext step: install Node 22.15 or newer (check with node --version), then run the same command again.');process.exit(2);}
 if(process.platform!=='linux'){dropFallback();console.error('demo cannot run: the Discord pack is Linux-only (SO_PEERCRED, /proc); this is '+process.platform+'. The Guard CLI quickstart in the README works on macOS/Windows.');process.exit(2);}
+try{checkMkdirTarget(wi>0?process.argv[wi+1]:W);}catch(e){dropFallback();console.error('demo cannot run: '+(e&&e.code==='PATH_PSEUDO_FS'?W+' is under /proc or /sys, where a directory cannot be created':e&&e.code==='PATH_AMBIGUOUS'?'--workdir uses ".." after a symbolic link (pass the real path): '+W:'--workdir is not a usable path: '+W)+'.\nNext step: node examples/loopback-demo.mjs --workdir "$HOME/gd"  (a normal path that does not exist yet)');process.exit(2);}
 if(existsSync(W)){dropFallback();console.error('demo cannot run: refusing: '+W+' exists (left over from an interrupted run?).\nNext step: remove it (rm -r "'+W+'") or pass --workdir DIR with a path that does not exist yet.');process.exit(2);}
 // the Broker socket W/run/broker.sock must fit sockaddr_un.sun_path (107 bytes on Linux); a deep clone path used to end in a bare timeout
 {const sp=join(W,'run','broker.sock'),n=Buffer.byteLength(sp);if(n>SOCK_MAX){console.error('demo cannot run: the Broker socket path would be '+n+' bytes (limit 107): '+sp+'\nNext step: pass a shorter, not-yet-existing directory, e.g.  node examples/loopback-demo.mjs --workdir "$HOME/gd"  (add --ssh for the signature variant).');process.exit(2);}}
@@ -50,9 +52,10 @@ const stopAll=async()=>{stopping=true;const t0=Date.now();
   for(let first=true;kids.some(alive)&&Date.now()-t0<5000;first=false){const sig=Date.now()-t0>3000?'SIGKILL':'SIGTERM';for(const k of kids)if(alive(k)&&(first||sig==='SIGKILL'))try{k.kill(sig);}catch{}await sleep(50);}
   await sleep(300);for(const k of kids)if(alive(k))try{k.kill('SIGKILL');}catch{}rmSync(W,{recursive:true,force:true});dropFallback();};
 // Ctrl-C / kill: stop the Broker and mock receiver and remove W, so the next run is not blocked by "refusing: ... exists"
-for(const sig of ['SIGINT','SIGTERM','SIGHUP'])process.on(sig,async()=>{if(interrupted)return;interrupted=true;console.error('\ninterrupted; cleaning up');await stopAll();process.exit(130);});
+// a second signal, or a clean-up that takes longer than 8 s, ends the demo at once (exit 130)
+for(const sig of ['SIGINT','SIGTERM','SIGHUP'])process.on(sig,async()=>{if(interrupted){process.exit(130);}interrupted=true;console.error('\ninterrupted; cleaning up');setTimeout(()=>process.exit(130),8000).unref();try{await stopAll();}catch{}process.exit(130);});
 try{
-  for(const d of ['',  'broker','broker/bin','run','mock'])mkdirSync(join(W,d),{recursive:true,mode:0o700});
+  for(const d of ['',  'broker','broker/bin','run','mock'])safeMkdirSync(join(W,d),{mode:0o700});
   for(const d of ['', 'broker','broker/bin','run','mock'])chmodSync(join(W,d),0o700);
   const B=join(W,'broker');
   writeFileSync(join(B,'evidence-hmac.key'),randomBytes(32),{mode:0o600});               // throwaway key K (32 bytes, 0600)
@@ -64,8 +67,8 @@ try{
   writeFileSync(join(B,'webhook-url'),`http://127.0.0.1:${port}/api/webhooks/1234567890123456789/dummy-${randomBytes(12).toString('hex')}\n`,{mode:0o600});
   const example=JSON.parse(readFileSync(join(ROOT,'examples/guard-broker.json.example'),'utf8'));
   const sock=join(W,'run/broker.sock'),ready=join(W,'run/broker.ready');
-  const A=join(W,'approver');mkdirSync(A,{recursive:true,mode:0o700});mkdirSync(join(A,'screens'),{recursive:true,mode:0o700});
-  mkdirSync(join(B,'sig'),{recursive:true,mode:0o700});chmodSync(join(B,'sig'),0o700);
+  const A=join(W,'approver');safeMkdirSync(A,{mode:0o700});safeMkdirSync(join(A,'screens'),{mode:0o700});
+  safeMkdirSync(join(B,'sig'),{mode:0o700});chmodSync(join(B,'sig'),0o700);
   const key=join(A,'key'),day=(n)=>new Date(Date.now()+n*86400000).toISOString().slice(0,10).replace(/-/g,'');
   if(!existsSync('/usr/bin/ssh-keygen'))throw Error('/usr/bin/ssh-keygen not found (needed to sign and verify the owner card)');
   const kg=spawnSync('/usr/bin/ssh-keygen',['-q','-t','ed25519','-N','','-C','throwaway','-f',key]);if(kg.status!==0)throw Error('ssh-keygen failed');
@@ -91,7 +94,7 @@ try{
     const env={...process.env,IMMUNE_GUARD_EVIDENCE_BROKER_SOCKET:sock,DELEGATION_SHA:DSHA,AGENT:'agent:a1',ALLOWED_SIGNERS:join(A,'allowed_signers'),KRL:join(A,'krl'),SIG_DIR:join(B,'sig')};let s;
     if(!SSH)s=spawnSync(process.execPath,[join(ROOT,'examples/discord-agent-sample.mjs'),mode],{env:{...env,APPROVER_KEY:key},encoding:'utf8'});
     else{   // real signature: the agent script writes the statement; this runner plays the OWNER and runs the real immune-approve.py
-      const AD=join(W,'approve');mkdirSync(AD,{recursive:true,mode:0o700});
+      const AD=join(W,'approve');safeMkdirSync(AD,{mode:0o700});
       let out='';const c=spawn(process.execPath,[join(ROOT,'examples/discord-agent-ssh.mjs')],{env:{...env,APPROVE_DIR:AD,ALLOWED_SIGNERS:join(A,'allowed_signers'),KRL:join(A,'krl'),SIG_DIR:AD},stdio:['ignore','pipe','pipe']});
       track(c);c.stdout.on('data',d=>out+=d);c.stderr.on('data',d=>out+=d);const exited=new Promise(r=>c.on('exit',r));
       await waitFor(join(AD,'stmt.txt'));

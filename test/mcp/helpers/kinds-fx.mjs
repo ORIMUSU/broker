@@ -8,6 +8,7 @@ import {fork} from 'node:child_process';
 import {ROOT} from './u9-fx.mjs';
 import {REAL} from './clear-fx.mjs';
 import {s4SrcPin} from '../../../src/mcp/guard-wiring.mjs';
+import {sockDir} from '../../helpers/sock-dir.mjs';
 export const S4=ROOT;
 export const KHOST=join(ROOT,'test','mcp','helpers','kinds-host.mjs');
 const s4u=(rel)=>pathToFileURL(join(S4,rel)).href;
@@ -36,7 +37,7 @@ async function brokerOn(base,kind,bc,{rig,H,SA,fx,dels,brokerExtra={}}){
   const cfg=JSON.parse(readFileSync(join(d,'guard-broker.json'),'utf8'));
   Object.assign(cfg,{delegations_path:join(d,'delegations.json'),agents:{'agent:c1':[REAL]},actuators:{[kind]:{}},guard_uids:[],approval:ap.cfg,...brokerExtra});
   writeFileSync(join(d,'guard-broker.json'),JSON.stringify(cfg),{mode:0o600});writeFileSync(join(d,'delegations.json'),JSON.stringify([dels.valid]),{mode:0o600});chmodSync(join(d,'delegations.json'),0o600);
-  const r=mkdtempSync(join(base,'r-'));chmodSync(r,0o700);const sock=join(r,'b.sock');
+  const r=sockDir('r-');const sock=join(r,'b.sock');
   if(Buffer.byteLength(sock)>107)throw Object.assign(new Error('SOCKET_PATH_TOO_LONG: '+Buffer.byteLength(sock)+' bytes (limit 107); use a shorter TMPDIR / checkout path'),{code:'SOCKET_PATH_TOO_LONG'});
   const b=await rig.startBroker(base,d,sock,join(r,'b.ready'));
   const {delegationSha}=await import(s4u('src/delegation.mjs'));
@@ -55,8 +56,8 @@ export async function childCounterparty(base,kind){
     stop:async()=>{if(ch.exitCode!==null||ch.signalCode!==null)return;const ex=new Promise((r)=>ch.once('exit',r));try{await Promise.race([ask({op:'stop'}),new Promise((r)=>setTimeout(r,3000))]);}catch{}
       if(ch.exitCode===null&&ch.signalCode===null)ch.kill('SIGKILL');await ex;}};
 }
-export function kindWiring(br){
+export function kindWiring(br,guardTool=KINDS[br.kind].guard){
   return {s4_dir:S4,s4_src_sha256:s4SrcPin(S4,{rootUid:REAL}),host_module:KHOST,
-    host_options:{socket:br.sock,agent:'agent:c1',op_kind:br.kind,guard_tool:KINDS[br.kind].guard,delegation_sha:br.delSha,
+    host_options:{socket:br.sock,agent:'agent:c1',op_kind:br.kind,guard_tool:guardTool,delegation_sha:br.delSha,
       allowed_signers:br.ap.cfg.allowed_signers,krl:br.ap.cfg.krl,sig_dir:br.ap.cfg.sig_dir,labels:join(S4,'config','labels.default.json')}};
 }

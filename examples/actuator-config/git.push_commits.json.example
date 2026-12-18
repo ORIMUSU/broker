@@ -1,0 +1,18 @@
+{
+  "remote": "https://github.com/your-org/your-repo",
+  "allow_host": "github.com",
+  "allow_repo": "your-org/your-repo",
+  "token_path": "/var/lib/guard-broker/secrets/github-token",
+  "work": "/var/lib/guard-broker/git-work/your-repo.git",
+  "refs": [
+    "refs/heads/main"
+  ],
+  "ref_patterns": [
+    "refs/heads/feature/*"
+  ],
+  "logged_refs": [],
+  "protected_paths": [
+    ".github/workflows/**",
+    ".gitmodules"
+  ]
+}

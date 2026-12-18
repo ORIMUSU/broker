@@ -10,7 +10,7 @@ const TOOL_RE=/^[a-z][a-z0-9_]{0,39}$/;
 export const STATUSES=Object.freeze(['pending_approval','refused','executed','unknown','unresolved','expired','not_pending','unknown_id']);
 export const MESSAGES=Object.freeze({
   // Fixed texts. They must stay TRUE: this shell sees only what the Guard returned, never what the Guard / Broker actually ran.
-  pending_approval:'The owner\'s approval and signature are required (owner の承認と署名が必須). This shell has not run anything and does not observe the Broker\'s execution. Poll guard_status with pending_id.',
+  pending_approval:'The owner\'s approval and signature are required. This shell has not run anything and does not observe the Broker\'s execution. Poll guard_status with pending_id.',
   refused:'Refused. This shell did not approve or run anything. It cannot observe what the Guard or the Broker did, so it makes no claim about them.',
   refused_early:'Refused before anything was sent to the Guard.',
   refused_latched:'Refused, and this shell is now latched until it restarts. It cannot rule out that the Guard or the Broker acted. Ask the owner to check before asking again.',

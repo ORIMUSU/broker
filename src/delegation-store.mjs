@@ -7,10 +7,11 @@ import {lstatSync,openSync,readSync,closeSync,fstatSync,constants as FS} from 'n
 import {isAbsolute,normalize,dirname} from 'node:path';
 import {ancestorAllowed} from './evidence-key.mjs';
 import {delegationSha} from './delegation.mjs';
+import {createHash} from 'node:crypto';
 const MAX=65536;
 export function createDelegationStore(path){
-  let cache=null,stamp=null,lastCode=null;
-  const empty=(code)=>{cache=new Map();stamp=null;lastCode=code;return cache;};
+  let cache=null,stamp=null,lastCode=null,lastSha=null,lastFile=null;
+  const empty=(code)=>{cache=new Map();stamp=null;lastCode=code;lastSha=null;lastFile=null;return cache;};
   function load(){
     if(path==null)return empty('DELEGATIONS_NOT_CONFIGURED');
     const uid=typeof process.getuid==='function'?process.getuid():null;
@@ -28,7 +29,9 @@ export function createDelegationStore(path){
     let arr;try{arr=JSON.parse(txt);}catch{return empty('DELEGATIONS_BAD_JSON');}
     if(!Array.isArray(arr))return empty('DELEGATIONS_BAD_JSON');
     const m=new Map();for(const d of arr)m.set(delegationSha(d),d);   // a malformed record is kept: naming it gives DELEGATION_MALFORMED
-    cache=m;stamp=s;lastCode=null;return m;
+    cache=m;stamp=s;lastCode=null;lastSha=createHash('sha256').update(txt).digest('hex');lastFile={uid:st.uid,mtime:new Date(st.mtimeMs).toISOString(),size:st.size};return m;
   }
-  return {get:(sha)=>typeof sha==='string'&&/^[0-9a-f]{64}$/.test(sha)?(load().get(sha)??null):null,size:()=>load().size,status:()=>{load();return lastCode;}};
+  return {get:(sha)=>typeof sha==='string'&&/^[0-9a-f]{64}$/.test(sha)?(load().get(sha)??null):null,size:()=>load().size,status:()=>{load();return lastCode;},
+    // what the Broker journals as a policy change: the file's sha256 (null when it cannot be used), its records, owner uid and mtime
+    snapshot:()=>{const m=load();return {code:lastCode,sha256:lastSha,records:[...m.entries()],file:lastFile};}};
 }

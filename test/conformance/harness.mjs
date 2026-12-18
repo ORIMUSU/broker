@@ -18,7 +18,9 @@ import {declaredBind,bindSha256,refundOfBind} from '../../src/actuate-approval.m
  *  kind (op_kind), and, for a fixture whose Broker builds the shown body itself (fx.preview), that body as the preview text. */
 export const proofFields=(bind,o=null)=>{const rf=bind?refundOfBind(bind):null;
   return {...(bind?{bind_sha256:bindSha256(bind)}:{}),...(rf?{refund_amount_minor:rf.amount_minor,refund_currency:rf.currency}:{}),
-    ...(o&&o.kind?{op_kind:o.kind}:{}),...(o&&o.fx&&typeof o.fx.preview==='function'?{preview:{files:[],text:o.fx.preview(o.text)}}:{})};};
+    ...(o&&o.kind?{op_kind:o.kind}:{}),...(o&&o.fx&&typeof o.fx.preview==='function'?{preview:{files:[],text:o&&'previewText' in o?o.previewText:o.fx.preview(o.text)}}:{})};};
+/** proofFields for a fixture whose preview is asynchronous (its actuator resolves asynchronously): the preview is awaited first */
+export const proofFieldsA=async(bind,o=null)=>proofFields(bind,o&&o.fx&&typeof o.fx.preview==='function'?{...o,previewText:await o.fx.preview(o.text)}:o);
 export const HERE=dirname(fileURLToPath(import.meta.url));
 export const UID=process.getuid();
 export const RID=()=>randomBytes(16).toString('hex');
@@ -55,10 +57,10 @@ export function life({kind,act,fx,cp,dir,key,dels,proofs=true,clock=null,exec=30
   const e=createActuatorEngine({actuators:new Map([[kind,a]]),ctxFor:()=>ctx,journalFile:join(dir,'actuator-journal.jsonl'),hmac,delegations:{get:(s)=>store.get(s)??null},
     agents:new Map([['agent:c1',new Set([UID])]]),...(clock?{now:()=>clock.t}:{}),verifier,approvalMode:'test',cardTtlMs:ttl,execTimeoutMs:exec});
   const exp=()=>(clock?clock.t:Date.now())+60000;
-  const bindOf=(args)=>{try{const rt=act.resolveTarget({request_id:'proof',op_kind:kind,agent:'agent:c1',args},ctx);return declaredBind(rt&&rt.ok?rt.plan:null);}catch{return null;}};
-  const withProof=(req,text)=>{if(!proofs||req.proof)return req;const bind=bindOf(req.args??fx.args(text));
-    const st=guardStatement(fx.target.id,text,exp(),undefined,proofFields(bind,{kind,fx,text}));return {...req,proof:{statement:st,sig:fakeSign(st)}};};
-  const ask=(d,text,o={})=>e.request(withProof({request_id:RID(),agent:'agent:c1',op_kind:kind,delegation_sha:d?delegationSha(d):undefined,args:o.args??fx.args(text),...o.extra},text),{uid:UID});
+  const bindOf=async(args)=>{try{const rt=await act.resolveTarget({request_id:'proof',op_kind:kind,agent:'agent:c1',args},ctx);return declaredBind(rt&&rt.ok?rt.plan:null);}catch{return null;}};
+  const withProof=async(req,text)=>{if(!proofs||req.proof)return req;const bind=await bindOf(req.args??fx.args(text));
+    const st=guardStatement(fx.target.id,text,exp(),undefined,await proofFieldsA(bind,{kind,fx,text}));return {...req,proof:{statement:st,sig:fakeSign(st)}};};
+  const ask=async(d,text,o={})=>e.request(await withProof({request_id:RID(),agent:'agent:c1',op_kind:kind,delegation_sha:d?delegationSha(d):undefined,args:o.args??fx.args(text),...o.extra},text),{uid:UID});
   return {e,state,wrap,ask,withProof,kill:()=>{state.killed=true;}};
 }
 export function newDir(base){const d=mkdtempSync(join(base,'j-'));chmodSync(d,0o700);return d;}

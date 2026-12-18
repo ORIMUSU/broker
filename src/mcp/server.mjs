@@ -55,10 +55,10 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
     if(!ok){latch('WITHDRAW_FAILED');return false;}
     return true;
   };
-  async function guardRequestWithTimeout(tool,args){
+  async function guardRequestWithTimeout(tool,args,grantId){
     counters.guardRequests++;
     let timer;let timedOut=false;
-    const p=Promise.resolve().then(()=>host.request(tool,args));
+    const p=Promise.resolve().then(()=>grantId===undefined?host.request(tool,args):host.request(tool,args,{grant_id:grantId}));
     const t=new Promise((resolve)=>{timer=setTimeout(()=>{timedOut=true;resolve({__timeout:true});},guardTimeoutMs);});
     // a late answer after the timeout: if it carries a card, withdraw it (the client was told "unknown"; nobody will poll it)
     p.then((res)=>{if(timedOut&&res&&res.decision==='APPROVE'&&res.pending&&typeof res.pending.nonce==='string'){withdrawOrLatch(res.pending.nonce);}},()=>{});
@@ -72,9 +72,12 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
     const key=idempotencyKey({serverPin:table.serverPin,tool:entry.name,inputSchemaSha256:entry.inputSchemaSha256,argsSha});
     const got=await store.getOrCreate(key,entry.name,async()=>{
       let res;
-      try{res=await guardRequestWithTimeout(entry.guardTool,v.args);}catch{return {state:'refused',code:'GUARD_CALL_FAILED'};}
+      // grant_id (optional, grantable tools only) goes to the Guard beside the arguments, never inside them
+      const grantId=entry.grantable===true&&typeof v.args.grant_id==='string'?v.args.grant_id:undefined;
+      const gargs=grantId===undefined?v.args:(({grant_id,...rest})=>rest)(v.args);
+      try{res=await guardRequestWithTimeout(entry.guardTool,gargs,grantId);}catch{return {state:'refused',code:'GUARD_CALL_FAILED'};}
       if(res&&res.__timeout===true)return {state:'unknown',code:'GUARD_CALL_TIMEOUT'};
-      const c=interpretGuardResult(res,{entry,args:v.args,now});
+      const c=interpretGuardResult(res,{entry,args:gargs,now,grantId});
       if(c.kind==='refused')return {state:'refused',code:c.code};
       if(c.kind==='executed')return {state:'executed',record_ref:c.attemptRef};   // logged git.push: the Broker ran it without a card
       if(c.kind==='unknown')return {state:'unknown',code:c.code,record_ref:c.attemptRef};
@@ -148,7 +151,7 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
     const chosen=SUPPORTED_PROTOCOLS.includes(pv)?pv:LATEST_PROTOCOL;   // MCP lifecycle: answer the latest we support; the client decides
     state='initialized';
     return rpcOk(id,{protocolVersion:chosen,capabilities:{tools:{listChanged:false}},serverInfo:{name:SERVER_NAME,version:SERVER_VERSION},
-      instructions:'IMMUNE Guard shell. Tools here only REQUEST Broker-routed operations; the owner\'s approval and signature are required (owner の承認と署名が必須) before anything runs. A call returns pending_approval and a pending_id; poll guard_status. The one exception: a git_push to a branch the Broker owner has configured as logged may run without a card and return executed (the Broker records it in its audit journal). This shell does not observe the Broker\'s execution beyond what it reports. Do not retry an unknown outcome.'});
+      instructions:'IMMUNE Guard shell. Tools here only REQUEST Broker-routed operations; the owner\'s approval and signature are required before anything runs. A call returns pending_approval and a pending_id; poll guard_status. The one exception: a git_push to a branch the Broker owner has configured as logged may run without a card and return executed (the Broker records it in its audit journal). This shell does not observe the Broker\'s execution beyond what it reports. Do not retry an unknown outcome.'});
   }
 
   async function dispatch(msg){

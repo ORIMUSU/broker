@@ -15,7 +15,7 @@ import {loadActuators} from '../../src/actuators/load.mjs';
 import {checkActuator} from '../../src/actuator-types.mjs';
 import {delegationSha} from '../../src/delegation.mjs';
 import {startBroker} from '../rig.mjs';
-import {HERE,UID,RID,loadFixture,delegationSet,MATRIX_EXPECTED,life,newDir,journalLines,guardStatement,fakeSign,proofFields} from './harness.mjs';
+import {HERE,UID,RID,loadFixture,delegationSet,MATRIX_EXPECTED,life,newDir,journalLines,guardStatement,fakeSign,proofFields,proofFieldsA} from './harness.mjs';
 import {declaredBind,bindSha256} from '../../src/actuate-approval.mjs';
 const REGISTRY=process.env.CONFORMANCE_REGISTRY?(await import(pathToFileURL(process.env.CONFORMANCE_REGISTRY).href)).REGISTRY:REAL;
 const base=mkdtempSync(join(process.env.TMPDIR||tmpdir(),'cf-'));const kids=[];
@@ -55,9 +55,9 @@ for(const [kind] of REGISTRY){
   test(T('IFC: actuate called directly by the agent is DENIED; a signed Guard statement admits exactly its body once'),async()=>{
     const {cp,L}=await start(['ok'],{proofs:false});
     assert.deepEqual([(await L.ask(dels.valid,'direct')).reason],['IFC_PROOF_REQUIRED']);
-    const bindOf=(text)=>{try{const rt=act.resolveTarget({request_id:RID(),op_kind:kind,agent:'agent:c1',args:fx.args(text)},cp.ctxFor());return declaredBind(rt&&rt.ok?rt.plan:null);}catch{return null;}};
-    const stmt=(text)=>{const b=bindOf(text);return guardStatement(fx.target.id,text,undefined,undefined,proofFields(b,{kind,fx,text}));};
-    const st=stmt('signed body');
+    const bindOf=async(text)=>{try{const rt=await act.resolveTarget({request_id:RID(),op_kind:kind,agent:'agent:c1',args:fx.args(text)},cp.ctxFor());return declaredBind(rt&&rt.ok?rt.plan:null);}catch{return null;}};
+    const stmt=async(text)=>{const b=await bindOf(text);return guardStatement(fx.target.id,text,undefined,undefined,await proofFieldsA(b,{kind,fx,text}));};
+    const st=await stmt('signed body');
     assert.equal((await L.ask(dels.valid,'other body',{extra:{proof:{statement:st,sig:fakeSign(st)}}})).reason,'IFC_PROOF_MISMATCH');
     assert.equal((await L.ask(dels.valid,'signed body',{extra:{proof:{statement:st,sig:'FAKE:forged'}}})).reason,'IFC_PROOF_BAD_SIGNATURE');
     assert.equal(cp.records(),0);
@@ -68,19 +68,19 @@ for(const [kind] of REGISTRY){
   // ---- S3: bound operations need bind_sha256 on the guard-card (fail closed if the statement omits it)
   test(T('S3: a guard-card for a bound operation without bind_sha256 is IFC_PROOF_INCOMPLETE; with it, the body is admitted once'),async()=>{
     const {cp,L}=await start(['ok'],{proofs:false});const text='bind me';
-    let bind=null;try{const rt=act.resolveTarget({request_id:RID(),op_kind:kind,agent:'agent:c1',args:fx.args(text)},cp.ctxFor());bind=declaredBind(rt&&rt.ok?rt.plan:null);}catch{}
-    const st=guardStatement(fx.target.id,text,undefined,undefined,proofFields(null,{kind,fx,text}));
+    let bind=null;try{const rt=await act.resolveTarget({request_id:RID(),op_kind:kind,agent:'agent:c1',args:fx.args(text)},cp.ctxFor());bind=declaredBind(rt&&rt.ok?rt.plan:null);}catch{}
+    const st=guardStatement(fx.target.id,text,undefined,undefined,await proofFieldsA(null,{kind,fx,text}));
     const r=await L.ask(dels.valid,text,{extra:{proof:{statement:st,sig:fakeSign(st)}}});
     if(!bind){assert.equal(r.verdict,'ADMITTED','no declared bind: a statement naming target and body is enough');assert.equal(cp.records(),1);return;}
     assert.deepEqual([r.verdict,r.reason],['DENIED','IFC_PROOF_INCOMPLETE']);assert.equal(cp.records(),0);
-    const stOk=guardStatement(fx.target.id,text,undefined,undefined,proofFields(bind,{kind,fx,text}));
+    const stOk=guardStatement(fx.target.id,text,undefined,undefined,await proofFieldsA(bind,{kind,fx,text}));
     const ok=await L.ask(dels.valid,text,{extra:{proof:{statement:stOk,sig:fakeSign(stOk)}}});
     assert.equal(ok.verdict,'ADMITTED');assert.equal(cp.records(),1);
   });
   // ---- item 2: what a human refused never runs, also after a restart, same or reworded body ----
   test(T('item 2: a refused request stays refused after a restart (same body'+(fx.variant?', reworded body':'')+', new request ids)'),async()=>{
     const {cp,dir,L}=await start(['ok']);const body='Quote 482913, 40 units.';
-    const rid=RID();await L.e.request(L.withProof({request_id:rid,agent:'agent:c1',op_kind:kind,delegation_sha:delegationSha(dels.card),args:fx.args(body)},body),{uid:UID});
+    const rid=RID();await L.e.request(await L.withProof({request_id:rid,agent:'agent:c1',op_kind:kind,delegation_sha:delegationSha(dels.card),args:fx.args(body)},body),{uid:UID});
     await L.e.reject({request_id:rid});L.kill();
     const L2=restart(cp,dir);
     for(const t of [body,...(fx.variant?[fx.variant(body)]:[])]){const r=await L2.ask(dels.card,t);assert.deepEqual([r.verdict,r.reasons],['DENIED',['DENY_NON_OVERRIDABLE','DENIED_CONTENT_RESUBMITTED']]);
@@ -90,10 +90,13 @@ for(const [kind] of REGISTRY){
   // ---- item 3: approved, then the Broker dies at three points: exactly one record or a visible UNKNOWN, never two, never silent ----
   for(const point of ['before_begin','after_begin_before_send','after_send_before_end']){
     test(T(`item 3: kill ${point} -> restart: no loss, no duplicate, nothing re-run silently`),async()=>{
-      const {cp,dir,L}=await start(['ok']);const rid=RID();const req=L.withProof({request_id:rid,agent:'agent:c1',op_kind:kind,delegation_sha:delegationSha(dels.valid),args:fx.args('kill '+point)},'kill '+point);
+      const {cp,dir,L}=await start(['ok']);const rid=RID();const req=await L.withProof({request_id:rid,agent:'agent:c1',op_kind:kind,delegation_sha:delegationSha(dels.valid),args:fx.args('kill '+point)},'kill '+point);
       let first=null;
       if(point==='before_begin'){L.kill();await L.e.request(req,{uid:UID}).catch(()=>null);}   // the dead instance's answer does not matter
-      else{L.wrap.mode=point==='after_begin_before_send'?'kill_before_send':'kill_after_send';first=L.e.request(req,{uid:UID}).catch(()=>null);await new Promise((r)=>setTimeout(r,point==='after_send_before_end'?400:50));}
+      else{L.wrap.mode=point==='after_begin_before_send'?'kill_before_send':'kill_after_send';first=L.e.request(req,{uid:UID}).catch(()=>null);
+        // wait until the kill point is reached (an actuator that resolves asynchronously can take longer than a fixed delay)
+        for(const t=Date.now();!L.state.killed&&Date.now()-t<10000;)await new Promise((r)=>setTimeout(r,10));
+        await new Promise((r)=>setTimeout(r,point==='after_send_before_end'?400:50));}
       const L2=restart(cp,dir);const listed=L2.e.pending().attempts.filter((a)=>a.attempt_id===rid);
       if(point==='before_begin'){assert.equal(listed.length,0);assert.equal(cp.records(),0);
         const r=await L2.e.request(req,{uid:UID});assert.equal(r.outcome,'DELIVERED','the agent asking again runs it once');assert.equal(cp.records(),1);}
@@ -117,7 +120,7 @@ for(const [kind] of REGISTRY){
     const {cp,dir,L}=await start(['error_created','ok']);const r=await L.ask(dels.valid,'partial');
     assert.deepEqual([r.verdict,r.outcome],['ADMITTED','UNKNOWN']);assert.equal(cp.records(),1);
     L.kill();const L2=restart(cp,dir);assert.ok(L2.e.pending().attempts.some((a)=>a.attempt_id===r.request_id&&a.state==='UNKNOWN'));
-    assert.equal((await L2.e.request(L2.withProof({request_id:r.request_id,agent:'agent:c1',op_kind:kind,delegation_sha:delegationSha(dels.valid),args:fx.args('partial')},'partial'),{uid:UID})).duplicate,true);
+    assert.equal((await L2.e.request(await L2.withProof({request_id:r.request_id,agent:'agent:c1',op_kind:kind,delegation_sha:delegationSha(dels.valid),args:fx.args('partial')},'partial'),{uid:UID})).duplicate,true);
     assert.equal((await L2.ask(dels.valid,'partial')).code,'UNKNOWN_PRIOR_SAME_BODY');assert.equal(cp.records(),1);
   });
   test(T('faults: journal write failure (begin) -> nothing sent; (end) -> UNKNOWN after a restart, not re-run'),async()=>{
@@ -162,11 +165,11 @@ for(const [kind] of REGISTRY){
       return {b,call};};
     const tree=(pid)=>{const out=[pid];let kids2='';try{kids2=readFileSync(`/proc/${pid}/task/${pid}/children`,'utf8');}catch{}for(const k of kids2.trim().split(/\s+/).filter(Boolean))out.push(...tree(Number(k)));return out;};
     const snapEnv=(B)=>{for(const p of tree(B.b.child.pid)){try{envs.push(readFileSync(`/proc/${p}/environ`,'utf8'));}catch{}}};
-    const bindFor=(text)=>{const f=join(d,'actuator-config',kind+'.json');if(!existsSync(f))return null;
-      try{const rt=act.resolveTarget({request_id:RID(),op_kind:kind,agent:'agent:c1',args:fx.args(text)},{config:JSON.parse(readFileSync(f,'utf8'))});return declaredBind(rt&&rt.ok?rt.plan:null);}catch{return null;}};
-    const sign=(text)=>{const b=bindFor(text);const st=guardStatement(fx.target.id,text,undefined,undefined,proofFields(b,{kind,fx,text}));return {statement:st,sig:ap.sign(Buffer.from(st))};};
+    const bindFor=async(text)=>{const f=join(d,'actuator-config',kind+'.json');if(!existsSync(f))return null;
+      try{const rt=await act.resolveTarget({request_id:RID(),op_kind:kind,agent:'agent:c1',args:fx.args(text)},{config:JSON.parse(readFileSync(f,'utf8'))});return declaredBind(rt&&rt.ok?rt.plan:null);}catch{return null;}};
+    const sign=async(text)=>{const b=await bindFor(text);const st=guardStatement(fx.target.id,text,undefined,undefined,await proofFieldsA(b,{kind,fx,text}));return {statement:st,sig:ap.sign(Buffer.from(st))};};
     let B=await boot();snapEnv(B);
-    const ask=(d2,text,extra={},rid=RID())=>B.call({op:'actuate',request_id:rid,agent:'agent:c1',op_kind:kind,delegation_sha:delegationSha(d2),args:fx.args(text),proof:sign(text),...extra});
+    const ask=async(d2,text,extra={},rid=RID())=>B.call({op:'actuate',request_id:rid,agent:'agent:c1',op_kind:kind,delegation_sha:delegationSha(d2),args:fx.args(text),proof:await sign(text),...extra});
     assert.equal((await ask(dels.valid,'direct from the agent',{proof:undefined})).reason,'IFC_PROOF_REQUIRED');
     {const st=guardStatement(fx.target.id,'forged');assert.equal((await ask(dels.valid,'forged',{proof:{statement:st,sig:fakeSign(st)}})).reason,'IFC_PROOF_BAD_SIGNATURE');}
     assert.equal(bc.records(),0);

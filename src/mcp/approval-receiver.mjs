@@ -137,7 +137,7 @@ export function createApprovalReceiver({cards,approve,withdraw,refused,now=Date.
 /** the socket's directory must be a real directory owned by this uid with no group/other access; the socket itself must not exist yet
  *  (a stale socket of this uid is removed). -> null | code */
 export function checkSocketPath(p,uid=process.getuid()){
-  if(typeof p!=='string'||!isAbsolute(p)||normalize(p)!==p||p.includes('\0')||Buffer.byteLength(p)>107)return C.SOCKET;
+  if(typeof p!=='string'||!isAbsolute(p)||normalize(p)!==p||p.includes('\0')||Buffer.byteLength(p)>SOCKET_PATH_MAX)return C.SOCKET;   // too long: socketPathTooLong says so
   let d;try{d=lstatSync(dirname(p));}catch{return C.SOCKET;}
   // no component of the directory (ancestors included) may be a symlink: its real path must be exactly its absolute path
   let real;try{real=realpathSync(dirname(p));}catch{return C.SOCKET;}
@@ -147,9 +147,15 @@ export function checkSocketPath(p,uid=process.getuid()){
   if(s){if(!s.isSocket()||s.uid!==uid)return C.SOCKET;try{unlinkSync(p);}catch{return C.SOCKET;}}
   return null;
 }
-/** listen on socketPath -> Promise<{ok:true,close}|{ok:false,code}> */
+/** a Unix socket path must fit sockaddr_un.sun_path: 107 bytes plus the NUL on Linux */
+export const SOCKET_PATH_MAX=107;
+/** why a socket path is refused for its length (naming the length and the limit), or null when it fits */
+export function socketPathTooLong(p,what='the socket path'){const n=typeof p==='string'?Buffer.byteLength(p):0;
+  return n>SOCKET_PATH_MAX?what+' is too long: '+n+' bytes (the Unix-socket limit is '+SOCKET_PATH_MAX+' bytes); use a shorter path':null;}
+/** listen on socketPath -> Promise<{ok:true,close}|{ok:false,code,detail?}> (detail: a socket path that is too long) */
 export function listenApprovalReceiver(receiver,socketPath,{uid=process.getuid()}={}){
-  const bad=checkSocketPath(socketPath,uid);if(bad)return Promise.resolve({ok:false,code:bad});
+  const bad=checkSocketPath(socketPath,uid);
+  if(bad){const why=socketPathTooLong(socketPath,'approval_receiver.socket_path');return Promise.resolve({ok:false,code:bad,...(why?{detail:why}:{})});}
   const conns=new Set();
   const srv=createServer({allowHalfOpen:false},(sock)=>{
     if(conns.size>=MAX_CONN){sock.destroy();return;}

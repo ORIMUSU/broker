@@ -43,9 +43,9 @@ exit 0
   const boot=async()=>{const r=mkdtempSync(join(base,'r-'));chmodSync(r,0o700);const sock=join(r,'b.sock');const b=await startBroker(base,d,sock,join(r,'b.ready'));kids.push(()=>b.child.kill('SIGKILL'));
     const call=(o)=>new Promise((res,rej)=>{const c=createConnection(sock);let buf='';c.setEncoding('utf8');c.on('error',rej);c.on('data',(x)=>{buf+=x;const i=buf.indexOf('\n');if(i>=0){c.destroy();res(JSON.parse(buf.slice(0,i)));}});c.on('connect',()=>c.write(JSON.stringify({id:1,...o})+'\n'));});
     return {b,call};};
-  const bindFor=(text)=>{const rt=ACT.resolveTarget({request_id:RID(),op_kind:KIND,agent:'agent:c1',args:fx.args(text)},{config:JSON.parse(readFileSync(cf,'utf8'))});return declaredBind(rt&&rt.ok?rt.plan:null);};
-  const sign=(text)=>{const b=bindFor(text);const st=guardStatement(fx.target.id,text,undefined,undefined,b?{bind_sha256:bindSha256(b)}:{});return {statement:st,sig:ap.sign(Buffer.from(st))};};
-  const ask=(B,text,rid=RID())=>B.call({op:'actuate',request_id:rid,agent:'agent:c1',op_kind:KIND,delegation_sha:delegationSha(dels.valid),args:fx.args(text),proof:sign(text)});
+  const bindFor=async(text)=>{const rt=await ACT.resolveTarget({request_id:RID(),op_kind:KIND,agent:'agent:c1',args:fx.args(text)},{config:JSON.parse(readFileSync(cf,'utf8'))});return declaredBind(rt&&rt.ok?rt.plan:null);};
+  const sign=async(text)=>{const b=await bindFor(text);const st=guardStatement(fx.target.id,text,undefined,undefined,b?{bind_sha256:bindSha256(b)}:{});return {statement:st,sig:ap.sign(Buffer.from(st))};};
+  const ask=async(B,text,rid=RID())=>B.call({op:'actuate',request_id:rid,agent:'agent:c1',op_kind:KIND,delegation_sha:delegationSha(dels.valid),args:fx.args(text),proof:await sign(text)});
   return {bc,bare,d,boot,ask,gate,started,raceFile,cf,sign,setGate:(sec)=>writeFileSync(gate,String(sec)),clearGate:()=>rmSync(gate,{force:true}),arm:()=>writeFileSync(started+'.arm',''),hookStarted:()=>existsSync(started)};
 }
 const timed=async(p)=>{const t=Date.now();const r=await p;return {r,ms:Date.now()-t};};
@@ -80,7 +80,7 @@ test('S4-F git.push: a push that exceeds its time is killed with its hook (proce
 test('S4-F git.push: the ref moved after the owner approved (TOCTOU) is never overwritten; a move during the push itself is refused by git (no force)',async()=>{
   // (1) moved between resolveTarget and execute: TARGET_CHANGED, the other commit stays the tip
   const bc=await F.brokerCounterparty(base,['ok']);kids.push(bc.stop);const cfg=JSON.parse(readFileSync(join(bc.dir,'actuator-config','git.push.json'),'utf8'));
-  const ctx={config:cfg};const plan=ACT.resolveTarget({request_id:RID(),op_kind:KIND,agent:'a',args:F.args('approved text')},ctx).plan;
+  const ctx={config:cfg};const plan=(await ACT.resolveTarget({request_id:RID(),op_kind:KIND,agent:'a',args:F.args('approved text')},ctx)).plan;
   const tip0=git(cfg.bare,['rev-parse','refs/heads/trial']);const tree=git(cfg.bare,['rev-parse',tip0+'^{tree}']);
   const other=git(cfg.bare,['commit-tree',tree,'-p',tip0,'-m','someone else']);git(cfg.bare,['update-ref','refs/heads/trial',other]);
   const x=await ACT.execute(plan,'a'.repeat(32),ctx);assert.deepEqual([x.outcome,x.code],['NOT_SENT','TARGET_CHANGED']);assert.equal(git(cfg.bare,['rev-parse','refs/heads/trial']),other);

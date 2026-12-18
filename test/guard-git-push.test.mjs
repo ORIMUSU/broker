@@ -65,7 +65,7 @@ test('the git_push card carries bind_sha256 = what actuate_prepare returns = bin
   const st=stOf(c);assert.equal(st.v,1);assert.equal(st.kind,'approve');assert.match(st.bind_sha256,/^[0-9a-f]{64}$/);assert.equal(st.recipient.id,'git:'+REF);assert.equal(st.preview.text,'first note');
   const p=await X.raw({op:'actuate_prepare',request_id:RID(),agent:'agent:c1',op_kind:'git.push',delegation_sha:delegationSha(X.dels.valid),args:a});
   assert.equal(p.verdict,'PREPARED');assert.equal(p.bind_sha256,st.bind_sha256,'card = prepare');
-  const cfg=JSON.parse(readFileSync(join(X.d,'actuator-config','git.push.json'),'utf8'));const rt=gitPush.resolveTarget({request_id:RID(),op_kind:'git.push',agent:'agent:c1',args:a},{config:cfg});
+  const cfg=JSON.parse(readFileSync(join(X.d,'actuator-config','git.push.json'),'utf8'));const rt=await gitPush.resolveTarget({request_id:RID(),op_kind:'git.push',agent:'agent:c1',args:a},{config:cfg});
   assert.equal(bindSha256(declaredBind(rt.plan)),st.bind_sha256,'= the Broker recomputation');
   process.stdout.write(`# card.bind_sha256=${st.bind_sha256} prepare.bind_sha256=${p.bind_sha256}\n`);
   const cc=await X.g.call(X.sc,'git_push',args('from a confidential session'));assert.equal(cc.decision,'DENY');assert.ok(cc.reasons.includes('CONF_EXTERNAL_DEST_UNSIGNED'),JSON.stringify(cc));assert.equal(cc.pending,undefined);
@@ -100,7 +100,7 @@ test('no network: file paths only, GIT_ALLOW_PROTOCOL=file, no credential helper
   const X=await setup();
   // remotes other than a local absolute path are refused by the actuator before git runs
   for(const bad of ['https://github.com/orimusu/x.git','ssh://git@github.com/orimusu/x.git','git@github.com:orimusu/x.git','git://github.com/orimusu/x.git','file:///nonexistent/x.git'])
-    assert.deepEqual(gitPush.resolveTarget({request_id:RID(),op_kind:'git.push',agent:'agent:c1',args:args('x')},{config:{bare:bad,work:join(base,'w.git'),refs:[REF]}}),{ok:false,code:'GIT_NOT_READY'},bad);
+    assert.deepEqual(await gitPush.resolveTarget({request_id:RID(),op_kind:'git.push',agent:'agent:c1',args:args('x')},{config:{bare:bad,work:join(base,'w.git'),refs:[REF]}}),{ok:false,code:'GIT_NOT_READY'},bad);
   // and git itself, with the same protocol rule, refuses non-file transports before any connection
   for(const url of ['https://127.0.0.1:9/x.git','ssh://127.0.0.1:9/x.git']){const r=spawnSync('/usr/bin/git',['ls-remote',url],{env:GENV,encoding:'utf8',timeout:5000});
     assert.notEqual(r.status,0);assert.match(r.stderr,/transport '(https|ssh)' not allowed/,url);}

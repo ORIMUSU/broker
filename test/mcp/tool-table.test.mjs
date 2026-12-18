@@ -5,7 +5,7 @@ import {createToolTable,computeListSha256,KNOWN_GATED_TOOLS} from '../../src/mcp
 import {isExternalSendFake} from './helpers/rig.mjs';
 const code=(fn)=>{try{fn();return null;}catch(e){return e.code;}};
 const mk=(o)=>createToolTable({expose:['git_push'],isExternalSend:isExternalSendFake,pinnedListSha256:computeListSha256(['git_push']),...o});
-test('known gated tools are exactly the ten Broker-routed tools, in table order',()=>{assert.deepEqual([...KNOWN_GATED_TOOLS],['git_push','mail_send','discord_post','http_request','file_delete','github_release','payment_refund','slack_post','resource_delete','authority_grant']);});
+test('known gated tools are exactly the eleven Broker-routed tools, in table order',()=>{assert.deepEqual([...KNOWN_GATED_TOOLS],['git_push','git_push_commits','mail_send','discord_post','http_request','file_delete','github_release','payment_refund','slack_post','resource_delete','authority_grant']);});
 test('pin required and checked',()=>{
   assert.equal(code(()=>mk({pinnedListSha256:undefined})),'TOOL_TABLE_PIN_REQUIRED');
   assert.equal(code(()=>mk({pinnedListSha256:'0'.repeat(64)})),'TOOL_TABLE_PIN_MISMATCH');

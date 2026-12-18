@@ -33,6 +33,8 @@ We do not promise a response time, a fix timeline, or a bounty. If a report cann
 
 Do not test against third-party systems without their authorization. Do not attempt to access accounts, credentials, or hosts that you do not own.
 
+Approval in this preview is checked by the software on the Bot side (the Guard and the Broker check the owner's signed card); the operating system does not enforce it. On the box used for verification, passwordless root sudo works. Before this is given to users outside the project, we plan to review a setup that restricts sudo.
+
 The preview ships a simulated Broker and is not production-qualified. Reports that assume a dedicated Broker host or real credential isolation should say so; those deployments are outside this package.
 
 The separate Discord Webhook pack (`src/`, `tools/`, `examples/discord-*`) is also in scope for reports. It is a Linux-only technical preview; the approver mode shipped for it is a trial key in test mode, and it is not production-qualified. Never include a real webhook URL in a report: a Discord webhook URL is a bearer secret.

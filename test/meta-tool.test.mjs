@@ -20,7 +20,7 @@ const NEW={'git.push':'git_push','github.release':'github_release','mail.send':'
 test('C2 meta.tool: per-op names for the five bound sends, http_send kept for discord.post; all recognised as external sends',async()=>{
   const metas=Object.fromEntries(await Promise.all(REGISTRY.map(async([k,l])=>[k,(await l()).meta.tool])));
   for(const [k,t] of Object.entries(NEW)){assert.equal(metas[k],t,k);assert.ok(Object.hasOwn(TOOLS,t));assert.equal(TOOLS[t].exit,'EXIT-SEND-PARTNER');assert.equal(isExternalSend(t),true);assert.ok(EXTERNAL_TOOLS.has(t),t);}
-  assert.equal(metas['discord.post'],'http_send');assert.deepEqual([...EXTERNAL_SEND_TOOLS],['http_send','git_push','github_release','mail_send','http_request','payment_refund','slack_post','resource_delete','authority_grant','discord_post','broker_file_delete']);   // RC: + the two Broker-only card tools (src/tools.mjs BROKER_CARD_TOOLS)
+  assert.equal(metas['discord.post'],'http_send');assert.deepEqual([...EXTERNAL_SEND_TOOLS],['http_send','git_push','git_push_commits','github_release','mail_send','http_request','payment_refund','slack_post','resource_delete','authority_grant','mcp_call','github_pr_create','discord_post','broker_file_delete']);   // RC: + the two Broker-only card tools (src/tools.mjs BROKER_CARD_TOOLS)
   assert.equal(TOOLS.payment_refund.destructive,true,'payment_refund stays destructive (never plan-listed)');
 });
 test('C2 the Guard refuses each per-op tool by name (ACTUATE_VIA_BROKER_ONLY); nothing reaches the receiver',async()=>{

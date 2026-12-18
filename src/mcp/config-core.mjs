@@ -9,6 +9,10 @@
 // group/other writable; the store directories are exactly 0700; the config, the store files and the allowed-signers file are
 // exactly 0600 and owned by the owner. The loader reads ONLY the config file. It never opens a store file or the allowed-signers
 // file (it only lstat()s them), so no key material is ever read.
+// an optional top-level `profile` ("light" | "strict"; absent = strict) selects who must own the signer files: "strict" (the default)
+// keeps every rule above (root-owned signer files); "light" is a one-user install where the signer files and their directory belong to the
+// shell's own uid instead. Every other rule is the same. The light profile is not isolation (a process of this uid can edit those files),
+// and the launcher says so on stderr.
 // an optional top-level `guard_wiring` object is passed through (type checked here only); its paths, pin and modules are checked by
 // guard-wiring.mjs at launcher step 5 (before the lock or a store is touched). Without it the loaded config has no guard_wiring key.
 import {lstatSync,openSync,fstatSync,readSync,closeSync,constants} from 'node:fs';
@@ -26,10 +30,10 @@ export const CONFIG_CODES=Object.freeze({
   MISSING_FIELD:'STARTUP_CONFIG_MISSING_FIELD',BAD_TYPE:'STARTUP_CONFIG_BAD_TYPE',BAD_VALUE:'STARTUP_CONFIG_BAD_VALUE',
   STORE_COLLISION:'STARTUP_CONFIG_STORE_COLLISION',INTERNAL:'STARTUP_CONFIG_INTERNAL'});
 const E=CONFIG_CODES;
-export class ConfigError extends Error{constructor(code,field){super(code);this.code=code;if(field!==undefined)this.field=field;}}
+export class ConfigError extends Error{constructor(code,field,detail){super(code);this.code=code;if(field!==undefined)this.field=field;if(typeof detail==='string')this.detail=detail;}}
 const fail=(code,field)=>{throw new ConfigError(code,field);};
 
-const TOP_KEYS=['version','expose','tool_table_pin','guard_host_uids','guard_uid_enabled','block_store_path','nonce_store_path','owner_clear','lock_path','guard_wiring','approval_receiver'];
+const TOP_KEYS=['version','expose','tool_table_pin','guard_host_uids','guard_uid_enabled','block_store_path','nonce_store_path','owner_clear','lock_path','guard_wiring','approval_receiver','profile'];
 const TOP_REQUIRED=['version','expose','tool_table_pin','guard_host_uids','block_store_path','nonce_store_path','owner_clear','lock_path'];
 // the signer paths live under owner_clear only (no second signers path). No testSigners key in the production config.
 const OC_KEYS=['namespace','principal','allowed_signers','profile','krl'];
@@ -152,11 +156,14 @@ function validateFields(c){
   if(Object.hasOwn(c,'guard_uid_enabled')&&typeof c.guard_uid_enabled!=='boolean')fail(E.BAD_TYPE,'guard_uid_enabled');
   if(c.guard_uid_enabled===true&&c.guard_host_uids.length===0)fail(E.BAD_VALUE,'guard_uid_enabled');
   if(Object.hasOwn(c,'guard_wiring')&&!isPlainObj(c.guard_wiring))fail(E.BAD_TYPE,'guard_wiring');
+  if(Object.hasOwn(c,'profile')){if(typeof c.profile!=='string')fail(E.BAD_TYPE,'profile');if(c.profile!=='light'&&c.profile!=='strict')fail(E.BAD_VALUE,'profile');}
   if(Object.hasOwn(c,'approval_receiver')){const ar=c.approval_receiver;if(!isPlainObj(ar))fail(E.BAD_TYPE,'approval_receiver');
     for(const k of Object.keys(ar))if(k!=='socket_path'&&k!=='journal_path')fail(E.UNKNOWN_KEY,'approval_receiver.'+k);
     if(Object.hasOwn(ar,'journal_path')){if(typeof ar.journal_path!=='string')fail(E.BAD_TYPE,'approval_receiver.journal_path');splitAbs(ar.journal_path,'approval_receiver.journal_path');}
     if(typeof ar.socket_path!=='string')fail(E.MISSING_FIELD,'approval_receiver.socket_path');
-    splitAbs(ar.socket_path,'approval_receiver.socket_path');}
+    splitAbs(ar.socket_path,'approval_receiver.socket_path');
+    // a Unix socket path must fit sockaddr_un.sun_path (107 bytes plus the NUL on Linux): refused here, with its length, before anything starts
+    {const n=Buffer.byteLength(ar.socket_path);if(n>107)throw new ConfigError(E.BAD_VALUE,'approval_receiver.socket_path','approval_receiver.socket_path is too long: '+n+' bytes (the Unix-socket limit is 107 bytes); use a shorter path');}}
   const oc=c.owner_clear;
   if(!isPlainObj(oc))fail(E.BAD_TYPE,'owner_clear');
   for(const k of Object.keys(oc))if(!OC_KEYS.includes(k))fail(E.UNKNOWN_KEY,'owner_clear.'+k);
@@ -186,9 +193,10 @@ export function loadConfigCore(configPath,env){
   // absolute / normalised / symlink-free / owner / mode checks for every path the config names
   const block=checkFile(c.block_store_path,{...base,field:'block_store_path',dirMode:0o700,allowMissing:true});
   const nonce=checkFile(c.nonce_store_path,{...base,field:'nonce_store_path',dirMode:0o700,allowMissing:true});
-  checkRootOwnedSigner(oc.allowed_signers,'owner_clear.allowed_signers',rootUid);
-  checkRootOwnedSigner(oc.profile,'owner_clear.profile',rootUid);
-  checkRootOwnedSigner(oc.krl,'owner_clear.krl',rootUid);
+  const signerUid=c.profile==='light'?ownerUid:rootUid;   // light: one-user install, the signer files belong to the shell's own uid
+  checkRootOwnedSigner(oc.allowed_signers,'owner_clear.allowed_signers',signerUid);
+  checkRootOwnedSigner(oc.profile,'owner_clear.profile',signerUid);
+  checkRootOwnedSigner(oc.krl,'owner_clear.krl',signerUid);
   checkLockParent(c.lock_path,'lock_path',ownerUid);
   if(c.approval_receiver){checkLockParent(c.approval_receiver.socket_path,'approval_receiver.socket_path',ownerUid);if(c.approval_receiver.journal_path)checkLockParent(c.approval_receiver.journal_path,'approval_receiver.journal_path',ownerUid);}   // the socket's own 0700 rule is checked when it listens
   const same=(a,b)=>a===b;
@@ -199,14 +207,15 @@ export function loadConfigCore(configPath,env){
     owner_clear:Object.freeze({namespace:oc.namespace,principal:oc.principal,allowed_signers:oc.allowed_signers,profile:oc.profile,krl:oc.krl}),
     lock_path:c.lock_path};
   if(Object.hasOwn(c,'approval_receiver'))out.approval_receiver=Object.freeze({socket_path:c.approval_receiver.socket_path,...(c.approval_receiver.journal_path?{journal_path:c.approval_receiver.journal_path}:{})});
-  if(Object.hasOwn(c,'guard_wiring'))out.guard_wiring=JSON.parse(JSON.stringify(c.guard_wiring));   // a copy; guard-wiring.mjs freezes its own
+  if(Object.hasOwn(c,'guard_wiring'))out.guard_wiring=JSON.parse(JSON.stringify(c.guard_wiring));
+  if(Object.hasOwn(c,'profile'))out.profile=c.profile;   // a copy; guard-wiring.mjs freezes its own
   return Object.freeze(out);
 }
 /** Never throws. On any failure (including an unexpected error) -> rc 2 and ONE code line for stderr. env undefined = production. */
 export function startupCore(configPath,env){
   try{const e=env===undefined?productionEnv():env;return {ok:true,rc:0,config:loadConfigCore(configPath,e)};}
   catch(err){
-    const code=err instanceof ConfigError?err.code:E.INTERNAL;
-    return {ok:false,rc:2,code,stderr:code+'\n'};
+    const code=err instanceof ConfigError?err.code:E.INTERNAL;const detail=err instanceof ConfigError&&typeof err.detail==='string'?err.detail:null;
+    return {ok:false,rc:2,code,...(detail?{detail}:{}),stderr:code+'\n'+(detail?'GUARD_HINT: '+detail+'\n':'')};
   }
 }

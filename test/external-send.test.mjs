@@ -8,7 +8,7 @@ import {TOOLS} from '../src/tools.mjs';
 import {isExternalSend,EXTERNAL_SEND_TOOLS} from '../src/external-send.mjs';
 import {EXTERNAL_TOOLS} from '../src/nonoverridable.mjs';
 test('C1 isExternalSend: exactly the TOOLS entries with exit EXIT-SEND-PARTNER (http_send + the C2 per-op send tools); unknown and odd names are not',()=>{
-  assert.deepEqual([...EXTERNAL_SEND_TOOLS],['http_send','git_push','github_release','mail_send','http_request','payment_refund','slack_post','resource_delete','authority_grant','discord_post','broker_file_delete']);assert.ok(Object.isFrozen(EXTERNAL_SEND_TOOLS));
+  assert.deepEqual([...EXTERNAL_SEND_TOOLS],['http_send','git_push','git_push_commits','github_release','mail_send','http_request','payment_refund','slack_post','resource_delete','authority_grant','mcp_call','github_pr_create','discord_post','broker_file_delete']);assert.ok(Object.isFrozen(EXTERNAL_SEND_TOOLS));
   for(const t of Object.keys(TOOLS))assert.equal(isExternalSend(t),TOOLS[t].exit==='EXIT-SEND-PARTNER',t);
   for(const t of ['nope','__proto__','toString','constructor','',null,undefined,1,{},['http_send']])assert.equal(isExternalSend(t),false,String(t));
   assert.deepEqual([...EXTERNAL_TOOLS],[...EXTERNAL_SEND_TOOLS,'board_post','declassify'],'the old list with the C2 send tools in http_send\'s place');

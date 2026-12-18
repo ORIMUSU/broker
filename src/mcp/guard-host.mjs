@@ -16,7 +16,7 @@ export function createGuardHost({guard,sessionId,isExternalSend}){
   return Object.freeze({
     isExternalSend:(t)=>{try{return isExternalSend(t)===true;}catch{return false;}},
     /** @returns {Promise<object>} the Guard's R(...) result, untouched */
-    request:async(tool,args)=>guard.call(sessionId,tool,args),
+    request:async(tool,args,opts)=>opts===undefined?guard.call(sessionId,tool,args):guard.call(sessionId,tool,args,opts),
     /** @returns {true|false|null} null = the Guard's pending list could not be read (unknown; NOT "gone") */
     isPending:(nonce)=>{
       if(typeof nonce!=='string')return false;

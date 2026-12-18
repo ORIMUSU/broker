@@ -6,7 +6,7 @@
 // approval receiver journal (card / approve_intent / approve / reject / burn lines with "at" and "chain"; given together with the Broker
 // journal, an approval is counted once, not as both a receiver card and a Broker run) and
 // Guard evidence (JSON Lines or a JSON array of rows: decision / read-audit / approval rows). A directory is scanned for *.jsonl and
-// *.json files (3 levels deep at most; symlinks are not followed).
+// *.json files (3 levels deep at most; symlinks are not followed; files that are not Guard rows, such as configuration, are skipped).
 // Output: counts, rates, dates, operation kinds and latency percentiles ONLY. No message body, preview, statement, token, target,
 // path, request id or any other field value of a row is ever printed; operation kinds this release does not know are shown as "unknown".
 // Exit: 0 ok, 2 usage error or unreadable / malformed input (the message names the file and line, never the line's content).
@@ -21,7 +21,8 @@ const USAGE=`usage: guard-metrics [--json] [--now <ISO time>] <file-or-directory
 Approval-fatigue metrics from Guard evidence and Broker actuator journals (read-only).
 
   <file-or-directory>  actuator-journal.jsonl, a Guard evidence file (JSON Lines or a JSON array),
-                       or a directory holding them (*.jsonl / *.json, up to 3 levels deep)
+                       or a directory holding them (*.jsonl / *.json, up to 3 levels deep;
+                       configuration and other non-evidence files are skipped)
   --json               machine-readable JSON instead of the summary table
   --now <ISO time>     the time used to decide whether a still-pending card has expired (default: now)
   -h, --help           this text
@@ -29,7 +30,8 @@ Approval-fatigue metrics from Guard evidence and Broker actuator journals (read-
 
 Reports: owner cards per day and per operation kind; AUTO / APPROVE / DENY shares (AUTO split into
 read-audit, git-push-logged and other); owner response time (median, p95, share under 2 s);
-deny rate and expiry rate of owner cards. Only counts, rates, dates and operation kinds are printed.
+deny rate and expiry rate of owner cards; grant consumption rate, batch approval ratio and approval
+latency (avg / p50 / p95 / max). Only counts, rates, dates and operation kinds are printed.
 Exit 0 = ok, 2 = usage error or unreadable / malformed input.`;
 class UsageError extends Error{}
 const die=(msg,next)=>{throw new UsageError(`guard-metrics: ${msg}\nNext step: ${next}`);};
@@ -53,10 +55,26 @@ function readOnly(file){let fd;try{fd=openSync(file,FC.O_RDONLY|FC.O_NOFOLLOW);}
     if(st.size>MAX_FILE)die(`${file} is larger than 64 MiB.`,'split the log or pass a smaller file.');
     const b=Buffer.alloc(st.size);let n=0;while(n<st.size){const k=readSync(fd,b,n,st.size-n,n);if(k<=0)break;n+=k;}return b.subarray(0,n).toString('utf8');}
   finally{try{closeSync(fd);}catch{}}}
+const SKIP_DIRS=new Set(['actuator-config','sig']);
+// configuration a workspace keeps next to its logs (never evidence), and the files a directory scan left out (named on stderr)
+const SKIP_FILES=new Set(['guard.json','gate.json','delegations.json','guard-broker.json','guard-broker.strict.json','deployment-profile.json','package.json','tool-table.json','pins.json']);
+const SKIPPED=[];const EMPTY=[];
+const isRow=(o)=>!!o&&typeof o==='object'&&!Array.isArray(o)&&typeof o.type==='string';
+/** a directory scan takes a file only when it reads as Guard rows: a JSON array whose every element is a row, or JSON Lines whose first line is a row */
+export function looksLikeEvidence(text){const t=text.replace(/^\uFEFF/,'');const s=t.trimStart();if(!s)return false;
+  if(s.startsWith('[')){try{const a=JSON.parse(t);return Array.isArray(a)&&a.length>0&&a.every(isRow);}catch{return false;}}
+  const first=s.split('\n',1)[0];try{return isRow(JSON.parse(first));}catch{return false;}}
 function collect(p,depth,out){let st;try{st=lstatSync(p);}catch(e){die(`cannot read ${p} (${e&&e.code||'error'}).`,'check the path (guard-metrics --help).');}
   if(st.isSymbolicLink()){if(depth===0)die(`${p} is a symbolic link.`,'pass the real file or directory.');return;}
   if(st.isDirectory()){if(depth>3)return;let names;try{names=readdirSync(p).sort();}catch(e){die(`cannot list ${p} (${e&&e.code||'error'}).`,'check the directory permissions.');}
-    for(const n of names){const q=join(p,n);let s;try{s=lstatSync(q);}catch{continue;}if(s.isDirectory())collect(q,depth+1,out);else if(s.isFile()&&/\.(jsonl|json)$/.test(n))out.push(q);}return;}
+    // a workspace or Broker directory also holds configuration: actuator-config/ and the private signature directory are skipped, and a
+    // *.json / *.jsonl file found by the scan is taken only when it reads as Guard rows (looksLikeEvidence; known configuration names never);
+    // the others are named on stderr. A file named directly is always read.
+    for(const n of names){const q=join(p,n);let s;try{s=lstatSync(q);}catch{continue;}
+      if(s.isDirectory()){if(!SKIP_DIRS.has(n))collect(q,depth+1,out);}
+      else if(s.isFile()&&/\.jsonl?$/.test(n)){if(SKIP_FILES.has(n)){SKIPPED.push(q);continue;}const txt=readOnly(q);
+        // an empty journal (a Broker that has not acted yet writes none) is reported as such, not as a file that is not Guard evidence
+        if(/\.jsonl$/.test(n)&&!txt.trim())EMPTY.push(q);else if(looksLikeEvidence(txt))out.push(q);else SKIPPED.push(q);}}return;}
   if(st.isFile()){out.push(p);return;}
   die(`${p} is not a file or directory.`,'pass a log file or a directory.');}
 /** rows of one file: [{row, src:'journal'|'evidence'}] */
@@ -66,14 +84,14 @@ export function parseText(text,file){
     rows.push({row:o,src:(typeof o.mac==='string'||typeof o.chain==='string')&&typeof o.at==='string'?'journal':'evidence'});};
   if(trimmed.startsWith('[')){let a;try{a=JSON.parse(t);}catch{die(`${file}: not valid JSON.`,'check that the file is a complete JSON array or JSON Lines.');}
     if(!Array.isArray(a))die(`${file}: not a JSON array.`,'pass JSON Lines or a JSON array of rows.');a.forEach((o,i)=>take(o,` row ${i+1}`));return rows;}
-  t.split('\n').forEach((l,i)=>{if(!l.trim())return;let o;try{o=JSON.parse(l);}catch{die(`${file} line ${i+1}: not valid JSON.`,'fix or remove that line (a torn last line after a crash), then run again.');}take(o,` line ${i+1}`);});
+  t.split('\n').forEach((l,i)=>{if(!l.trim())return;let o;try{o=JSON.parse(l);}catch{die(`${file} line ${i+1}: not valid JSON.`,i+1<t.split('\n').filter((x)=>x.trim()).length?'pass only Guard evidence or actuator-journal files (for a guard init workspace: <dir>/broker/actuator-journal.jsonl or <dir>/broker).':'fix or remove that line (a torn last line after a crash), then run again.');}take(o,` line ${i+1}`);});
   return rows;
 }
 // ---------- metrics (pure)
 // the Broker operation kinds this release knows; any other op_kind string in a log (a typo, a newer kind, or a forged row) is counted as
 // "unknown", so a log line can never add, rename or spoof a metric key
-export const KNOWN_OPS=Object.freeze(['authority.grant','discord.post','file.delete','file.move','file.write','git.push','github.release','http.request','mail.send',
-  'payment.refund','resource.delete','slack.post']);
+export const KNOWN_OPS=Object.freeze(['authority.grant','discord.post','file.delete','file.move','file.write','git.push','git.push_commits','github.pr_create','github.release','http.request','mail.send',
+  'mcp.call','payment.refund','resource.delete','slack.post']);
 const KNOWN_OP_SET=new Set(KNOWN_OPS);
 export const opName=(x)=>typeof x==='string'&&KNOWN_OP_SET.has(x)?x:'unknown';
 const dayOf=(at)=>{if(typeof at!=='string'||!/^\d{4}-\d{2}-\d{2}T/.test(at))return null;const t=Date.parse(at);return Number.isFinite(t)?new Date(t).toISOString().slice(0,10):null;};
@@ -94,12 +112,22 @@ export function computeMetrics(rows,{now=Date.now()}={}){
   const guard={approvals:0,denied:0,expired:0};
   const begins=[],logged=new Set();const days=new Set();
   const recvApproved=new Set();   // approval-receiver journal: request ids whose approval ran (its `approve` line)
-  let nJ=0,nE=0,guardLogged=0;   // guardLogged: Guard 'decision' rows of a logged git.push (AUTO, first reason GIT_PUSH_LOGGED)
+  let nJ=0,nE=0,guardLogged=0;
+  // grants (budgeted temporary delegation), batch approvals and logged runs of other kinds (Broker journal lines; counts only)
+  const grants=new Map();let grantRuns=0,batches=0;const viaBatch=new Set(),opLogged=new Set();   // guardLogged: Guard 'decision' rows of a logged git.push (AUTO, first reason GIT_PUSH_LOGGED)
   for(const {row:r,src} of rows){
     if(src==='journal'){nJ++;const d=dayOf(r.at);if(d)days.add(d);
       const rid=typeof r.request_id==='string'?r.request_id:null;
       // the approval-receiver journal is hash-chained (`chain`), the Broker's journal is HMAC-chained (`mac`)
       if(r.type==='approve'&&rid&&typeof r.chain==='string'&&typeof r.mac!=='string')recvApproved.add(rid);
+      if(typeof r.mac==='string'){const gid=typeof r.grant_id==='string'?r.grant_id:null;
+        if(r.type==='grant'&&gid&&!grants.has(gid))grants.set(gid,{max:Number.isInteger(r.max_uses)&&r.max_uses>0?r.max_uses:0,uses:0,revoked:false});
+        else if(r.type==='grant-use'&&gid){const g=grants.get(gid);if(g)g.uses++;}
+        else if(r.type==='grant-revoke'&&gid){const g=grants.get(gid);if(g)g.revoked=true;}
+        else if(r.type==='batch-approve')batches++;
+        else if(r.type==='approve'&&rid&&r.via==='batch')viaBatch.add(rid);
+        else if(r.type==='op-logged'&&rid&&r.phase==='intent')opLogged.add(rid);
+        if(r.type==='begin'&&gid)grantRuns++;}
       if(r.type==='card'&&rid){if(!cards.has(rid))cards.set(rid,{op:opName(r.op_kind),at:tOf(r.at),day:d,deadline:Number.isFinite(r.deadline)?r.deadline:null,state:'pending',decided:null});}
       else if((r.type==='approve'||r.type==='reject'||r.type==='burn')&&rid){const c=cards.get(rid);if(c&&c.state==='pending'){c.state=r.type==='approve'?'approved':r.type==='reject'?'rejected':'burned';c.decided=tOf(r.at);}}
       else if(r.type==='git-push-logged'&&rid&&r.phase!=='result'){if(!logged.has(rid)){logged.add(rid);auto.git_push_logged++;}}
@@ -128,7 +156,11 @@ export function computeMetrics(rows,{now=Date.now()}={}){
     if(c.state==='approved'){approved++;if(c.at!==null&&c.decided!==null&&c.decided>=c.at)lat.push(c.decided-c.at);}
     else if(c.state==='rejected')rejected++;else if(c.state==='burned')burned++;
     else if(c.deadline!==null&&now>=c.deadline)expired++;else pending++;}
-  lat.sort((a,b)=>a-b);const fast=lat.filter((x)=>x<RUBBER_MS).length;
+  lat.sort((a,b)=>a-b);
+  let batchApproved=0;for(const [id,c] of cards)if(c.state==='approved'&&viaBatch.has(id))batchApproved++;
+  let gUses=0,gBudget=0,gExhausted=0,gRevoked=0;for(const g of grants.values()){gUses+=Math.min(g.uses,g.max||g.uses);gBudget+=g.max;if(g.max&&g.uses>=g.max)gExhausted++;if(g.revoked)gRevoked++;}
+  const avg=lat.length?Math.round(lat.reduce((a,b)=>a+b,0)/lat.length):null;
+  const fast=lat.filter((x)=>x<RUBBER_MS).length;
   const autoN=auto.read_audit+auto.git_push_logged+auto.other,total=autoN+approve+deny;
   const nDays=Object.keys(byDay).filter((d)=>d!=='undated').length;
   return {
@@ -143,6 +175,13 @@ export function computeMetrics(rows,{now=Date.now()}={}){
       under_2s:{count:fast,rate:ratio(fast,lat.length)}},
     outcomes:{approved,rejected,bad_signature:burned,expired,pending,deny_rate:ratio(rejected,cards.size),expiry_rate:ratio(expired,cards.size)},
     guard_approvals:{rows:guard.approvals,denied:guard.denied,expired:guard.expired},
+    // grant consumption rate = uses / the sum of max_uses over every registered grant (a use beyond max_uses is never possible)
+    grants:{registered:grants.size,revoked:gRevoked,exhausted:gExhausted,uses:gUses,budget:gBudget,consumption_rate:ratio(gUses,gBudget),runs:grantRuns},
+    // batch ratio = owner cards approved through a batch / all owner cards approved
+    batch:{batches,approved_via_batch:batchApproved,approved_total:approved,batch_ratio:ratio(batchApproved,approved)},
+    // approval latency = owner card written -> approved (Broker journal "at" times), all approvals, single and batch
+    approval_latency_ms:{count:lat.length,avg,p50:median(lat),p95:pct(lat,95),max:lat.length?lat.at(-1):null},
+    logged_runs:{git_push:auto.git_push_logged,other_kinds:opLogged.size},
   };
 }
 // ---------- output
@@ -165,6 +204,11 @@ export function renderTable(m){
   L.push('');L.push('Card outcomes');const o=m.outcomes;
   row('approved / rejected / bad signature',`${o.approved} / ${o.rejected} / ${o.bad_signature}`);row('expired / still pending',`${o.expired} / ${o.pending}`);
   row('deny rate',pc(o.deny_rate));row('expiry rate',pc(o.expiry_rate));
+  if(m.grants.registered||m.batch.batches||m.logged_runs.other_kinds){L.push('');L.push('Approval UX');const g=m.grants,b=m.batch,a=m.approval_latency_ms;
+    row('grants registered / revoked / spent',`${g.registered} / ${g.revoked} / ${g.exhausted}`);row('grant consumption (uses / budget)',`${g.uses} / ${g.budget}  ${pc(g.consumption_rate)}`);
+    row('batch approvals (cards via batch / all)',`${b.approved_via_batch} / ${b.approved_total}  ${pc(b.batch_ratio)}`);
+    row('approval latency avg / p50 / p95 / max',`${ms(a.avg)} / ${ms(a.p50)} / ${ms(a.p95)} / ${ms(a.max)}`);
+    row('logged runs (git / other kinds)',`${m.logged_runs.git_push} / ${m.logged_runs.other_kinds}`);}
   if(m.guard_approvals.rows){L.push('');L.push('Guard approval rows');row('rows / denied / expired',`${m.guard_approvals.rows} / ${m.guard_approvals.denied} / ${m.guard_approvals.expired}`);}
   return L.join('\n')+'\n';
 }
@@ -172,8 +216,10 @@ export function main(argv,{stdout=process.stdout,stderr=process.stderr}={}){
   try{const o=parseArgs(argv);
     if(o.help){stdout.write(USAGE+'\n');return 0;}
     if(o.version){stdout.write(`guard-metrics ${VERSION}\n`);return 0;}
-    const files=[];for(const p of o.paths)collect(resolve(p),0,files);
-    if(!files.length)die('no *.jsonl or *.json file found in the given directories.','pass the Broker workdir (actuator-journal.jsonl) or a Guard evidence file.');
+    const files=[];SKIPPED.length=0;EMPTY.length=0;for(const p of o.paths)collect(resolve(p),0,files);
+    if(EMPTY.length)stderr.write('guard-metrics: '+EMPTY.length+' empty journal(s) (0 rows): '+EMPTY.slice(0,8).map((f)=>f.split('/').slice(-2).join('/')).join(', ')+(EMPTY.length>8?' ...':'')+'\n');
+    if(SKIPPED.length)stderr.write('guard-metrics: skipped '+SKIPPED.length+' file(s) that are not Guard evidence or an actuator journal: '+SKIPPED.slice(0,8).map((f)=>f.split('/').slice(-2).join('/')).join(', ')+(SKIPPED.length>8?' ...':'')+'\n');
+    if(!files.length&&!SKIPPED.length&&!EMPTY.length)die('no *.jsonl or *.json file found in the given directories.','pass the Broker workdir (actuator-journal.jsonl) or a Guard evidence file.');
     if(files.length>MAX_FILES)die('more than 10000 input files.','pass a narrower directory.');
     const rows=[];for(const f of files)rows.push(...parseText(readOnly(f),f));
     const m=computeMetrics(rows,{now:o.now??Date.now()});

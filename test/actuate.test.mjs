@@ -41,7 +41,8 @@ function proofFor(text='hello',to='counter:c1',bind){
   return {statement:st,sig:`FAKE:immune-guard-test-v1:test-approver@orimusu:${sha(Buffer.from(st))}`};
 }
 const BIND=(to='counter:c1',pre='a'.repeat(64))=>({real_path:'/srv/x/'+to,pre_sha256:pre});
-const autoProof=(o={})=>'proof' in o?o:{...o,proof:proofFor(o.args?.text??'hello',o.args?.to??'counter:c1',o.bind)};
+// bind is test input for the proof only, never a request field (the Broker refuses unknown request fields)
+const autoProof=(o={})=>{const {bind,...r}=o;return 'proof' in o?r:{...r,proof:proofFor(o.args?.text??'hello',o.args?.to??'counter:c1',bind)};};
 function setup({acts,dels=[D()],dir=mkdtempSync(join(base,'j-')),clock={t:T0},ttl=60000,exec=200,withVerifier=true,guardHostUids,guardUids,guardUidOn=false,selfUid=SIM_BROKER_UID}={}){
   chmodSync(dir,0o700);const store=new Map(dels.map((d)=>[delegationSha(d),d]));
   const e=createActuatorEngine({actuators:acts??new Map([['http.request',toy('http.request')]]),ctxFor:()=>({}),journalFile:join(dir,'actuator-journal.jsonl'),hmac,
@@ -85,7 +86,8 @@ test('owner card: UNRESOLVED until approved; approve -> ADMITTED; expired exactl
   const r1=RID();assert.deepEqual([(await q(r1)).verdict,(await q(r1)).reason],['UNRESOLVED','CARD_PENDING']);assert.equal(A.calls,0);
   assert.equal(s.e.pending().cards.length,1);assert.equal(s.e.pending().cards[0].preview,'hello');
   assert.deepEqual(await s.e.approve({request_id:r1,sig:signFor(s.e,r1)}),{approved:true});const ok=await q(r1);assert.deepEqual([ok.verdict,ok.outcome],['ADMITTED','DELIVERED']);assert.equal(A.calls,1);
-  assert.equal((await q(r1,'other text')).duplicate,true,'once per request_id, whatever the body');
+  {const rep=await q(r1,'other text');assert.deepEqual([rep.verdict,rep.outcome,rep.reasons],['DENIED','NOT_EXECUTED',['REQUEST_ID_REUSED']],'a repeat with other content is refused, never answered with the earlier success');assert.notEqual(rep.duplicate,true);assert.equal(A.calls,1);}
+  assert.equal((await q(r1)).duplicate,true,'the same request repeated gets the earlier answer');
   const r2=RID();await q(r2);s.clock.t+=1000;await assert.rejects(()=>s.e.approve({request_id:r2,sig:signFor(s.e,r2)}),/APPROVAL_EXPIRED/);
   assert.deepEqual([(await q(r2)).verdict,(await q(r2)).reason],['DENIED','APPROVAL_EXPIRED']);
   const r3=RID();await q(r3);s.clock.t+=999;await s.e.approve({request_id:r3,sig:signFor(s.e,r3)});assert.equal((await q(r3)).verdict,'ADMITTED','approve 1 ms before the deadline is in time');
@@ -291,4 +293,14 @@ test('S3 a distinct Guard-host uid, when enabled, admits without a statement; an
   assert.equal((await ask(s.e,{proof:undefined},{uid:SIM_HOST_UID})).verdict,'ADMITTED');
   assert.equal((await ask(s.e,{proof:undefined},{uid:SIM_AGENT_UID})).reason,'IFC_PROOF_REQUIRED','the agent uid is not a host uid');
   assert.equal(A.calls,1);
+});
+
+test('request_id reuse: a repeat with other arguments is refused (REQUEST_ID_REUSED), also after a restart; the same request gets the earlier answer',async()=>{
+  const A=toy('http.request');const s=setup({acts:new Map([['http.request',A]])});
+  const rid=RID();const ok=await ask(s.e,{request_id:rid});assert.deepEqual([ok.verdict,ok.outcome],['ADMITTED','DELIVERED']);
+  const bad=await ask(s.e,{request_id:rid,args:{to:'counter:c1',text:'other'}});assert.deepEqual([bad.verdict,bad.outcome,bad.reasons],['DENIED','NOT_EXECUTED',['REQUEST_ID_REUSED']]);
+  const s2=setup({acts:new Map([['http.request',A]]),dir:s.dir});
+  const bad2=await ask(s2.e,{request_id:rid,args:{to:'counter:c1',text:'other'}});assert.deepEqual([bad2.verdict,bad2.reasons],['DENIED',['REQUEST_ID_REUSED']]);
+  const same=await ask(s2.e,{request_id:rid});assert.deepEqual([same.verdict,same.outcome,same.duplicate],['ADMITTED','DELIVERED',true]);
+  assert.equal(A.calls,1,'nothing ran a second time');
 });

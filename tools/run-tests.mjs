@@ -3,7 +3,7 @@
 //   node tools/run-tests.mjs [--concurrency N (1..2, default 1)] [--suite all|core|mcp (default all)] [extra node --test args]
 //   (npm test runs the same command in the repository; the release tarball ships no tests and its npm test runs the two demos)
 // Output goes to the terminal only. Exit code = node --test's.
-import {readdirSync,existsSync,statSync,mkdirSync} from 'node:fs';
+import {readdirSync,existsSync,statSync,mkdirSync,accessSync,realpathSync,constants} from 'node:fs';
 import {join,resolve,dirname,relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
@@ -20,6 +20,11 @@ const top=(d)=>existsSync(d)?readdirSync(d).filter((n)=>n.endsWith('.test.mjs'))
 const core=[...top(join(ROOT,'test')),...walk(join(ROOT,'test','conformance'))];const mcp=top(join(ROOT,'test','mcp'));
 const files=suite==='core'?core:suite==='mcp'?mcp:[...core,...mcp];
 if(!files.length){console.error('run-tests: no test files here. The test suite ships in the source repository only, not in the release tarball.\nNext step: in an extracted tarball run npm test (it runs both demos), or run this from a clone of the repository.');process.exit(2);}
-mkdirSync(join(ROOT,'.tmp-run'),{recursive:true});   // test scratch lives here (never /tmp); ignored by git
-const r=spawnSync(process.execPath,['--test',`--test-concurrency=${conc}`,...args,...files.map((f)=>relative(ROOT,f))],{cwd:ROOT,stdio:'inherit'});
+// test scratch lives in <checkout>/.tmp-run (never /tmp; ignored by git). The runner sets TMPDIR to it itself (rc8) and stops when it cannot:
+// the directory must exist (or be created), be writable, and really be inside the checkout (not a symlink that leaves it).
+const TMP=join(ROOT,'.tmp-run');
+try{mkdirSync(TMP,{recursive:true});accessSync(TMP,constants.W_OK);
+  const inside=realpathSync(TMP),want=join(realpathSync(ROOT),'.tmp-run');if(inside!==want)throw Error('it resolves to '+inside+', outside the checkout');}
+catch(e){console.error('run-tests: cannot use '+TMP+' as TMPDIR ('+(e&&e.message?e.message:e)+'). Next step: make .tmp-run in the checkout a real writable directory (not a symlink out of it) and run again.');process.exit(2);}
+const r=spawnSync(process.execPath,['--test',`--test-concurrency=${conc}`,...args,...files.map((f)=>relative(ROOT,f))],{cwd:ROOT,stdio:'inherit',env:{...process.env,TMPDIR:TMP}});
 process.exit(r.status??1);

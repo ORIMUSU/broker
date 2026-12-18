@@ -12,6 +12,7 @@ import {mkdirSync,mkdtempSync,writeFileSync,readFileSync,existsSync,rmSync,chmod
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomBytes,createHash} from 'node:crypto';
+import {safeMkdirSync} from '../src/safe-mkdir.mjs';
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const T0=Date.now();const sha=(b)=>createHash('sha256').update(b).digest('hex');
 const die=(cause,next)=>{console.error('mcp demo cannot run: '+cause+'\nNext step: '+next);process.exit(2);};
@@ -29,7 +30,7 @@ const shared=(d)=>{let r;try{r=realpathSync(d);}catch{return true;}return ['/tmp
 let D=null;const MADE=[];   // directories this run created (removed again at the end if they are empty)
 for(const c of [join(ROOT,'.tmp-run'),process.env.XDG_RUNTIME_DIR,process.env.HOME&&join(process.env.HOME,'.cache')]){
   if(!c||!c.startsWith('/'))continue;
-  try{if(!existsSync(c)){mkdirSync(c,{recursive:true,mode:0o700});MADE.push(c);}if(shared(c))continue;accessSync(c,FS.W_OK|FS.X_OK);const p=mkdtempSync(join(c,'mcp-demo-'));chmodSync(p,0o700);
+  try{if(!existsSync(c)){safeMkdirSync(c,{mode:0o700});MADE.push(c);}if(shared(c))continue;accessSync(c,FS.W_OK|FS.X_OK);const p=mkdtempSync(join(c,'mcp-demo-'));chmodSync(p,0o700);
     if(!fits(p)){rmSync(p,{recursive:true,force:true});continue;}D=p;break;}catch{}
 }
 if(!D)dropMade(),die('no short writable directory for the Broker socket (Unix socket paths are limited to 107 bytes).','clone the repository to a shorter path, or set XDG_RUNTIME_DIR to a short private directory you own, then run again.');
@@ -44,7 +45,7 @@ for(const sig of ['SIGINT','SIGTERM','SIGHUP'])process.on(sig,async()=>{console.
 const step=(n,msg)=>console.log(`[${((Date.now()-T0)/1000).toFixed(1)}s] ${n}. ${msg}`);
 try{
   console.log('working directory (removed at the end): '+D);
-  const dir=(...p)=>{const x=join(D,...p);mkdirSync(x,{recursive:true,mode:0o700});chmodSync(x,0o700);return x;};
+  const dir=(...p)=>{const x=join(D,...p);safeMkdirSync(x,{mode:0o700});chmodSync(x,0o700);return x;};
   const put=(p,t,mode)=>{writeFileSync(p,t,{mode});chmodSync(p,mode);return p;};
   const B=dir('b'),BIN=dir('b','bin'),RUN=dir('r'),AP=dir('ap'),SIG=dir('b','sig'),FROOT=dir('files'),OUT=dir('files','out');
   // Broker helpers + throwaway keys (fake keys, removed at the end)
@@ -132,7 +133,8 @@ const left=existsSync(D);
 console.log(`\n${rc===0&&!left?'PASS':'FAIL'} in ${((Date.now()-T0)/1000).toFixed(1)}s; working directory removed: ${!left}; child processes left: ${kids.filter(alive).length}`);
 process.exit(rc===0&&!left?0:1);
 function canonList(tools){const c=(v)=>v===null||typeof v!=='object'?JSON.stringify(v):Array.isArray(v)?'['+v.map(c).join(',')+']':'{'+Object.keys(v).filter((k)=>v[k]!==undefined).sort().map((k)=>JSON.stringify(k)+':'+c(v[k])).join(',')+'}';
-  return c(tools.map((t)=>({name:t.name,inputSchema:t.inputSchema})));}
+  // the fields tool_table_pin covers: name, title, description, input and output schema, annotations
+  return c(tools.map((t)=>({name:t.name,title:t.title,description:t.description,inputSchema:t.inputSchema,outputSchema:t.outputSchema,annotations:t.annotations})));}
 function nextFor(err){const code=(err.trim().split('\n')[0]||'');
   if(/^WIRING_/.test(code))return 'the s4 checkout or examples/mcp-demo-host.mjs is group/other-writable or changed during the run: chmod go-w on the repository, then run again';
   if(/^TOOL_TABLE_PIN/.test(code))return 'the tool list changed: recompute tool_table_pin (docs/MCP-QUICKSTART.md, "Pin the tool list")';

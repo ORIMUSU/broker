@@ -62,6 +62,8 @@ export const VERIFY=Object.freeze({MATCH:'MATCH',MISMATCH:'MISMATCH',NOT_FOUND:'
  * @property {Object<string,string|number>} claims  what the counterparty record must show (compared key by key with verify().observed)
  * @property {string|null} code            code only (never a URL, key, body)
  * @property {boolean} duplicate           true when this attempt_id was already journaled (nothing was sent again)
+ * @property {string} [target_id]          (verify input only, 0.3.0-rc10.3) the resolved target of the plan, handed to verify() right after
+ *                                          execute; git.push / git.push_commits check that exact ref's tip (absent -> on_ref false)
  *
  * @typedef {Object} CounterpartyRecord    output of verify
  * @property {boolean} found
@@ -77,7 +79,8 @@ export const VERIFY=Object.freeze({MATCH:'MATCH',MISMATCH:'MISMATCH',NOT_FOUND:'
  *
  * @typedef {Object} Actuator              ONE FILE per operation; runs inside the key-holding Broker process
  * @property {Object} meta                 {op_kind, tool, exit, control:string[], destructive?:boolean}: what tools.mjs / flow.mjs get today by hand
- * @property {(req:ActuatorRequest)=>({ok:true,plan:Plan}|{ok:false,code:string})} resolveTarget   part 1
+ * @property {(req:ActuatorRequest)=>(ResolveResult|Promise<ResolveResult>)} resolveTarget   part 1 (ResolveResult = {ok:true,plan:Plan}|{ok:false,code:string};
+ *                                          an actuator that uses git or the network returns a Promise so the Broker keeps answering)
  * @property {(plan:Plan,idempotencyKey:string)=>Promise<Receipt>} execute                          part 2
  * @property {(receipt:Receipt)=>Promise<CounterpartyRecord>} verify                                part 3
  */

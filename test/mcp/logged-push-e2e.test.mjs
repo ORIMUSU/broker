@@ -10,6 +10,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,rmSync,chmodSync,readFileSync,writeFileSync,copyFileSync,existsSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
+import {connect as netConnect} from 'node:net';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash,createHmac,randomBytes} from 'node:crypto';
@@ -27,6 +28,7 @@ import {childCounterparty} from './helpers/kinds-fx.mjs';
 import {interpretGuardResult} from '../../src/mcp/card.mjs';
 import {createToolTable} from '../../src/mcp/tool-table.mjs';
 import {isExternalSend} from '../../src/external-send.mjs';
+import {sockDir} from '../helpers/sock-dir.mjs';
 const S4=ROOT;const s4u=(rel)=>pathToFileURL(join(S4,rel)).href;
 const LHOST=join(ROOT,'test','mcp','helpers','logged-host.mjs');
 const lhostMod=()=>import(pathToFileURL(LHOST).href);
@@ -66,7 +68,7 @@ async function startBroker(base,{policy={},loggedUids=[REAL],approval='pre',othe
     const cfg=JSON.parse(readFileSync(join(d,'guard-broker.json'),'utf8'));
     Object.assign(cfg,{delegations_path:join(d,'delegations.json'),agents:{'agent:c1':[REAL]},actuators:acts,approval:ap.cfg,...(loggedUids?{logged_push_uids:loggedUids}:{})});
     writeFileSync(join(d,'guard-broker.json'),JSON.stringify(cfg),{mode:0o600});writeFileSync(join(d,'delegations.json'),JSON.stringify(dels),{mode:0o600});chmodSync(join(d,'delegations.json'),0o600);
-    const r=mkdtempSync(join(base,'r-'));chmodSync(r,0o700);const sock=join(r,'b.sock');
+    const r=sockDir('r-');const sock=join(r,'b.sock');
     const b=await rig.startBroker(base,d,sock,join(r,'b.ready'));stops.unshift(()=>rig.stopChild(b.child));
     const journal=()=>{const f=join(d,'actuator-journal.jsonl');return existsSync(f)?readFileSync(f,'utf8'):'';};
     return {d,sock,ap,R,delShas,cp,journal,lines:()=>journal().split('\n').filter(Boolean).map((l)=>JSON.parse(l)),
@@ -160,7 +162,7 @@ test('scenario 4 (end to end): force flag and "+" refspec are refused before the
   try{await session(br,['git_push'],async({ask,h})=>{
     for(const a of [{...push(DEMO,'force one'),force:true},push('+'+DEMO,'plus one'),{...push(DEMO,'x'),ref:DEMO+':'+MAIN}]){
       const x=await ask(a);assert.equal(x.status,'refused',JSON.stringify(a));assert.equal(x.code,'ARGS_INVALID');}
-    assert.equal(h.guard.pendingList().length,0);assert.equal(br.R.count(DEMO),0);assert.equal(br.lines().filter((l)=>l.type!=='consume').length,0,'the Broker ran nothing');
+    assert.equal(h.guard.pendingList().length,0);assert.equal(br.R.count(DEMO),0);assert.deepEqual(br.lines().filter((l)=>l.type!=='consume').map((l)=>l.type+':'+(l.what??'')).sort(),['policy-change:broker-settings','policy-change:delegations'],'the Broker ran nothing: its journal holds only the two policy-change lines written at start');
   });}finally{await br.stop();}
   const base2=mkdtempSync(join(FBASE,'s4b-'));const br2=await startBroker(base2,{policy:LOGGED,approval:'card'});
   try{await session(br2,['git_push'],async({ask})=>{
@@ -204,7 +206,7 @@ test('engine: scenario 4 fail-closed: force flag, "+" refspec, moved tip (non fa
    const p=await E.ask(push('+'+DEMO,'plus'));assert.equal(p.verdict,'DENIED',JSON.stringify(p));
    assert.equal(E.lines().filter((l)=>l.type==='begin').length,0);assert.equal(R.count(DEMO),0);}
   {// the tip moves between the decision and the push: NOT_SENT TARGET_CHANGED, never a non-fast-forward push
-   const act={...GP,async execute(plan,k,ctx){const other=GP.resolveTarget({args:push(DEMO,'someone else')},{config:cfg}).plan;await GP.execute(other,'c'.repeat(32),{config:cfg});return GP.execute(plan,k,ctx);}};
+   const act={...GP,async execute(plan,k,ctx){const other=(await GP.resolveTarget({args:push(DEMO,'someone else')},{config:cfg})).plan;await GP.execute(other,'c'.repeat(32),{config:cfg});return GP.execute(plan,k,ctx);}};
    const E=engine(cfg,{act});const r=await E.ask(push(DEMO,'moved tip'));
    assert.deepEqual([r.verdict,r.outcome,r.code],['ADMITTED','NOT_SENT','TARGET_CHANGED'],JSON.stringify(r));assert.equal(R.count(DEMO),1,'only the other writer\'s commit');
    const res=E.lines().find((l)=>l.type==='git-push-logged'&&l.phase==='result');assert.equal(res.outcome,'NOT_SENT');}
@@ -236,3 +238,28 @@ test('shell: only the two exact logged shapes for git_push are accepted without 
   assert.deepEqual(interpretGuardResult({decision:'DENY',reasons:['GIT_PUSH_LOG_FAILED','ACTUATOR_JOURNAL_WRITE_FAILED']},{entry:gp,args:a,now}),{kind:'refused',code:'GIT_PUSH_LOG_FAILED'});
 });
 
+
+// unknown arguments: the exact shape of the reported case (approval pre, logged_refs feature/*, force_with_lease:true) on BOTH paths.
+// Before rc5 the Broker ignored force_with_lease and ran a fast-forward without a card; now it is refused and nothing runs.
+function brokerRpc(sock,msg){return new Promise((res,rej)=>{const c=netConnect(sock);let b='';c.on('error',rej);c.on('connect',()=>c.write(JSON.stringify({id:1,...msg})+'\n'));
+  c.on('data',(d)=>{b+=d;const i=b.indexOf('\n');if(i>=0){c.destroy();try{res(JSON.parse(b.slice(0,i)));}catch(e){rej(e);}}});});}
+test('unknown arguments (reported case): force_with_lease on git.push with a pre delegation and logged_refs feature/*: refused at the Broker (argument and top-level field) and at the MCP shell; nothing pushed; a plain request still runs',opt,async()=>{
+  const base=mkdtempSync(join(FBASE,'unk-'));const br=await startBroker(base,{policy:LOGGED});
+  try{
+    const direct=(args,extra={})=>brokerRpc(br.sock,{op:'actuate',request_id:randomBytes(16).toString('hex'),agent:'agent:c1',op_kind:'git.push',delegation_sha:br.delShas['git.push'],args,...extra});
+    for(const extra of [{force_with_lease:true},{force_if_includes:true},{refspec:'+'+DEMO},{contents:'typo'},JSON.parse('{"__proto__":{"force":true}}'),{constructor:'x'}]){
+      const r=await direct({...push(DEMO,'gv case'),...extra});assert.deepEqual([r.verdict,r.reason],['DENIED','ARGS_UNKNOWN_FIELD'],JSON.stringify(extra)+' '+JSON.stringify(r));}
+    {const r=await direct(JSON.parse(JSON.stringify({...push(DEMO,'proto'),}).slice(0,-1)+',"__proto__":{"x":1}}'));assert.deepEqual([r.verdict,r.reason],['DENIED','ARGS_UNKNOWN_FIELD'],JSON.stringify(r));}
+    for(const extra of [{force_with_lease:true},{force:true},{options:{force:true}}]){
+      const r=await direct(push(DEMO,'top level'),extra);assert.deepEqual([r.verdict,r.reason],['DENIED','REQUEST_FIELD_UNKNOWN'],JSON.stringify(extra)+' '+JSON.stringify(r));}
+    assert.equal(br.R.count(DEMO),0,'nothing pushed');
+    assert.equal(br.lines().filter((l)=>l.type==='git-push-logged'||l.type==='begin').length,0,'the Broker began nothing');
+    await session(br,['git_push'],async({ask,h})=>{
+      for(const extra of [{force_with_lease:true},{force_if_includes:true},{contents:'typo'}]){const x=await ask({...push(DEMO,'mcp case'),...extra});
+        assert.equal(x.status,'refused',JSON.stringify(x));assert.equal(x.code,'ARGS_INVALID');}
+      assert.equal(h.guard.pendingList().length,0);assert.equal(br.R.count(DEMO),0,'nothing pushed through the MCP shell either');
+    });
+    const ok=await direct(push(DEMO,'plain logged request'));assert.deepEqual([ok.verdict,ok.outcome],['ADMITTED','DELIVERED'],'the same request without the unknown argument runs: '+JSON.stringify(ok));
+    assert.equal(br.R.count(DEMO),1);
+  }finally{await br.stop();}
+});

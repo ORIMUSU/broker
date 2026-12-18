@@ -4,7 +4,7 @@
 // owner's own SSH key (never given to the agent), or denies it. Nothing here goes through the MCP client.
 // Exit: 0 ok (approve: executed), 1 the receiver refused or the operation was not executed, 2 usage error.
 // Never prints a signature, a key, a nonce or a token. The statement (what the owner approves) is shown only by `show`.
-import {readFileSync,openSync,writeSync,closeSync,constants as FC} from 'node:fs';
+import {readFileSync,openSync,writeSync,closeSync,existsSync,constants as FC} from 'node:fs';
 import {connect} from 'node:net';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -13,13 +13,28 @@ import {fileURLToPath} from 'node:url';
 const HERE=dirname(fileURLToPath(import.meta.url));
 const VERSION=(()=>{try{return JSON.parse(readFileSync(join(HERE,'..','package.json'),'utf8')).version;}catch{return 'unknown';}})();
 const NS_DEFAULT='immune-guard-approve-v1';
+// The SSH namespace the receiver's verifier checks. A light workspace made by "guard init" verifies the owner's signature with its own
+// signer file (owner/allowed_signers, namespace immune-guard-test-v1); a production deployment uses immune-guard-approve-v1.
+// approveNamespace() reads it from the workspace (--dir, or the workspace that holds --socket as run/approve.sock) so the owner never has
+// to guess --ns; an explicit --ns that differs from the workspace's is refused before anything is signed.
+export function workspaceOf(o){const cands=[];if(o.dir)cands.push(o.dir);if(o.socket)cands.push(dirname(dirname(o.socket)));
+  for(const d of cands){try{const w=JSON.parse(readFileSync(join(d,'guard.json'),'utf8'));if(w&&w.format==='immune-guard-workspace-v1')return {dir:d,w};}catch{}}
+  return null;}
+export function workspaceNamespace(ws){if(!ws||ws.w.profile!=='light')return null;
+  try{const m=/namespaces="([a-z0-9][a-z0-9.,-]{0,200})"/.exec(readFileSync(join(ws.dir,'owner','allowed_signers'),'utf8'));if(m)return m[1].split(',')[0];}catch{}
+  return 'immune-guard-test-v1';}
+/** {ns, source} or {error:'APPROVE_NS_MISMATCH', expected, given} */
+export function approveNamespace(o){const ws=workspaceOf(o);const expected=workspaceNamespace(ws);
+  if(o.ns!==undefined){if(expected&&o.ns!==expected)return {error:'APPROVE_NS_MISMATCH',expected,given:o.ns};return {ns:o.ns,source:'--ns'};}
+  if(expected)return {ns:expected,source:'workspace '+ws.dir};
+  return {ns:NS_DEFAULT,source:'default'};}
 const USAGE=`usage: guard-approve-mcp <command> --socket <path> [options]
 
 Owner tool for the guard-mcp approval receiver (the "approval_receiver" socket in the guard-mcp config).
 
   list    --socket S [--json]                     the cards waiting for you: pending id, operation, target, expiry
   show    --socket S --pending-id P [--out FILE]  the exact statement of one card (FILE: created 0600, never overwritten)
-  approve --socket S --pending-id P --key KEY --confirm TARGET [--ns NS]
+  approve --socket S --pending-id P --key KEY --confirm TARGET [--ns NS] [--dir WORKSPACE]
                                                   sign the card's statement with your SSH key and approve it;
                                                   --confirm must repeat the card's target exactly
   approve --socket S --pending-id P --statement FILE --sig-file SIG
@@ -29,10 +44,12 @@ Owner tool for the guard-mcp approval receiver (the "approval_receiver" socket i
   -h, --help                                      this text
   -v, --version                                   the version
 
---ns defaults to ${NS_DEFAULT}. Exit 0 = ok (approve: executed), 1 = refused or not executed, 2 = usage error.`;
+--ns: the SSH namespace to sign in. Without it, a workspace made by guard init (--dir, or the workspace whose run/approve.sock is
+--socket) gives its own namespace (a light workspace: immune-guard-test-v1); otherwise ${NS_DEFAULT}.
+An --ns that differs from the workspace's is refused before anything is signed (APPROVE_NS_MISMATCH). Exit 0 = ok (approve: executed), 1 = refused or not executed, 2 = usage error.`;
 class UsageError extends Error{}
 const die=(msg,next)=>{throw new UsageError(`guard-approve-mcp: ${msg}\nNext step: ${next}`);};
-const FLAGS={'--socket':1,'--pending-id':1,'--key':1,'--confirm':1,'--ns':1,'--statement':1,'--sig-file':1,'--out':1,'--json':0};
+const FLAGS={'--dir':1,'--socket':1,'--pending-id':1,'--key':1,'--confirm':1,'--ns':1,'--statement':1,'--sig-file':1,'--out':1,'--json':0};
 export function parseArgs(argv){
   const o={cmd:null,help:false,version:false,json:false};
   for(let i=0;i<argv.length;i++){const a=argv[i];
@@ -102,10 +119,13 @@ export async function main(argv,io){
     else io.out(c.statement+(c.statement.endsWith('\n')?'':'\n'));
     return 0;}
   // approve
-  let sig;
+  let sig;let usedNs=null;
   if(o.key){
     if(o.confirm!==c.target){io.err('guard-approve-mcp: --confirm does not match the card\'s target; nothing was signed.\nNext step: repeat the target exactly as guard-approve-mcp list shows it.\n');return 1;}
-    const r=spawnSync('/usr/bin/ssh-keygen',['-Y','sign','-f',o.key,'-n',o.ns??NS_DEFAULT,'-q'],{input:Buffer.from(c.statement),stdio:['pipe','pipe','pipe'],timeout:30000});
+    const nsr=approveNamespace(o);
+    if(nsr.error){io.err(`guard-approve-mcp: ${nsr.error}: this workspace verifies approvals in the SSH namespace ${nsr.expected}, not ${oneLine(nsr.given,64)}; nothing was signed and the card is still waiting.\nNext step: leave --ns out (it is taken from the workspace) or pass --ns ${nsr.expected}.\n`);return 1;}
+    usedNs=nsr;
+    const r=spawnSync('/usr/bin/ssh-keygen',['-Y','sign','-f',o.key,'-n',nsr.ns,'-q'],{input:Buffer.from(c.statement),stdio:['pipe','pipe','pipe'],timeout:30000});
     if(r.status!==0||!r.stdout||!r.stdout.length){io.err('guard-approve-mcp: ssh-keygen could not sign with that key; nothing was approved.\nNext step: check --key (a private key you can read) and ssh-keygen at /usr/bin/ssh-keygen.\n');return 1;}
     sig=r.stdout.toString('utf8');
   }else{
@@ -113,7 +133,13 @@ export async function main(argv,io){
     if(sha(st)!==c.statement_sha256){io.err('guard-approve-mcp: --statement is not this card\'s statement; nothing was approved.\nNext step: run guard-approve-mcp show --out for this pending id, sign that file, then approve.\n');return 1;}
     sig=sg;
   }
-  return report(io,await ask(o.socket,{v:1,op:'approve',pending_id:c.pending_id,op_kind:c.op_kind,target:c.target,statement_sha256:c.statement_sha256,sig}));
+  const rr=await ask(o.socket,{v:1,op:'approve',pending_id:c.pending_id,op_kind:c.op_kind,target:c.target,statement_sha256:c.statement_sha256,sig});
+  const rc=report(io,rr);
+  // a refused signature made in the default namespace, with no workspace to read it from, is most often a namespace mismatch
+  if(rc!==0&&!o.key&&rr&&!NO_ANSWER.has(rr.code)){const w=approveNamespace({...o,ns:undefined});const ns=w.ns??NS_DEFAULT;
+    io.err(`Possible cause: a signature from --sig-file must be made in the SSH namespace the receiver verifies${w.source==='default'?' (the default '+ns+', or immune-guard-test-v1 for a light workspace made by guard init; pass --dir WORKSPACE to have it named)':' (this workspace: '+ns+')'}: ssh-keygen -Y sign -n ${ns} -f KEY STATEMENT.\n`);}
+  if(rc!==0&&usedNs&&usedNs.source==='default'&&rr&&!NO_ANSWER.has(rr.code))io.err(`Possible cause: the signature was made in the SSH namespace ${NS_DEFAULT} (the default). If the receiver verifies another namespace (a light workspace made by guard init verifies immune-guard-test-v1), pass --dir WORKSPACE or --ns NAMESPACE next time.\n`);
+  return rc;
 }
 if(import.meta.url===`file://${process.argv[1]}`||process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){
   const rc=await main(process.argv.slice(2),{out:(s)=>process.stdout.write(s),err:(s)=>process.stderr.write(s)});process.exitCode=rc;

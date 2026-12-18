@@ -13,6 +13,7 @@
 // is passed explicitly in test mode with a test verifier.
 import {openBrokerChannel,BROKER_SOCKET_ENV} from './evidence-broker.mjs';
 import {assertIntrinsicsIntact,tamperedIntrinsics} from './intrinsics.mjs';
+import {ACTUATE_CALL_TIMEOUT_MS} from './actuate-limits.mjs';
 class Stamp{constructor(o){return o;}}   // returns the object it is given, so the subclass's private field lands on that object
 class DelegatedBrand extends Stamp{#sock;constructor(fn,sock){super(fn);this.#sock=sock;}
   static sockOf(fn){return typeof fn==='function'&&#sock in fn?fn.#sock:undefined;}}
@@ -85,7 +86,8 @@ export function createDiscordWebhookSink({destId,brokerSocket=process.env[BROKER
 // name and the delegation sha for the op_kind (from the host's configuration, never from the agent's call) and passes only the two
 // agent ops. Synchronous {ok, ...answer} like the other sinks. A lost / timed-out call latches the channel (every later call throws
 // ACTUATE_CHANNEL_DOWN); the Guard reports a lost actuate as UNKNOWN_DELIVERY (the Broker may have acted), never as not sent.
-export const ACTUATE_CALL_TIMEOUT_MS=30000;   // > the Broker's actuator budget (git.push: one 20 s deadline; engine 25 s)
+// the Guard's wait for one actuate answer: above the Broker engine's whole-request budget (src/actuate-limits.mjs), so the answer arrives
+export {ACTUATE_CALL_TIMEOUT_MS};
 export function createActuatorSink({brokerSocket=process.env[BROKER_SOCKET_ENV],agent,delegations,timeoutMs=ACTUATE_CALL_TIMEOUT_MS}={}){
   if(typeof agent!=='string'||!agent||!delegations||typeof delegations!=='object'||Array.isArray(delegations))throw fail('ACTUATOR_SINK_BAD');
   const D=new Map();for(const [k,v] of Object.entries(delegations)){if(typeof k!=='string'||!/^[a-z][a-z0-9]*(\.[a-z][a-z0-9_]*)+$/.test(k)||typeof v!=='string'||!/^[0-9a-f]{64}$/.test(v))throw fail('ACTUATOR_SINK_BAD');D.set(k,v);}
@@ -95,7 +97,10 @@ export function createActuatorSink({brokerSocket=process.env[BROKER_SOCKET_ENV],
     if(latched)throw fail('ACTUATE_CHANNEL_DOWN');
     const m=msg&&typeof msg==='object'?msg:{};if(m.op!=='actuate'&&m.op!=='actuate_prepare')throw fail('ACTUATE_OP_BAD');
     const ds=D.get(m.op_kind);if(!ds)return {ok:true,verdict:'DENIED',reason:'NO_DELEGATION',reasons:['NO_DELEGATION']};
-    try{return ch.rpc({op:m.op,request_id:m.request_id,agent,op_kind:m.op_kind,delegation_sha:ds,args:m.args,...(m.proof?{proof:{statement:String(m.proof.statement),sig:String(m.proof.sig)}}:{})},timeoutMs);}
+    // a grant id goes only with actuate, never with an owner-signed statement (one or the other), and only in its fixed form
+    if(m.grant_id!==undefined&&(m.op!=='actuate'||typeof m.grant_id!=='string'||!/^[0-9a-f]{16,64}$/.test(m.grant_id)))return {ok:true,verdict:'DENIED',reason:'GRANT_ID_BAD',reasons:['GRANT_ID_BAD']};
+    if(m.grant_id!==undefined&&m.proof)return {ok:true,verdict:'DENIED',reason:'GRANT_WITH_PROOF',reasons:['GRANT_WITH_PROOF']};
+    try{return ch.rpc({op:m.op,request_id:m.request_id,agent,op_kind:m.op_kind,delegation_sha:ds,args:m.args,...(m.proof?{proof:{statement:String(m.proof.statement),sig:String(m.proof.sig)}}:{}),...(m.grant_id!==undefined?{grant_id:m.grant_id}:{})},timeoutMs);}
     catch(e){latched=true;throw Object.assign(fail('ACTUATE_CHANNEL_LOST'),{cause_code:e.code??null});}
   }
   brand(call,brokerSocket);

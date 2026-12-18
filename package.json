@@ -1,6 +1,6 @@
 {
   "name": "ground-immune-guard-broker-mcp",
-  "version": "0.2.0-rc1",
+  "version": "0.3.0-rc10.3",
   "private": true,
   "description": "GROUND IMMUNE Guard: Linux Broker pack and MCP shell (owner-approved, Broker-routed agent actions). Separate from the ground-immune-guard CLI tarball on GitHub Releases.",
   "license": "Apache-2.0",
@@ -12,12 +12,16 @@
     "linux"
   ],
   "bin": {
+    "guard": "./bin/guard.mjs",
     "guard-mcp": "./bin/guard-mcp.mjs",
     "mcp-shell-admin": "./bin/mcp-shell-admin.mjs",
     "guard-broker": "./tools/guard-broker.mjs",
     "guard-webhook-owner": "./tools/guard-webhook-owner.mjs",
     "guard-metrics": "./tools/guard-metrics.mjs",
-    "guard-approve-mcp": "./tools/guard-approve-mcp.mjs"
+    "guard-approve-mcp": "./tools/guard-approve-mcp.mjs",
+    "guard-anchor": "./tools/guard-anchor.mjs",
+    "guard-anchor-witness": "./tools/guard-anchor-witness.mjs",
+    "guard-charter": "./tools/guard-charter.mjs"
   },
   "scripts": {
     "test": "node tools/run-tests.mjs",
@@ -32,6 +36,7 @@
     "bin",
     "src",
     "tools",
+    "!tools/run-tests.mjs",
     "config",
     "examples",
     "docs",

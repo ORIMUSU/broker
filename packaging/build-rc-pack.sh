@@ -64,7 +64,7 @@ let files=0,bad=0,skipped=0;   // binary files (images) are skipped: their bytes
 for(const f of walk(root)){const buf=fs.readFileSync(f);if(/\.(gif|png|jpe?g|webp|ico|tgz|gz)$/i.test(f)||buf.includes(0)){skipped++;continue;}files++;const s=buf.toString('latin1');s.split('\n').forEach((l,i)=>{for(const p of PATS)if(p.test(l)){bad++;if(bad<=30)console.log('INTERNAL '+path.relative(root,f)+':'+(i+1)+' '+p);}});}
 console.log(`ok   internal-path / internal-name scan (${DL?'with':'without'} a private denylist): ${files} text files (${skipped} binary skipped), ${PATS.length} patterns, ${bad} hits`);process.exit(bad?1:0);
 NODE
-for f in bin/guard-mcp.mjs bin/mcp-shell-admin.mjs tools/mcp-pin.mjs tools/guard-metrics.mjs tools/guard-approve-mcp.mjs src/mcp/approval-receiver.mjs examples/actuator-config/git.push.json.example examples/mcp-loopback-demo.mjs examples/loopback-demo.mjs examples/guard-mcp.config.json.example src/mcp/tool-table.mjs docs/MCP-QUICKSTART.md docs/assets CONTRIBUTING.md CODE_OF_CONDUCT.md package.json; do [ -e "$P/$f" ] || fail "missing in tarball: $f"; done; echo "ok   tarball has the entry points, docs, images and community files"
+for f in bin/guard.mjs src/cli/guard-cli.mjs src/mcp/prod-host.mjs src/anchor/sink.mjs src/anchor/local.mjs src/anchor/policy.mjs src/anchor/witness.mjs src/actuators/git-push-commits.mjs src/actuators/git-common.mjs src/actuators/api-endpoint.mjs tools/guard-anchor.mjs tools/guard-charter.mjs bin/guard-mcp.mjs bin/mcp-shell-admin.mjs tools/mcp-pin.mjs tools/guard-metrics.mjs tools/guard-approve-mcp.mjs src/mcp/approval-receiver.mjs examples/actuator-config/git.push.json.example examples/mcp-loopback-demo.mjs examples/loopback-demo.mjs examples/guard-mcp.config.json.example src/mcp/tool-table.mjs src/actuators/mcp-call.mjs src/mcp/gate-core.mjs src/mcp/upstream-client.mjs src/mcp/generic-gate.mjs src/cli/guard-mcp-cli.mjs examples/actuator-config/mcp.call.json.example docs/MCP-QUICKSTART.md docs/assets CONTRIBUTING.md CODE_OF_CONDUCT.md package.json; do [ -e "$P/$f" ] || fail "missing in tarball: $f"; done; echo "ok   tarball has the entry points, docs, images and community files"
 for f in .tmp-run before .git test; do [ ! -e "$P/$f" ] || fail "tarball contains $f"; done; echo "ok   no work files, tests or git data in the tarball"
 node - "$P" <<'NODE' || fail "shipped package.json scripts / bins"
 const fs=require('fs'),path=require('path');const root=process.argv[2];const j=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));let bad=0;
@@ -82,6 +82,23 @@ cli 2; [ "$(head -n 1 "$OUT/cli.err")" = LAUNCH_USAGE ] && grep -q -- '--explain
 cli 0 --explain LAUNCH_USAGE; cli 0 --explain launch_usage; cli 2 --explain NO_SUCH_CODE
 set -e
 echo "ok   guard-mcp --help / --version (rc 0), no argument (rc 2, LAUNCH_USAGE + hint), --explain known / lowercase (rc 0), unknown (rc 2)"
+gd(){ local want=$1; shift; ( cd "$P" && node bin/guard.mjs "$@" >"$OUT/gd.out" 2>"$OUT/gd.err" ); local rc=$?; [ "$rc" = "$want" ] || fail "guard $* -> rc $rc (want $want)"; }
+set +e
+gd 0 --help; grep -q '^guard <command>' "$OUT/gd.out" && grep -q 'guard try' "$OUT/gd.out" || fail "guard --help text"
+gd 0 --version; grep -q "^guard $VERSION$" "$OUT/gd.out" || fail "guard --version text"
+gd 2 frobnicate; grep -q '^Next step: ' "$OUT/gd.err" || fail "guard unknown-command text"
+GW="$OUT/gw"; rm -rf "$GW"
+gd 0 init --dir "$GW"; grep -q 'does NOT isolate credentials' "$OUT/gd.out" || fail "guard init: light-profile boundary notice"
+gd 0 try --dir "$GW" --yes; grep -q 'journal check: OK' "$OUT/gd.out" && grep -q 'EXECUTED' "$OUT/gd.out" || fail "guard try from the tarball"
+gd 0 doctor --dir "$GW"; grep -q '^result: OK' "$OUT/gd.out" || fail "guard doctor from the tarball"
+gd 0 anchor verify --dir "$GW"
+gd 0 mcp cards --dir "$GW"; grep -q '^no cards' "$OUT/gd.out" || fail "guard mcp cards from the tarball"
+gd 2 mcp wrap-config; grep -q 'GUARD_USAGE' "$OUT/gd.err" || fail "guard mcp wrap-config without --config"
+gd 0 up --dir "$GW"; GPID=$(cat "$GW/run/broker.pid"); gd 0 down --dir "$GW"; [ ! -e "/proc/$GPID" ] || fail "guard down left the Broker running"
+[ -x "$P/bin/guard.mjs" ] || fail "bin/guard.mjs is not executable in the tarball"
+rm -rf "$GW"
+set -e
+echo "ok   guard --help / --version (rc 0), unknown command (rc 2 + next step); init -> try -> doctor -> anchor verify -> mcp cards / wrap-config usage -> up -> down from the tarball; 0 processes left"
 gm(){ local want=$1; shift; ( cd "$P" && node tools/guard-metrics.mjs "$@" >"$OUT/gm.out" 2>"$OUT/gm.err" ); local rc=$?; [ "$rc" = "$want" ] || fail "guard-metrics $* -> rc $rc (want $want)"; }
 set +e
 gm 0 --help; grep -q '^usage: guard-metrics' "$OUT/gm.out" || fail "guard-metrics --help text"

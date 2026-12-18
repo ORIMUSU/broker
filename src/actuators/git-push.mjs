@@ -7,7 +7,8 @@
 // -F: execute() and verify() run git with an ASYNC spawn (own process group, SIGKILL of the whole group on timeout), so the Broker
 // keeps answering other requests (pending, verify, health, ...) while a push runs. One overall deadline (20 s, under the engine's 25 s)
 // covers all steps; a push that timed out or whose answer is lost is UNKNOWN unless the ref is read back as still the old tip.
-// resolveTarget() stays synchronous (the actuator contract; conformance calls it directly): its single `rev-parse` is a local read.
+// resolveTarget() runs its single git call (local `rev-parse`, or `ls-remote` in https mode) asynchronously as well, so resolving a
+// target never stalls the Broker either.
 // https mode (only when explicitly configured; otherwise exactly the file-only behaviour above). Config:
 //   {remote:"https://<allow_host>/<allow_repo>", allow_host:"host[:port]", allow_repo:"owner/repo[.git]", token_path:"/abs 0600 file",
 //    work, refs, test_only?, test_ca_file? (test_only: the loopback fake's throwaway CA)}
@@ -29,7 +30,7 @@
 // Force is never possible: the agent names a ref only (no refspec, a "+" or a force flag is GIT_FORCE_REFUSED), the commit is
 // made on top of the approved old tip and pushed without --force, and the tip is re-checked right before the push.
 import {createHash} from 'node:crypto';
-import {spawnSync,spawn} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import {readFileSync,writeFileSync,lstatSync,realpathSync,existsSync,rmSync,openSync,closeSync,fstatSync,readSync,constants as FC} from 'node:fs';
 import {join,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -64,8 +65,6 @@ function openTok(p){let fd;try{fd=openSync(p,FC.O_RDONLY|FC.O_NOFOLLOW|FC.O_NONB
     const ok=n===st.size&&/^[\x21-\x7e]{8,1023}\n?$/.test(b.toString('latin1'));
     if(!ok){b.fill(0);return bad('GIT_TOKEN_UNREADABLE');}
     return {fd,tok:b};}catch{return bad('GIT_TOKEN_UNREADABLE');}}
-const git=(dir,args,o={})=>{const r=spawnSync(...GIT(['--git-dir='+dir,...args]),{env:gitEnv(o.env),input:o.input,encoding:o.input instanceof Buffer?undefined:'utf8',timeout:5000});
-  return {ok:r.status===0,out:String(r.stdout??'').trim(),raw:r.stdout};};
 // async runner: no shell string (argv only), clean env, own process group so a timeout kills git AND its hooks / receive-pack
 function runA(argv,{input,env,timeoutMs=5000,fd3,cwd}={}){return new Promise((resolve)=>{
   let child;try{child=spawn(argv[0],argv[1],{env:gitEnv(env),stdio:[input===undefined?'ignore':'pipe','pipe','ignore',...(fd3===undefined?[]:[fd3])],detached:true,...(cwd?{cwd}:{})});}
@@ -121,20 +120,19 @@ const NETENV={GIT_ALLOW_PROTOCOL:'https'};
 function netA(c,args,timeoutMs,dir){const t=openTok(c.tokenPath);if(t.err)return Promise.resolve({ok:false,timedOut:false,out:'',raw:Buffer.alloc(0),code:t.err});t.tok.fill(0);
   try{return runA(GIT([...(dir?['--git-dir='+dir]:[]),...CRED(c),...args]),{env:NETENV,timeoutMs,fd3:t.fd,cwd:'/'});}finally{try{closeSync(t.fd);}catch{}}}
 const lsParse=(out,ref)=>{for(const l of String(out??'').split('\n')){const m=/^([0-9a-f]{40,64})\t(.+)$/.exec(l);if(m&&m[2]===ref)return m[1];}return null;};
-/** the remote tip over https: sha | null (no such ref) | {err} */
-function tipHttps(c,ref){const t=openTok(c.tokenPath);if(t.err)return {err:t.err};t.tok.fill(0);let r;
-  try{r=spawnSync(...GIT([...CRED(c),'ls-remote',c.url,ref]),{cwd:'/',env:gitEnv(NETENV),stdio:['ignore','pipe','ignore',t.fd],encoding:'utf8',timeout:5000,killSignal:'SIGKILL'});}
-  finally{try{closeSync(t.fd);}catch{}}
-  if(r.status!==0)return {err:'GIT_REMOTE_FAILED'};return lsParse(r.stdout,ref);}
+/** the remote tip over https: sha | null (no such ref) | {err} (async: the Broker keeps answering while the remote is slow) */
+async function tipHttps(c,ref){const r=await netA(c,['ls-remote',c.url,ref],5000);if(!r.ok)return {err:r.code??(r.timedOut?'GIT_TIMEOUT':'GIT_REMOTE_FAILED')};return lsParse(r.out,ref);}
 const PATH_OK=(p)=>typeof p==='string'&&p.length<=200&&!p.startsWith('/')&&p.split('/').every((s)=>s&&s!=='.'&&s!=='..'&&!s.startsWith('.')&&/^[A-Za-z0-9._-]+$/.test(s));
-const tip=(c,ref)=>{const r=git(c.bare,['rev-parse','--verify','--quiet',ref+'^{commit}']);return r.ok&&/^[0-9a-f]{40,64}$/.test(r.out)?r.out:null;};
+const tip=async(c,ref)=>{const r=await runA(GIT(['--git-dir='+c.bare,'rev-parse','--verify','--quiet',ref+'^{commit}']),{timeoutMs:5000,cwd:'/'});return r.ok&&/^[0-9a-f]{40,64}$/.test(r.out)?r.out:null;};
 function nextFault(c){if(!c.fault)return null;try{const a=JSON.parse(readFileSync(c.fault,'utf8'));const b=a.shift()??null;writeFileSync(c.fault,JSON.stringify(a),{mode:0o600});return b;}catch{return null;}}
-export function resolveTarget(req,ctx){const c=conf(ctx);if(!c)return {ok:false,code:'GIT_NOT_READY'};if(c.err)return {ok:false,code:c.err};const a=req.args&&typeof req.args==='object'?req.args:{};
+export async function resolveTarget(req,ctx){const c=conf(ctx);if(!c)return {ok:false,code:'GIT_NOT_READY'};if(c.err)return {ok:false,code:c.err};const a=req.args&&typeof req.args==='object'?req.args:{};
   // force is never accepted: a force flag of any value but false, or a "+" in the ref (refspec form), is refused before anything else
   if((a.force!==undefined&&a.force!==false)||(typeof a.ref==='string'&&a.ref.includes('+')))return {ok:false,code:'GIT_FORCE_REFUSED'};
+  // only ref, path and content: any other argument (force_with_lease, a misspelt key, ...) is refused, never ignored
+  if(Array.isArray(req.args)||Object.keys(a).some((k)=>!['ref','path','content'].includes(k)))return {ok:false,code:'GIT_ARGS_BAD'};
   if(typeof a.ref!=='string'||!refNameOk(a.ref)||!c.refs.has(a.ref))return {ok:false,code:'GIT_UNKNOWN_REF'};if(!PATH_OK(a.path))return {ok:false,code:'GIT_PATH_BAD'};
   const content=typeof a.content==='string'?a.content:'';if(Buffer.byteLength(content)>256*1024)return {ok:false,code:'GIT_TOO_LARGE'};
-  let old;if(c.https){const t=tipHttps(c,a.ref);if(t&&t.err)return {ok:false,code:t.err};old=t;}else old=tip(c,a.ref);if(!old)return {ok:false,code:'GIT_REF_MISSING'};
+  let old;if(c.https){const t=await tipHttps(c,a.ref);if(t&&t.err)return {ok:false,code:t.err};old=t;}else old=await tip(c,a.ref);if(!old)return {ok:false,code:'GIT_REF_MISSING'};
   return {ok:true,plan:{target_kind:meta.target_kind,target_id:'git:'+a.ref,facts:{chars:[...content].length,bytes:Buffer.byteLength(content)},body:{content,ref:a.ref,path:a.path},
     body_digest:sha(JSON.stringify(['push',a.ref,a.path,sha(content)])),deny_key:sha(JSON.stringify([a.ref,a.path,content.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu,'')])),
     bind:c.https?{remote:c.url,ref:a.ref,old_sha:old,path:a.path,content_sha256:sha(content)}:{bare:c.bare,ref:a.ref,old_sha:old,path:a.path,content_sha256:sha(content)}}};}
@@ -201,6 +199,14 @@ export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return {outc
     {const f2=nextFault(c);if(f2==='error_created')return unknown();if(f2==='hang_created')return new Promise(()=>{});}
     return {outcome:'DELIVERED',record_ref:cm.out,claims:{on_ref:true,content_sha256:b.content_sha256}};}
   finally{try{rmSync(idx,{force:true});}catch{}try{await runA(GIT(['--git-dir='+c.work,'update-ref','-d',base]),{timeoutMs:2000});}catch{}}}
+// verify (0.3.0-rc10.3): did the Broker's commit (record_ref) land on the APPROVED target ref? The common layer hands over the resolved
+// target in the receipt (rc.target_id = 'git:<ref>', the one resolveTarget determined and the owner signed); on_ref is true only when
+// that ref's tip EQUALS record_ref (local: rev-parse in the bare repo; https: the fetched copy of that ref). Design: an exact tip match,
+// not ancestry. Why: verify runs right after the push, and the approval binds one commit to one ref; "an ancestor of any configured
+// ref" would let a later or unrelated commit, or a push to another configured ref, read back as MATCH. A concurrent push by someone
+// else between our push and this read gives a false MISMATCH; that fails closed (listed for the owner), which is acceptable. No target
+// in the receipt, or a ref this config does not list: on_ref false (MISMATCH), never true.
+const targetRefOf=(rc,refs)=>{const t=rc&&typeof rc.target_id==='string'&&rc.target_id.startsWith('git:')?rc.target_id.slice(4):null;return t&&refNameOk(t)&&refs.has(t)?t:null;};
 export async function verify(rc,ctx){const c=conf(ctx);if(!c||c.err)return {reachable:false,found:false,observed:{}};if(!rc||typeof rc.record_ref!=='string'||!/^[0-9a-f]{40,64}$/.test(rc.record_ref))return {reachable:true,found:false,observed:{}};
   if(c.https)return verifyHttps(rc,c);
   const G=(args,o)=>runA(GIT(['--git-dir='+c.bare,...args]),{timeoutMs:c.stepMs,...o});
@@ -209,20 +215,21 @@ export async function verify(rc,ctx){const c=conf(ctx);if(!c||c.err)return {reac
   const files=(await G(['diff-tree','--no-commit-id','--name-only','-r',rc.record_ref])).out.split('\n').filter(Boolean);
   if(!m||files.length!==1)return {reachable:true,found:false,observed:{}};
   const blob=await G(['cat-file','blob',`${rc.record_ref}:${files[0]}`]);
-  let on=false;for(const ref of c.refs)if((await G(['merge-base','--is-ancestor',rc.record_ref,ref])).ok)on=true;
+  const tr=targetRefOf(rc,c.refs);let on=false;if(tr){const tp=await G(['rev-parse','--verify','--quiet',tr+'^{commit}']);on=tp.ok===true&&tp.out===rc.record_ref;}
   return {reachable:true,found:true,observed:{on_ref:on,content_sha256:blob.ok?sha(blob.raw):null}};}
 // verify over https: fetch each configured ref into per-call refs of the Broker work repo, then the same checks locally
 async function verifyHttps(rc,c){if(!existsSync(c.work))return {reachable:false,found:false,observed:{}};
   const G=(args,o)=>runA(GIT(['--git-dir='+c.work,...args]),{timeoutMs:c.stepMs,...o});
   const tag='refs/broker/v-'+sha(rc.record_ref+':'+Date.now()+':'+Math.random()).slice(0,16);const mine=[];
+  const tr=targetRefOf(rc,c.refs);let trDst=null;
   try{let i=0;for(const ref of c.refs){const dst=`${tag}-${i++}`;const f=await netA(c,['fetch','-q','--no-tags',c.url,`+${ref}:${dst}`],c.stepMs,c.work);
-      if(!f.ok)return {reachable:false,found:false,observed:{}};mine.push(dst);}
+      if(!f.ok)return {reachable:false,found:false,observed:{}};mine.push(dst);if(ref===tr)trDst=dst;}
     const t=await G(['cat-file','-t',rc.record_ref]);if(t.out!=='commit')return {reachable:true,found:false,observed:{}};
     const msg=(await G(['log','-1','--format=%B',rc.record_ref])).out;const m=/^broker attempt [0-9a-f]+$/.test(msg);
     const files=(await G(['diff-tree','--no-commit-id','--name-only','-r',rc.record_ref])).out.split('\n').filter(Boolean);
     if(!m||files.length!==1)return {reachable:true,found:false,observed:{}};
     const blob=await G(['cat-file','blob',`${rc.record_ref}:${files[0]}`]);
-    let on=false;for(const dst of mine)if((await G(['merge-base','--is-ancestor',rc.record_ref,dst])).ok)on=true;
+    let on=false;if(trDst){const tp=await G(['rev-parse','--verify','--quiet',trDst+'^{commit}']);on=tp.ok===true&&tp.out===rc.record_ref;}   // the fetched copy of the target's tip only
     return {reachable:true,found:true,observed:{on_ref:on,content_sha256:blob.ok?sha(blob.raw):null}};}
   finally{for(const dst of mine){try{await G(['update-ref','-d',dst],{timeoutMs:2000});}catch{}}}}
 // Branch-policy helpers, grouped in one object so the module keeps exactly the three operation functions (resolveTarget, execute, verify).

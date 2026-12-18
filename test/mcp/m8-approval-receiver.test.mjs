@@ -18,10 +18,11 @@ import {createApprovalReceiver,checkSocketPath,RECEIVER_CODES as RC} from '../..
 import {ROOT,withU9Fx,mkIo,INIT,callMsg,sc} from './helpers/u9-fx.mjs';
 import {seamWiredEnv} from './helpers/u11-fx.mjs';
 import {startKindBroker,kindWiring,khostMod} from './helpers/kinds-fx.mjs';
+import {sockDir} from '../helpers/sock-dir.mjs';
 const sha=(s)=>createHash('sha256').update(s).digest('hex');
 const MAGIC='IMMUNE-APPROVAL-v1\n';
 const CLI=join(ROOT,'tools','guard-approve-mcp.mjs');
-const FBASE=mkdtempSync(join(ROOT,'.tmp-run','m8-'));
+const FBASE=sockDir('m8-',40);   // its sockets need a short base (107-byte limit), also under a long checkout path
 test.after(()=>{rmSync(FBASE,{recursive:true,force:true});});
 const opt={timeout:180000};
 const ask=(sock,msg)=>new Promise((resolve,reject)=>{const s=connect(sock);let b='';s.on('error',reject);s.on('connect',()=>s.write(JSON.stringify(msg)+'\n'));
@@ -57,7 +58,7 @@ test('owner CLI: --help / -h and --version / -v exit 0; bad arguments exit 2 wit
 });
 test('M8 end to end: MCP client cannot approve; forgery, tampering, cross-op / cross-target / cross-request replay and expiry are refused with 0 runs; the owner approval runs once; replay refused; metrics aggregate; 0 leaks',opt,async()=>{await withU9Fx(async(fx)=>{
   const base=mkdtempSync(join(FBASE,'k-'));const br=await startKindBroker(base,'http.request',['ok'],{prepare_rate:{window_ms:60000,max:40}});const tool='http_request';   // more cards than the default 10 per minute
-  const rdir=mkdtempSync(join(FBASE,'a-'));chmodSync(rdir,0o700);const sock=join(rdir,'a.sock');assert.ok(Buffer.byteLength(sock)<=107,'socket path length');
+  const rdir=sockDir('a-');const sock=join(rdir,'a.sock');assert.ok(Buffer.byteLength(sock)<=107,'socket path length');
   let io=null;
   try{
     fx.writeCfg((c)=>{c.expose=[tool];c.tool_table_pin=computeListSha256([tool]);c.guard_wiring=kindWiring(br);c.approval_receiver={socket_path:sock,journal_path:join(rdir,'receiver-journal.jsonl')};});
@@ -211,7 +212,7 @@ test('receiver socket: a symlink anywhere above the socket directory is refused'
 });
 async function withShell(f){await withU9Fx(async(fx)=>{
   const base=mkdtempSync(join(FBASE,'k-'));const br=await startKindBroker(base,'http.request',['ok'],{prepare_rate:{window_ms:60000,max:40}});const tool='http_request';
-  const rdir=mkdtempSync(join(FBASE,'a-'));chmodSync(rdir,0o700);const sock=join(rdir,'a.sock');const jpath=join(rdir,'receiver-journal.jsonl');let io=null;
+  const rdir=sockDir('a-');const sock=join(rdir,'a.sock');const jpath=join(rdir,'receiver-journal.jsonl');let io=null;
   try{fx.writeCfg((c)=>{c.expose=[tool];c.tool_table_pin=computeListSha256([tool]);c.guard_wiring=kindWiring(br);c.approval_receiver={socket_path:sock,journal_path:jpath};});
     const {handles}=await khostMod();const n0=handles.length;io=mkIo();const {env}=seamWiredEnv();
     const r=await runShellProcess([fx.cfgPath],env,io.io);assert.equal(r.ok,true,JSON.stringify(r));const h=handles[n0];

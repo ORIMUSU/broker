@@ -1,0 +1,14 @@
+{
+  "api_base": "https://api.github.com",
+  "real_endpoint": true,
+  "token_path": "/var/lib/guard-broker/secrets/github-token",
+  "repos": [
+    "your-org/your-repo"
+  ],
+  "bases": [
+    "main"
+  ],
+  "head_patterns": [
+    "feature/*"
+  ]
+}

@@ -54,12 +54,14 @@ test('F-03: unresolved (IN_FLIGHT) text says the Guard request is in progress, n
   assert.equal(r.status,'unresolved');assert.match(r.message,/still in progress/);assert.doesNotMatch(r.message,/resolve the target|nothing has run/i);
 });
 test('F-04: tool descriptions, instructions and pending text use the approved phrase; forbidden phrases appear nowhere in the shell',async()=>{
-  const PH='owner の承認と署名が必須';
+  const PH='approval and signature are required';
   const {rpc}=rigWith();
   const i=await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'t',version:'0'}});
   assert.ok(i.result.instructions.includes(PH));
   const l=await rpc('tools/list');
   for(const t of l.result.tools.filter((x)=>x.name!=='guard_status'))assert.ok(t.description.includes(PH),t.name);
+  // plain English for every client: no Japanese text in the tool list or the instructions
+  for(const t of l.result.tools)assert.doesNotMatch(t.description,/[\u3040-\u30ff\u4e00-\u9fff]/,t.name);assert.doesNotMatch(i.result.instructions,/[\u3040-\u30ff\u4e00-\u9fff]/);
   assert.ok(MESSAGES.pending_approval.includes(PH));
   const forbidden=['同じプロセスで','印を偽造できない','全出口を','github.com:443','DNS only','Broker で枝を削除'];
   for(const f of ['README.md','docs/MCP-QUICKSTART.md','bin/guard-mcp.mjs','src/mcp/result.mjs','src/mcp/server.mjs','src/mcp/tool-table.mjs']){

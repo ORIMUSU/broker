@@ -10,13 +10,20 @@
 // back as UNKNOWN), listed for the owner, never re-run, the same body is held while it is UNKNOWN. verify() MATCH resolves an
 // UNKNOWN as delivered (with the evidence in the journal); no counterparty record never resolves it (stays UNKNOWN = mismatch).
 import {canon,sha256} from './canon.mjs';
-import {openJournal,journalWrite} from './actuator-journal.mjs';
+import {openJournal,journalWrite,anchorBodyOf,canonLine} from './actuator-journal.mjs';
+import {basename} from 'node:path';
 import {checkDelegation,checkTarget,checkTargetScope} from './delegation.mjs';
-import {buildActuateStatement,nsForMode,principalForMode,preCheckGuardProof,matchGuardProof,declaredBind,bindSha256,refundOfBind} from './actuate-approval.mjs';
-import {targetOf,contentOf,resolvesOverNetwork} from './actuate-target.mjs';
-import {AXES} from './actuators/index.mjs';
+import {buildActuateStatement,nsForMode,principalForMode,preCheckGuardProof,matchGuardProof,declaredBind,bindSha256,refundOfBind,buildBatchStatement,BATCH_MAX} from './actuate-approval.mjs';
+import {parseGrantStatement,grantCovers,grantTargetProblem,grantTargetProtected,grantOpProblem,grantBudgetProblem,grantSummary,GRANT_LIMITS,GRANT_HIGH_RISK_OPS} from './grant.mjs';
+import {notifyMeta} from './notify-hook.mjs';
+import {targetOf,contentOf,boundLineOf,resolvesOverNetwork} from './actuate-target.mjs';
+import {AXES,TARGET_NS} from './actuators/index.mjs';
 import {ownerApprovalRequired} from './flow.mjs';
 import {randomBytes} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {userInfo} from 'node:os';
+import {REQUEST_BUDGET_MS,VERIFY_RESERVE_MS,execWindowOf} from './actuate-limits.mjs';
+import {cleanSummary} from './actuators/response-summary.mjs';
 // the target namespace of an operation = its actuator's meta.target_ns. loadActuators (src/actuators/load.mjs) refuses a registry
 // actuator whose meta.target_ns differs from the registry table (TARGET_NS), so the Broker always checks it; an engine built in-process
 // around a test double that declares no namespace is not namespace-checked.
@@ -27,8 +34,12 @@ const inNs=(meta,id)=>{const ns=meta&&Array.isArray(meta.target_ns)?meta.target_
 const axesFor=(meta,op)=>{if(meta&&typeof meta.reversible==='boolean'&&typeof meta.widens_authority==='boolean')return {reversible:meta.reversible,widens_authority:meta.widens_authority};
   return Object.hasOwn(AXES,op)?AXES[op]:null;};
 const fail=(code)=>{const e=Error(code);e.code=code;return e;};
-// operation kinds that may take the logged (no owner card, audited) path; the actuator must also export policy.loggedPush(plan, ctx)
-export const LOGGED_OPS=Object.freeze(new Set(['git.push']));
+// operation kinds that may take the logged (no owner card, audited) path; the actuator must also export policy.loggedPush(plan, ctx).
+// Each kind has its own logged scope in its actuator config, empty by default (= every request needs the owner card):
+//   git.push / git.push_commits: logged_refs (never a hard-protected or protected ref), slack.post: logged_channels.
+// (mcp.call is never logged here: it may widen authority, so the Broker always wants the owner card; its LOGGED tier lives in the gate.)
+export const LOGGED_OPS=Object.freeze(new Set(['git.push','git.push_commits','slack.post']));
+const GIT_LOGGED=Object.freeze(new Set(['git.push','git.push_commits']));
 const ID_RE=/^[0-9a-f]{16,64}$/;
 const CODE=(x)=>typeof x==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(x)?x:null;
 const INT=(x)=>Number.isInteger(x)?x:null;
@@ -54,7 +65,7 @@ function spec(){
     // the tail anchor (src/actuator-journal.mjs): seq + last mac + the attempt count and the consumed-proof set digest
     anchor:{domain:ANCHOR_DOMAIN,codes:ANCHOR_CODES},
     anchorStats:(st)=>({attempts:st.nBegin,proofs:st.proofs.size,proofs_h:st.proofsH}),
-    init:()=>({attempts:new Map(),unknownByBody:new Map(),cards:new Map(),rejected:new Set(),proofs:new Map(),conflicts:new Map(),nBegin:0,proofsH:'0'.repeat(64)}),
+    init:()=>({attempts:new Map(),unknownByBody:new Map(),cards:new Map(),rejected:new Set(),proofs:new Map(),conflicts:new Map(),nBegin:0,proofsH:'0'.repeat(64),grants:new Map(),batches:new Set(),policy:{dels:null,dels_sha:undefined,config:undefined}}),
     apply(st,r){
       // proofs = every consumed proof_k (consume line, written BEFORE resolveTarget; begin carries it again); proofs_h chains them in order
       if(r.proof_k&&(r.type==='consume'||r.type==='begin')&&!st.proofs.has(r.proof_k)){st.proofs.set(r.proof_k,r.type==='consume'?r.request_id:r.attempt_id);st.proofsH=sha256(st.proofsH+r.proof_k);}
@@ -62,9 +73,20 @@ function spec(){
       else if(r.type==='approve'){const c=st.cards.get(r.request_id);if(c)c.state='approved';}
       else if(r.type==='burn'){const c=st.cards.get(r.request_id);if(c)c.state='burned';}
       else if(r.type==='reject'){const c=st.cards.get(r.request_id);if(c)c.state='rejected';if(r.deny_k)st.rejected.add(r.deny_k);}
-      else if(r.type==='begin'){st.nBegin++;st.attempts.set(r.attempt_id,{outcome:'PENDING',op_kind:r.op_kind,ref:r.ref,body_k:r.body_k,plan_k:r.plan_k});}
+      // grants: registered once, every use counted from its own line (so a restart rebuilds the spent budget), revocation is final
+      else if(r.type==='grant'){if(!st.grants.has(r.grant_id))st.grants.set(r.grant_id,{grant_id:r.grant_id,agent:r.agent,op_kind:r.op_kind,target_kind:r.target_kind,
+        target_pattern:r.target_pattern,max_uses:r.max_uses,per_window:r.per_window??null,max_bytes:r.max_bytes??undefined,issued_at:r.issued_at,expires_at:r.expires_at,
+        issued_ms:Date.parse(r.issued_at),expires_ms:Date.parse(r.expires_at),uses:0,times:[],revoked:false});}
+      else if(r.type==='grant-use'){const g=st.grants.get(r.grant_id);if(g){g.uses++;g.times.push(Number.isFinite(r.t)?r.t:Date.parse(r.at));if(g.times.length>GRANT_LIMITS.max_uses)g.times.shift();}}
+      else if(r.type==='grant-revoke'){const g=st.grants.get(r.grant_id);if(g)g.revoked=true;}
+      // policy changes (delegations file, Broker settings): the journal keeps the last journaled state, so the next change is a diff against it
+      else if(r.type==='policy-change'){if(r.what==='delegations'){const m=new Map(st.policy.dels??[]);for(const x of r.removed??[])m.delete(x.delegation_sha);
+          for(const x of r.added??[])m.set(x.delegation_sha,x.record);st.policy.dels=[...m];st.policy.dels_sha=r.after_sha256??null;}
+        else if(r.what==='broker-settings')st.policy.config=r.after??null;}
+      else if(r.type==='batch-approve')st.batches.add(r.batch_k);
+      else if(r.type==='begin'){st.nBegin++;st.attempts.set(r.attempt_id,{outcome:'PENDING',op_kind:r.op_kind,ref:r.ref,body_k:r.body_k,plan_k:r.plan_k,req_k:r.req_k??null,target_id:typeof r.target_id==='string'?r.target_id:null});}
       else if(r.type==='proof_conflict')st.conflicts.set(r.request_id,{attempt_id:r.attempt_id,request_id:r.request_id,at:r.at});
-      else if(r.type==='end'){const a=st.attempts.get(r.attempt_id)??{};Object.assign(a,{outcome:r.outcome,record_ref:r.record_ref??null,claims_k:r.claims_k??null,claim_keys:r.claim_keys??[],code:r.code??null});
+      else if(r.type==='end'){const a=st.attempts.get(r.attempt_id)??{};Object.assign(a,{outcome:r.outcome,record_ref:r.record_ref??null,claims_k:r.claims_k??null,claim_keys:r.claim_keys??[],code:r.code??null,resp:r.resp??null});
         st.attempts.set(r.attempt_id,a);if(r.outcome==='UNKNOWN'&&a.body_k)st.unknownByBody.set(a.body_k,r.attempt_id);}
       else if(r.type==='verify'){const a=st.attempts.get(r.attempt_id);if(a)a.verify=r.result;}
       else if(r.type==='resolve'){const a=st.attempts.get(r.attempt_id);if(a)a.resolved=r.resolution;for(const [b,id] of st.unknownByBody)if(id===r.attempt_id)st.unknownByBody.delete(b);}
@@ -74,11 +96,48 @@ function spec(){
 
 /**
  * @param {{actuators:Map<string,object>, ctxFor:(op_kind:string)=>object, journalFile:string, hmac:(raw:string,domain:string)=>string,
- *          delegations:{get:(sha:string)=>object|null}, agents:Map<string,Set<number>>, verifier?:(bytes,sig,{namespace,principal})=>Promise<boolean>, approvalMode?:'test'|'prod', now?:()=>number, cardTtlMs?:number, execTimeoutMs?:number}} o
+ *          delegations:{get:(sha:string)=>object|null}, agents:Map<string,Set<number>>, verifier?:(bytes,sig,{namespace,principal})=>Promise<boolean>, approvalMode?:'test'|'prod', now?:()=>number, cardTtlMs?:number, execTimeoutMs?:number, requestBudgetMs?:number, verifyReserveMs?:number}} o
  */
+// The fields an actuate / actuate_prepare request may carry, and the argument names each built-in operation kind takes. Anything else
+// is refused before the target is resolved (an unknown field is never silently ignored). Kinds not listed here keep their own checks.
+export const REQUEST_FIELDS=Object.freeze(['op','id','request_id','agent','op_kind','delegation_sha','args','proof','grant_id']);
+export const ARG_KEYS=Object.freeze({
+  'git.push':['ref','path','content','force'],'git.push_commits':['ref','new_sha','bundle','create','force'],
+  'mail.send':['to','subject','text'],'discord.post':['dest_id','content','files'],'http.request':['endpoint','text'],
+  'file.write':['path','content'],'file.move':['from','to'],'file.delete':['path'],
+  'github.release':['repo','tag','name','notes'],'github.pr_create':['repo','head','base','title','body'],
+  'payment.refund':['payment_intent','amount','note'],'slack.post':['channel','text'],'resource.delete':['target','scope','count_estimate'],
+  'authority.grant':['target','principal','scopes','ttl_seconds'],'mcp.call':['server','tool','arguments']});
+// the tool name each built-in actuator declares (meta.tool): the argument list applies to the built-in actuator of that kind, or to any
+// actuator that declares its own list in meta.args
+export const BUILTIN_TOOL=Object.freeze({'git.push':'git_push','git.push_commits':'git_push_commits','mail.send':'mail_send','discord.post':'http_send',
+  'http.request':'http_request','file.write':'file_write','file.move':'file_move','file.delete':'file_delete','github.release':'github_release',
+  'github.pr_create':'github_pr_create','payment.refund':'payment_refund','slack.post':'slack_post','resource.delete':'resource_delete',
+  'authority.grant':'authority_grant','mcp.call':'mcp_call'});
+/** -> null | 'REQUEST_FIELD_UNKNOWN' | 'ARGS_NOT_OBJECT' | 'ARGS_UNKNOWN_FIELD' */
+export function requestShapeBad(r,op,act){
+  if(Object.keys(r).some((k)=>!REQUEST_FIELDS.includes(k)))return 'REQUEST_FIELD_UNKNOWN';
+  const own=act&&act.meta&&Array.isArray(act.meta.args)?act.meta.args:null;
+  const keys=own??(Object.hasOwn(ARG_KEYS,op)&&act&&act.meta&&act.meta.tool===BUILTIN_TOOL[op]?ARG_KEYS[op]:null);
+  if(keys===null)return null;
+  const a=r.args;if(a===undefined)return null;
+  if(a===null||typeof a!=='object'||Array.isArray(a)||Object.getPrototypeOf(a)!==Object.prototype)return 'ARGS_NOT_OBJECT';
+  return Object.keys(a).some((k)=>!keys.includes(k))?'ARGS_UNKNOWN_FIELD':null;
+}
 export function createActuatorEngine(o){
-  const now=o.now??Date.now,hmac=o.hmac,cardTtlMs=o.cardTtlMs??600000,execTimeoutMs=o.execTimeoutMs??25000;
+  const now=o.now??Date.now,hmac=o.hmac,cardTtlMs=o.cardTtlMs??600000,execTimeoutMs=o.execTimeoutMs;   // undefined: each actuator's meta.exec_timeout_ms (src/actuate-limits.mjs execWindowOf)
+  // the whole-request budget (src/actuate-limits.mjs): a smaller value only for tests
+  const budgetMs=Number.isInteger(o.requestBudgetMs)&&o.requestBudgetMs>=100&&o.requestBudgetMs<=REQUEST_BUDGET_MS?o.requestBudgetMs:REQUEST_BUDGET_MS;
+  const reserveMs=Number.isInteger(o.verifyReserveMs)&&o.verifyReserveMs>=0&&o.verifyReserveMs<=VERIFY_RESERVE_MS?o.verifyReserveMs:VERIFY_RESERVE_MS;
   const J=openJournal(o.journalFile,hmac,spec());
+  // Tier 2 anchor (optional; src/anchor/policy.mjs). Checked once against the chain as read at open, before the first request is
+  // answered: a witness record the local chain does not cover (shorter, or another mac at its seq) refuses every request.
+  const AP=o.anchorPolicy??null;
+  const apOk=AP===null||(AP&&typeof AP.startup==='function'&&typeof AP.publish==='function'&&typeof AP.classify==='function'&&typeof AP.needsPublish==='function'&&typeof AP.noteLogged==='function');
+  let anchorFail=apOk?null:'ANCHOR_CONFIG_BAD';
+  const anchorReady=AP&&apOk&&J.ok?Promise.resolve().then(()=>AP.startup({journal:basename(o.journalFile),macs:J.macsAtOpen??[]}))
+    .then((r)=>{if(!r||r.ok!==true)anchorFail=CODE(r&&r.code)??'ANCHOR_EXTERNAL_UNAVAILABLE';},()=>{anchorFail='ANCHOR_EXTERNAL_UNAVAILABLE';}):Promise.resolve();
+  const anchorGate=async()=>{await anchorReady;return anchorFail;};
   // guard-uid is OFF by default. The host list is guardHostUids (config: guard_host_uids). Fail closed when enabled:
   // overlap with the Broker uid, overlap with any agents-table uid, a missing agents table or unknown Broker uid
   // (cannot distinguish the roles), the legacy key guardUids / guard_uids alone, or both keys at once.
@@ -109,15 +168,69 @@ export function createActuatorEngine(o){
   const loggedUids=new Set(!hostFail&&listOk(o.loggedPushUids)?o.loggedPushUids:[]);
   const proofRid=new Map();   // proof_k -> the request_id that presented it first (memory; the begin line makes it permanent)
   const verifying=new Set();   // request_ids whose signature is being checked
+  const activeReq=new Map();   // request_id -> request key of the call handling it now (a repeat with other content is refused)
+  const active=new Set();   // request_ids an actuate call is handling right now (memory only; the begin line makes it permanent)
   const previews=new Map();   // request_id -> owner-screen summary of a pending card (memory only; the journal keeps hashes)
+  // the optional notification hook (src/notify-hook.mjs): metadata only, after the journal line, never awaited, never decisive
+  const notify=(m)=>{if(typeof o.notify!=='function')return;const meta=notifyMeta(m);queueMicrotask(()=>{try{const p=o.notify(meta);if(p&&typeof p.catch==='function')p.catch(()=>{});}catch{}});};
+  const cfgOf=(op)=>{try{const c=o.ctxFor(op);return c&&typeof c==='object'?c.config:undefined;}catch{return undefined;}};
+  // high risk = may widen authority (or unknown axes), money / external deletion kinds, or a protected git ref: never in a batch, never granted
+  const riskOf=(act,op,target_id)=>{const ax=axesFor(act&&act.meta,op);return !ax||ax.widens_authority!==false||GRANT_HIGH_RISK_OPS.has(op)||grantTargetProtected(op,target_id,cfgOf(op))?'high':'normal';};
+  const nsOf=(act,op)=>act&&act.meta&&Array.isArray(act.meta.target_ns)?act.meta.target_ns:(Object.hasOwn(TARGET_NS,op)?TARGET_NS[op]:[]);
+  // the grant checks that need no target: registered, not revoked / expired / spent, this agent, this operation kind, a grantable kind
+  const grantGate=(id,agent,op,act)=>{const g=typeof id==='string'&&ID_RE.test(id)?J.grants.get(id):null;
+    const bp=grantBudgetProblem(g??null,now());if(bp)return bp;
+    if(g.agent!==agent)return 'GRANT_AGENT_MISMATCH';if(g.op_kind!==op)return 'GRANT_OP_MISMATCH';
+    return grantOpProblem(op,axesFor(act.meta,op));};
+  const grantTargetCheck=(g,op,kind,id)=>!grantCovers(g,kind,id)?'GRANT_TARGET_OUT_OF_SCOPE':grantTargetProtected(op,id,cfgOf(op))?'GRANT_PROTECTED_TARGET':null;
   const K=(dom,v)=>hmac(typeof v==='string'?v:canon(v),dom);
   const res=(verdict,outcome,reasons,extra={})=>({verdict,outcome,reason:reasons[0]??(verdict==='ADMITTED'?'AUTHORIZED':'DENIED'),reasons,...extra});
   const write=(rec)=>journalWrite(J,hmac,rec);
+  // who changed a policy, as far as this machine can tell: an OS uid and user name and the program that made the change (never a person)
+  const userOf=(uid)=>{if(!Number.isInteger(uid))return null;try{if(uid===process.getuid())return userInfo().username;}catch{}
+    try{for(const l of readFileSync('/etc/passwd','utf8').split('\n')){const f=l.split(':');if(f.length>3&&Number(f[2])===uid)return f[0].slice(0,64);}}catch{}return null;};
+  const cliOf=(c)=>typeof c==='string'&&/^[a-z][a-z0-9 ._-]{0,47}$/.test(c)?c:null;
+  const actorOf=(peer,cli)=>{const uid=peer&&Number.isInteger(peer.uid)?peer.uid:null;return {uid,user:userOf(uid),cli:cliOf(cli)};};
+  const DEL_LINE_MAX=48*1024;
+  const delSummary=(k,d)=>({delegation_sha:k,record:d&&typeof d==='object'?{op_kind:d.op_kind,agent:d.agent,target:d.target,approval:d.approval,expires_at:d.expires_at,conditions:d.conditions}:null});
+  /** journal the delegations file when it differs from the last journaled state (before and after sha256, added / removed records);
+   *  a failed write refuses the request (POLICY_JOURNAL_FAILED): no request is decided on a delegation set the journal does not hold */
+  function policySync(){
+    if(!o.delegations||typeof o.delegations.snapshot!=='function')return null;
+    let s;try{s=o.delegations.snapshot();}catch{return null;}
+    const after=s.sha256??null;if(J.policy.dels_sha!==undefined&&J.policy.dels_sha===after)return null;
+    const before=new Map(J.policy.dels??[]);const cur=new Map(s.records??[]);const added=[],removed=[];
+    for(const [k,v] of cur)if(!before.has(k))added.push({delegation_sha:k,record:v});for(const [k,v] of before)if(!cur.has(k))removed.push({delegation_sha:k,record:v});
+    let rec={type:'policy-change',what:'delegations',before_sha256:J.policy.dels_sha??null,after_sha256:after,status:s.code??'OK',added,removed,
+      file:s.file??null,actor:{uid:s.file?.uid??null,user:userOf(s.file?.uid),cli:'delegations file edit'}};
+    if(JSON.stringify(rec).length>DEL_LINE_MAX)rec={...rec,added:added.map((x)=>delSummary(x.delegation_sha,x.record)),removed:removed.map((x)=>delSummary(x.delegation_sha,x.record)),summarised:true};
+    try{write(rec);}catch{return 'POLICY_JOURNAL_FAILED';}
+    return null;}
+  /** the Broker settings at start: one sha256 per setting name; a line when any differs from the last journaled start (secrets never written) */
+  if(J.ok&&o.policySettings&&typeof o.policySettings==='object'){const prev=J.policy.config??null;const cur=o.policySettings;
+    const keys=[...new Set([...Object.keys(prev??{}),...Object.keys(cur)])].sort();const changed={};for(const k of keys)if((prev??{})[k]!==cur[k])changed[k]={before:(prev??{})[k]??null,after:cur[k]??null};
+    if(prev===null||Object.keys(changed).length){try{write({type:'policy-change',what:'broker-settings',before:prev,after:cur,changed,actor:actorOf({uid:process.getuid()},'guard-broker start')});}catch{}}}
+  if(J.ok)policySync();
   const withTimeout=(p,ms,code)=>new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(fail(code)),ms);Promise.resolve(p).then((v)=>{clearTimeout(t);resolve(v);},(e)=>{clearTimeout(t);reject(e);});});
+  // resolveTarget may answer a Promise (an actuator that runs git or uses the network, so the Broker keeps answering other requests).
+  // A Promise is awaited for at most ms (then REQUEST_BUDGET_EXCEEDED: a slow resolve is never reported as a changed target). A
+  // synchronous answer is used as is, without an await. syncOnly: the signed statement is not consumed yet, so an await here would split
+  // its single-use check from its mark; an asynchronous answer is then refused (only a resolve_network actuator, whose statement is
+  // consumed before resolveTarget, may resolve asynchronously).
+  const settle=(rt,ms,syncOnly)=>{if(!rt||typeof rt.then!=='function')return rt;
+    if(syncOnly){Promise.resolve(rt).catch(()=>{});return {ok:false,code:'RESOLVE_ASYNC_UNDECLARED'};}
+    return withTimeout(rt,Math.max(1,ms),'REQUEST_BUDGET_EXCEEDED').catch((e)=>{const c=CODE(e&&e.code);return {ok:false,code:c==='REQUEST_BUDGET_EXCEEDED'?c:'RESOLVE_THREW'};});};
   // the logged-path answer of the actuator for a plan, or null (anything unexpected, thrown or malformed -> null = owner card)
   const loggedOf=(act,op,plan)=>{if(!LOGGED_OPS.has(op)||!act||!act.meta||act.meta.op_kind!==op||!act.policy||typeof act.policy.loggedPush!=='function')return null;
     let l;try{l=act.policy.loggedPush(plan,o.ctxFor(op));}catch{return null;}
+    // a non-git kind names its logged target (the resolved target id itself) and the policy entry that matched
+    if(!GIT_LOGGED.has(op))return l&&l.ok===true&&typeof l.ref==='string'&&l.ref===plan.target_id&&l.ref.length<=200&&(l.pattern===undefined||typeof l.pattern==='string')?l:null;
     return l&&l.ok===true&&typeof l.ref==='string'&&typeof l.commit==='string'&&typeof l.path==='string'&&REF(l.commit)&&l.ref.length<=200&&l.path.length<=200?l:null;};
+  // git.push_commits adds what the audit line must name about the pushed history (never content): the new tip, the commit and file counts
+  const loggedExtra=(l)=>l&&typeof l.new_sha==='string'&&/^[0-9a-f]{40,64}$/.test(l.new_sha)?{new_sha:l.new_sha,commits:INT(l.commits),files:INT(l.files),created:l.created===true}:{};
+  // the audit line of a logged run: git kinds keep their git-push-logged line (same fields as before); other kinds write op-logged
+  const loggedResult=(logged,rid,op,digest,commit,outcome)=>GIT_LOGGED.has(op)?{type:'git-push-logged',phase:'result',request_id:rid,op_kind:op,ref:logged.ref,commit,base_commit:logged.commit,path:logged.path,digest,outcome,...loggedExtra(logged)}
+    :{type:'op-logged',phase:'result',request_id:rid,op_kind:op,target:logged.ref,digest,outcome,record_ref:commit};
   const pickK=(obj,keys)=>K('aclaims',keys.map((k)=>[k,obj&&obj[k]!==undefined?obj[k]:null]));
   async function verifyAttempt(id,a,act,receipt){
     let rec;try{rec=await withTimeout(act.verify(receipt,o.ctxFor(a.op_kind)),VERIFY_TIMEOUT_MS,'VERIFY_TIMEOUT');}catch{rec={reachable:false,found:false,observed:{}};}
@@ -134,8 +247,11 @@ export function createActuatorEngine(o){
     const rid=typeof r.request_id==='string'&&ID_RE.test(r.request_id)?r.request_id:null;
     const op=typeof r.op_kind==='string'?r.op_kind:'';
     const base={request_id:rid,attempt_ref:rid?rid.slice(0,12):null};
+    const t0=performance.now();const budgetLeft=()=>budgetMs-(performance.now()-t0);
     if(hostFail)return res('DENIED','NOT_EXECUTED',[hostFail],base);
+    if(AP||anchorFail){const af=await anchorGate();if(af)return res('DENIED','NOT_EXECUTED',[af],base);}
     // 1-3 delegation (looked up by sha in the Broker's own store; the caller cannot supply the record)
+    {const pc=policySync();if(pc)return res('DENIED','NOT_EXECUTED',[pc],base);}
     const d=o.delegations.get(r.delegation_sha);
     const uids=typeof r.agent==='string'?o.agents.get(r.agent):null;
     const hostPeer=guardUidEnabled&&peer&&Number.isInteger(peer.uid)&&guardUids.has(peer.uid);
@@ -144,10 +260,20 @@ export function createActuatorEngine(o){
     if(!rid)return res('DENIED','NOT_EXECUTED',['REQUEST_ID_BAD'],base);
     // once per request_id: a repeat runs nothing and answers what the journal holds
     if(!J.ok)return res('DENIED','NOT_EXECUTED',[J.code],base);
+    // a repeat must be the same request: same operation, delegation, agent and arguments (req_k); otherwise it is refused and never
+    // answered with the earlier outcome. Attempts journaled before 0.3.0-rc6 have no req_k: only the operation kind is compared.
+    let req_k=null;try{req_k=K('areq',[op,String(r.delegation_sha??''),String(r.agent??''),r.args??null]);}catch{return res('DENIED','NOT_EXECUTED',['ARGS_NOT_OBJECT'],base);}
     const prior=J.attempts.get(rid);
+    if(prior&&((prior.req_k&&prior.req_k!==req_k)||(prior.op_kind&&prior.op_kind!==op)))return res('DENIED','NOT_EXECUTED',['REQUEST_ID_REUSED'],base);
     if(prior){const out=prior.outcome==='PENDING'?'UNKNOWN':prior.outcome;return res('ADMITTED',out,out==='UNKNOWN'?['UNKNOWN_DELIVERY']:[],{...base,duplicate:true,record_ref:prior.record_ref??null,...(prior.resolved?{resolved:prior.resolved}:{})});}
+    // a repeat of a request_id that is still being handled (resolving can take seconds now that it does not block the Broker) runs
+    // nothing: it may be sent by the first call, so the answer is UNKNOWN, exactly as for a repeat after its begin line
+    if(active.has(rid)&&activeReq.get(rid)!==req_k)return res('DENIED','NOT_EXECUTED',['REQUEST_ID_REUSED'],base);
+    if(active.has(rid))return res('ADMITTED','UNKNOWN',['UNKNOWN_DELIVERY','REQUEST_IN_PROGRESS'],{...base,duplicate:true,record_ref:null});
+    active.add(rid);activeReq.set(rid,req_k);try{return await (async()=>{
     // 4 actuator
     const act=o.actuators.get(op);if(!act)return res('DENIED','NOT_EXECUTED',['ACTUATOR_NOT_REGISTERED'],base);
+    {const sb=requestShapeBad(r,op,act);if(sb)return res('DENIED','NOT_EXECUTED',[sb],base);}
     // before resolveTarget (which may use the network and the credential, e.g. git.push https ls-remote), in this order:
     //   a) owner approval + signature: form, SSH signature, expiry, single use (IFC_PROOF_*), unless the caller is a Guard host uid
     //   b) the target the actuator declares from the args alone (meta.target_from) must be the signed target -> TARGET_CHANGED
@@ -160,7 +286,11 @@ export function createActuatorEngine(o){
     let pre=null,proof_k=null;
     if(loggedPeer&&(!LOGGED_OPS.has(op)||d.approval!=='pre'||!act.policy||typeof act.policy.loggedRef!=='function'||typeof act.policy.loggedPush!=='function'))
       return res('DENIED','NOT_EXECUTED',['IFC_PROOF_REQUIRED'],base);
-    if(!hostPeer7&&!loggedPeer){
+    // a budgeted grant (src/grant.mjs) in place of a per-request owner statement: no statement presented, a registered grant named
+    let grant=null;
+    if(!hostPeer7&&!loggedPeer&&(r.proof===undefined||r.proof===null)&&r.grant_id!==undefined){
+      const gc=grantGate(r.grant_id,agent,op,act);if(gc)return res('DENIED','NOT_EXECUTED',[gc],base);grant=J.grants.get(r.grant_id);}
+    if(!hostPeer7&&!loggedPeer&&!grant){
       pre=await preCheckGuardProof(r.proof,{verifier:o.verifier,mode:o.approvalMode,now});
       if(!pre.ok)return res('DENIED','NOT_EXECUTED',[pre.reason],base);
       proof_k=K('aproof',pre.nonce);const holder=proofRid.get(proof_k);   // single use: one request_id per signed Guard statement
@@ -179,9 +309,12 @@ export function createActuatorEngine(o){
       if(pre&&pre.st.recipient?.id!==early.target_id)return res('DENIED','NOT_EXECUTED',['TARGET_CHANGED','IFC_PROOF_MISMATCH'],base);
       const sc=checkTargetScope(d,early);if(!sc.ok)return res('DENIED','NOT_EXECUTED',[sc.reason],base);
     }
+    // a grant: the declared target must be covered and unprotected before resolveTarget (no network for a target the grant cannot cover)
+    if(grant){if(!early&&resolvesOverNetwork(act.meta))return res('DENIED','NOT_EXECUTED',['TARGET_UNDECLARED'],base);
+      if(early){const gt=grantTargetCheck(grant,op,early.target_kind,early.target_id);if(gt)return res('DENIED','NOT_EXECUTED',[gt],base);}}
     // logged-push caller: the declared ref must already be a configured ref that matches logged_refs and no protected ref, judged from
     // the args and the policy file alone (no git, no network, no credential), so a ref that could never be logged is refused here.
-    if(loggedPeer){const ref=early&&typeof early.target_id==='string'&&early.target_id.startsWith('git:')?early.target_id.slice(4):null;
+    if(loggedPeer){const lp=op==='slack.post'?'slack:':'git:';const ref=early&&typeof early.target_id==='string'&&early.target_id.startsWith(lp)?early.target_id.slice(lp.length):null;
       let lr=null;try{lr=ref?act.policy.loggedRef(ref,o.ctxFor(op)):null;}catch{lr=null;}
       if(!lr||lr.ok!==true)return res('DENIED','NOT_EXECUTED',['IFC_PROOF_REQUIRED','GIT_PUSH_NOT_LOGGED'],base);}
     // WRITE-AHEAD: the signed statement is consumed durably (journal 'consume' line fsync'd, then the tail anchor renamed and
@@ -198,15 +331,23 @@ export function createActuatorEngine(o){
       if(!early)return res('DENIED','NOT_EXECUTED',['TARGET_UNDECLARED'],base);   // fail closed: a network resolve needs the declared target
       const body=contentOf(act.meta,r.args);
       if(body!==undefined&&(body===null||pre.st.preview?.text!==body))return res('DENIED','NOT_EXECUTED',['IFC_PROOF_MISMATCH'],base);
+      const bl=boundLineOf(act.meta,r.args);
+      if(bl!==undefined&&(bl===null||typeof pre.st.preview?.text!=='string'||!pre.st.preview.text.split('\n').includes(bl)))return res('DENIED','NOT_EXECUTED',['IFC_PROOF_MISMATCH'],base);
       const c=consume();if(c)return c;}
     // 5 target
+    // resolving may use only what is left of the budget after the execute window and the read-back are reserved
+    const execMs=execTimeoutMs??execWindowOf(act.meta);const resolveLeft=()=>budgetLeft()-execMs-reserveMs;
     let rt;try{rt=act.resolveTarget({request_id:rid,op_kind:op,agent:r.agent,args:r.args},o.ctxFor(op));}catch{rt={ok:false,code:'RESOLVE_THREW'};}
+    if(rt&&typeof rt.then==='function')rt=await settle(rt,resolveLeft(),!!pre&&J.proofs.get(proof_k)!==rid);
     if(!rt||rt.ok!==true||!rt.plan||typeof rt.plan.target_id!=='string')return res('UNRESOLVED','NOT_EXECUTED',['TARGET_UNRESOLVED'],{...base,code:CODE(rt&&rt.code)});
     const plan=rt.plan;
     if(early&&(plan.target_id!==early.target_id||plan.target_kind!==early.target_kind))return res('DENIED','NOT_EXECUTED',['TARGET_CHANGED'],base);   // the resolved target is the one checked above
     if(!inNs(act.meta,plan.target_id))return res('DENIED','NOT_EXECUTED',['TARGET_NAMESPACE_MISMATCH'],base);
     // 6-7 target scope and conditions
     const tc=checkTarget(d,plan);if(!tc.ok)return res('DENIED','NOT_EXECUTED',[tc.reason],base);
+    // the grant again on the resolved plan: covered, unprotected, and within its byte bound (an unknown size is over it)
+    if(grant){const gt=grantTargetCheck(grant,op,plan.target_kind,plan.target_id);if(gt)return res('DENIED','NOT_EXECUTED',[gt],base);
+      if(grant.max_bytes!==undefined){const b=plan.facts&&typeof plan.facts==='object'?plan.facts.bytes:undefined;if(!Number.isInteger(b)||b>grant.max_bytes)return res('DENIED','NOT_EXECUTED',['GRANT_BOUND_EXCEEDED'],base);}}
     const digest=typeof plan.body_digest==='string'?plan.body_digest:sha256(canon(plan.body??null));
     const plan_k=K('aplan',[op,plan.target_id,digest]);
     // hash binding (all operations): what the actuator declares in plan.bind (resolved real paths, pre-execution sha256 of the
@@ -224,17 +365,18 @@ export function createActuatorEngine(o){
     if(pre){const pc=matchGuardProof(pre.st,plan,op);if(!pc.ok)return res('DENIED','NOT_EXECUTED',[pc.reason],base);
       proofRid.set(proof_k,rid);
       const c=consume();if(c)return c;}   // no-op when consumed above (resolve_network); else the write-ahead point
-    // 8a the logged exception (git.push ONLY; see LOGGED_OPS): no owner card when ALL of these hold: no owner-signed statement was
+    // 8a the logged exception (git.push and git.push_commits ONLY; see LOGGED_OPS): no owner card when ALL of these hold: no owner-signed statement was
     //    presented (the caller is a Guard-host uid, or a logged-push uid of logged_push_uids), the delegation is pre-approving, and the actuator's own branch policy says the
     //    resolved ref is in logged_refs, not hard-protected, not in protected_refs, and the plan is a plain fast-forward. Such a push
     //    is still recorded: a 'git-push-logged' line (ref, base commit, path, digest; never content) is written BEFORE the begin line,
     //    and a failed write refuses the push (fail closed). Every other case keeps the floor below.
-    const logged=!pre&&d.approval==='pre'?loggedOf(act,op,plan):null;
+    const logged=!pre&&!grant&&d.approval==='pre'?loggedOf(act,op,plan):null;
     // a logged-push caller never gets an owner card from the Broker: not logged on the resolved plan -> refused, nothing written
     if(loggedPeer&&!logged)return res('DENIED','NOT_EXECUTED',['IFC_PROOF_REQUIRED','GIT_PUSH_NOT_LOGGED'],base);
     // 8 owner card. Decision floor (src/flow.mjs actionFloor): an operation that is not reversible or that widens authority is never
     // run on a pre-approving delegation alone; without an owner-signed Guard statement it takes the owner card path.
-    if(!logged&&(d.approval==='card'||(!pre&&ownerApprovalRequired(axesFor(act.meta,op))))){
+    // a valid grant stands in for the owner card (it is the owner's own signature, given once, with a budget)
+    if(!logged&&!grant&&(d.approval==='card'||(!pre&&ownerApprovalRequired(axesFor(act.meta,op))))){
       const c=J.cards.get(rid);
       const show=(card)=>{if(!previews.has(rid)){const preview=typeof plan.body?.content==='string'?plan.body.content.slice(0,PREVIEW_CHARS):null;   // shown, NOT signed
         const statement=buildActuateStatement({nonce:card.nonce,op_kind:op,target_id:plan.target_id,body_sha256:digest,bind,delegation_sha:String(r.delegation_sha),agent,deadline:card.deadline});
@@ -242,6 +384,7 @@ export function createActuatorEngine(o){
       if(!c){const deadline=now()+cardTtlMs;const nonce=randomBytes(16).toString('hex');
         try{write({type:'card',request_id:rid,op_kind:op,plan_k,deny_k,bind_k,deadline,nonce});}catch(e){return res('DENIED','NOT_EXECUTED',[e.code],base);}
         show(J.cards.get(rid));
+        notify({event:'card',card_id:rid,op,target:plan.target_id,risk:riskOf(act,op,plan.target_id),expires_at:new Date(deadline).toISOString()});
         return res('UNRESOLVED','NOT_EXECUTED',['CARD_PENDING'],base);}
       if(c.plan_k!==plan_k)return res('DENIED','NOT_EXECUTED',['REQUEST_ID_REUSED'],base);
       if(c.bind_k&&c.bind_k!==bind_k)return res('DENIED','NOT_EXECUTED',['TARGET_CHANGED'],base);   // content / path / symlink changed after the card was signed
@@ -255,29 +398,57 @@ export function createActuatorEngine(o){
     const body_k=K('abody',[op,plan.target_id,digest]);
     const held=J.unknownByBody.get(body_k);if(held)return res('ADMITTED','NOT_SENT',[],{...base,code:'UNKNOWN_PRIOR_SAME_BODY',held_ref:J.attempts.get(held)?.ref??null});
     // TOCTOU: resolve the target again right before the begin line; any change of real path, content hash or declared binding = DENIED
-    {let again;try{again=act.resolveTarget({request_id:rid,op_kind:op,agent:r.agent,args:r.args},o.ctxFor(op));}catch{again=null;}
-     const ap=again&&again.ok===true?again.plan:null;const ad=ap?(typeof ap.body_digest==='string'?ap.body_digest:sha256(canon(ap.body??null))):null;
+    {let again,thrown=null;try{again=act.resolveTarget({request_id:rid,op_kind:op,agent:r.agent,args:r.args},o.ctxFor(op));}catch(e){again=null;thrown=CODE(e&&e.code);}
+     if(again&&typeof again.then==='function')again=await settle(again,resolveLeft(),false);
+     // a second resolve that FAILED (timeout, network, actuator error) says nothing about the target: report its own code, run nothing.
+     // TARGET_CHANGED is only for a second resolve that succeeded and describes something else than what was signed.
+     if(!again||again.ok!==true||!again.plan||typeof again.plan!=='object'){const code=(again&&CODE(again.code))??thrown??'TARGET_RESOLVE_FAILED';
+       return res('UNRESOLVED','NOT_EXECUTED',[code,'TARGET_UNRESOLVED'],{...base,code});}
+     const ap=again.plan;const ad=ap?(typeof ap.body_digest==='string'?ap.body_digest:sha256(canon(ap.body??null))):null;
      if(!ap||ap.target_id!==plan.target_id||ad!==digest||K('abind',[op,ap.target_id,ad,ap.bind&&typeof ap.bind==='object'&&!Array.isArray(ap.bind)?ap.bind:{}])!==bind_k)return res('DENIED','NOT_EXECUTED',['TARGET_CHANGED'],base);
      // the logged path is decided again on the re-resolved plan (the policy file may have changed): no longer logged -> no send
-     if(logged){const l2=loggedOf(act,op,ap);if(!l2||l2.ref!==logged.ref||l2.commit!==logged.commit||l2.path!==logged.path)return res('DENIED','NOT_EXECUTED',['GIT_PUSH_LOGGED_CHANGED'],base);}}
-    if(logged){try{write({type:'git-push-logged',phase:'intent',request_id:rid,op_kind:op,ref:logged.ref,commit:logged.commit,path:logged.path,digest,
-        content_sha256:logged.content_sha256,pattern:logged.pattern,delegation_k:K('adeleg',String(r.delegation_sha)),agent_k:K('aagent',String(agent))});}
+     if(logged){const l2=loggedOf(act,op,ap);if(!l2||l2.ref!==logged.ref||l2.commit!==logged.commit||l2.path!==logged.path||l2.new_sha!==logged.new_sha)return res('DENIED','NOT_EXECUTED',['GIT_PUSH_LOGGED_CHANGED'],base);}}
+    // execute gets its whole window or does not start: the answer always reaches the Guard before its call times out
+    if(budgetLeft()<execMs+reserveMs)return res('ADMITTED','NOT_SENT',[],{...base,code:'REQUEST_BUDGET_EXCEEDED'});
+    // the grant's budget is spent HERE, durably, before the begin line: checked and written with no await in between (two requests
+    // cannot both take the last use), and a restart counts this line again (the budget never comes back)
+    if(grant){const gb=grantBudgetProblem(J.grants.get(grant.grant_id),now());if(gb)return res('DENIED','NOT_EXECUTED',[gb],base);
+      try{write({type:'grant-use',grant_id:grant.grant_id,request_id:rid,op_kind:op,t:now()});}catch(e){return res('DENIED','NOT_EXECUTED',[CODE(e&&e.code)??'ACTUATOR_JOURNAL_WRITE_FAILED'],base);}
+      notify({event:'grant_use',grant_id:grant.grant_id,op,target:plan.target_id,risk:riskOf(act,op,plan.target_id),uses:grant.uses,max_uses:grant.max_uses});}
+    if(logged){try{write(GIT_LOGGED.has(op)?{type:'git-push-logged',phase:'intent',request_id:rid,op_kind:op,ref:logged.ref,commit:logged.commit,path:logged.path,digest,
+        content_sha256:logged.content_sha256,pattern:logged.pattern,...loggedExtra(logged),delegation_k:K('adeleg',String(r.delegation_sha)),agent_k:K('aagent',String(agent))}
+        :{type:'op-logged',phase:'intent',request_id:rid,op_kind:op,target:logged.ref,digest,pattern:typeof logged.pattern==='string'?logged.pattern.slice(0,200):null,delegation_k:K('adeleg',String(r.delegation_sha)),agent_k:K('aagent',String(agent))});}
       catch(e){return res('DENIED','NOT_EXECUTED',[CODE(e&&e.code)??'ACTUATOR_JOURNAL_WRITE_FAILED','GIT_PUSH_LOG_FAILED'],base);}}
-    try{write({type:'begin',attempt_id:rid,op_kind:op,ref:rid.slice(0,12),body_k,plan_k,delegation_k:K('adeleg',String(r.delegation_sha)),...(proof_k?{proof_k}:{})});}
+    try{write({type:'begin',attempt_id:rid,op_kind:op,ref:rid.slice(0,12),body_k,plan_k,req_k,delegation_k:K('adeleg',String(r.delegation_sha)),target_id:plan.target_id,...(proof_k?{proof_k}:{}),...(grant?{grant_id:grant.grant_id}:{})});}   // rc10.3: the approved target, so a later actuate_verify checks that ref only
     catch(e){return res('ADMITTED','NOT_SENT',[],{...base,code:e.code})}
     previews.delete(rid);
-    let rc;try{rc=await withTimeout(act.execute(plan,rid,o.ctxFor(op)),execTimeoutMs,'ACTUATOR_TIMEOUT');}
+    // Tier 2 anchor gate (src/anchor/policy.mjs): for an operation of a class the policy names, the journal state up to and including
+    // this begin line is confirmed by every external sink BEFORE execute; a failure ends the attempt as NOT_SENT (nothing was sent).
+    if(AP){const ax=axesFor(act.meta,op)??{reversible:false,widens_authority:true};const cls=AP.classify({...ax,logged:!!logged});
+      if(AP.needsPublish(cls)){const body=anchorBodyOf(J);let pb;try{pb=await AP.publish({...body,mac:hmac(canonLine(body),ANCHOR_DOMAIN)});}catch{pb={ok:false,code:'ANCHOR_EXTERNAL_UNAVAILABLE'};}
+        const stop=(code)=>{try{write({type:'end',attempt_id:rid,outcome:'NOT_SENT',record_ref:null,claims_k:null,claim_keys:[],code});}catch{}return res('DENIED','NOT_SENT',[code],{...base,code});};
+        if(!pb||pb.ok!==true)return stop(CODE(pb&&pb.code)??'ANCHOR_EXTERNAL_UNAVAILABLE');
+        try{write({type:'anchor-receipt',attempt_id:rid,anchored_seq:body.seq,sinks:pb.receipts.map((x)=>String(x.sink)),receipts_k:K('areceipt',pb.receipts)});}catch(e){return stop(CODE(e&&e.code)??'ACTUATOR_JOURNAL_WRITE_FAILED');}}
+      else if(cls==='logged')AP.noteLogged();}
+    // the anchor step may have used time: the same rule again, now with the begin line written (so the attempt ends NOT_SENT)
+    if(budgetLeft()<execMs+reserveMs){try{write({type:'end',attempt_id:rid,outcome:'NOT_SENT',record_ref:null,claims_k:null,claim_keys:[],code:'REQUEST_BUDGET_EXCEEDED'});}catch{}
+      if(logged){try{write(loggedResult(logged,rid,op,digest,null,'NOT_SENT'));}catch{}}
+      return res('ADMITTED','NOT_SENT',[],{...base,code:'REQUEST_BUDGET_EXCEEDED'});}
+    let rc;try{rc=await withTimeout(act.execute(plan,rid,o.ctxFor(op)),execMs,'ACTUATOR_TIMEOUT');}
     catch(e){rc={outcome:'UNKNOWN',record_ref:null,claims:{},code:e.code==='ACTUATOR_TIMEOUT'?'ACTUATOR_TIMEOUT':'ACTUATOR_EXECUTE_THREW'};}   // it may have acted: never NOT_SENT
     const outcome=['DELIVERED','NOT_SENT','OBSERVED','UNKNOWN'].includes(rc&&rc.outcome)?rc.outcome:'UNKNOWN';
     const claims=rc&&rc.claims&&typeof rc.claims==='object'?rc.claims:{};const keys=Object.keys(claims).sort();
     const det=rc&&rc.detail&&typeof rc.detail==='object'?rc.detail:{};
     const end={type:'end',attempt_id:rid,outcome,record_ref:REF(rc&&rc.record_ref),claims_k:keys.length?pickK(claims,keys):null,claim_keys:keys,code:CODE(rc&&rc.code),
-      http_status:INT(det.http_status),tries:INT(det.tries),wait_ms:INT(det.wait_ms)};
+      http_status:INT(det.http_status),tries:INT(det.tries),wait_ms:INT(det.wait_ms),
+      // 0.3.0-rc7: a failure's secret-free answer summary (message class, errors[] resource / field / code); re-checked here, never raw text
+      ...(outcome!=='DELIVERED'&&cleanSummary(det.resp)?{resp:cleanSummary(det.resp)}:{})};
     try{write(end);}catch{}   // the begin line already makes this attempt UNKNOWN after a restart if the end line is lost
-    if(logged){try{write({type:'git-push-logged',phase:'result',request_id:rid,op_kind:op,ref:logged.ref,commit:end.record_ref,base_commit:logged.commit,path:logged.path,digest,outcome});}catch{}}
-    const out=res('ADMITTED',outcome,outcome==='UNKNOWN'?['UNKNOWN_DELIVERY']:[],{...base,record_ref:end.record_ref,code:end.code,http_status:end.http_status});
-    if(end.record_ref&&(outcome==='DELIVERED'||outcome==='UNKNOWN'))out.verify=await verifyAttempt(rid,J.attempts.get(rid),act,{outcome,record_ref:end.record_ref});
+    if(logged){try{write(loggedResult(logged,rid,op,digest,end.record_ref,outcome));}catch{}}
+    const out=res('ADMITTED',outcome,outcome==='UNKNOWN'?['UNKNOWN_DELIVERY']:[],{...base,record_ref:end.record_ref,code:end.code,http_status:end.http_status,...(end.resp?{resp:end.resp}:{})});
+    if(end.record_ref&&(outcome==='DELIVERED'||outcome==='UNKNOWN'))out.verify=await verifyAttempt(rid,J.attempts.get(rid),act,{outcome,record_ref:end.record_ref,target_id:plan.target_id});   // rc10.3: the approved target, so a git verify checks that ref only
     return out;
+    })();}finally{active.delete(rid);activeReq.delete(rid);}
   }
   /** 'actuate_prepare'. What the Guard needs to put bind_sha256 on its approval statement (the Guard
    *  approval statement v1, kind 'approve': the field exists there since the first version and the version is NOT raised; checkGuardProof wants v===1).
@@ -290,7 +461,10 @@ export function createActuatorEngine(o){
     const op=typeof r.op_kind==='string'?r.op_kind:'';
     const rid=typeof r.request_id==='string'&&ID_RE.test(r.request_id)?r.request_id:null;
     const no=(verdict,reasons,extra={})=>({verdict,reason:reasons[0],reasons,...extra});
+    const t0=performance.now();
     if(hostFail)return no('DENIED',[hostFail]);
+    if(AP||anchorFail){const af=await anchorGate();if(af)return no('DENIED',[af]);}
+    {const pc=policySync();if(pc)return no('DENIED',[pc]);}
     const d=o.delegations.get(r.delegation_sha);
     const uids=typeof r.agent==='string'?o.agents.get(r.agent):null;
     const hostPeer=guardUidEnabled&&peer&&Number.isInteger(peer.uid)&&guardUids.has(peer.uid);
@@ -300,6 +474,7 @@ export function createActuatorEngine(o){
     if(!J.ok)return no('DENIED',[J.code]);
     if(J.attempts.has(rid)||J.cards.has(rid))return no('DENIED',['REQUEST_ID_REUSED']);
     const act=o.actuators.get(op);if(!act)return no('DENIED',['ACTUATOR_NOT_REGISTERED']);
+    {const sb=requestShapeBad(r,op,act);if(sb)return no('DENIED',[sb]);}
     // the delegation scope of the target declared from the args alone, before resolveTarget (no network for an out-of-scope ask)
     let early=null;try{early=targetOf(act.meta,r.args);}catch{early=null;}
     if(early){const sc=checkTargetScope(d,early);if(!sc.ok)return no('DENIED',[sc.reason]);}
@@ -308,6 +483,7 @@ export function createActuatorEngine(o){
      if(w.length>=prepareRate.max){prepareSeen.set(key,w);return no('DENIED',['PREPARE_RATE_LIMITED']);}
      w.push(t);prepareSeen.set(key,w);if(prepareSeen.size>4096)for(const k of prepareSeen.keys()){if(k!==key){prepareSeen.delete(k);break;}}}
     let rt;try{rt=act.resolveTarget({request_id:rid,op_kind:op,agent:r.agent,args:r.args},o.ctxFor(op));}catch{rt={ok:false,code:'RESOLVE_THREW'};}
+    if(rt&&typeof rt.then==='function')rt=await settle(rt,budgetMs-(performance.now()-t0),false);   // prepare writes nothing and consumes nothing
     if(!rt||rt.ok!==true||!rt.plan||typeof rt.plan.target_id!=='string')return no('UNRESOLVED',['TARGET_UNRESOLVED'],{code:CODE(rt&&rt.code)});
     const plan=rt.plan;
     if(early&&(plan.target_id!==early.target_id||plan.target_kind!==early.target_kind))return no('DENIED',['TARGET_CHANGED']);
@@ -351,6 +527,66 @@ export function createActuatorEngine(o){
       write({type:'approve',request_id});return {approved:true};
     }finally{verifying.delete(request_id);}
   }
+  /** Batch approval: ONE owner signature over a batch statement that lists up to BATCH_MAX pending cards of the SAME operation kind by
+   *  request id and the sha256 of each card's own statement bytes (src/actuate-approval.mjs buildBatchStatement). Every card keeps its
+   *  binding (target, body, bind, nonce, expiry: all inside its statement) and is consumed once, exactly as by approve(). Refused as a whole,
+   *  before anything is written: an empty, too large or duplicated list, a card that is not pending / expired / lost after a restart,
+   *  mixed operation kinds, any high-risk card (may widen authority, money / external deletion kinds, a protected git ref), a batch
+   *  statement already used, a bad signature. Nothing is burned by a refused batch; each card can still be approved on its own. */
+  async function approveBatch({request_ids,sig}={}){
+    if(typeof o.verifier!=='function')throw fail('APPROVAL_VERIFIER_MISSING');
+    if(!J.ok)throw fail(J.code);
+    if(!Array.isArray(request_ids)||request_ids.length===0)throw fail('BATCH_EMPTY');
+    if(request_ids.length>BATCH_MAX)throw fail('BATCH_TOO_LARGE');
+    if(!request_ids.every((x)=>typeof x==='string'&&ID_RE.test(x)))throw fail('BATCH_BAD_REQUEST');
+    if(new Set(request_ids).size!==request_ids.length)throw fail('BATCH_DUPLICATE');
+    const t=now();let op=null;const items=[];
+    for(const id of request_ids){const c=J.cards.get(id);
+      if(!c||c.state!=='pending'||verifying.has(id))throw fail('BATCH_CARD_NOT_PENDING');
+      if(t>=c.deadline)throw fail('BATCH_CARD_EXPIRED');
+      const pv=previews.get(id);if(!pv||!pv.statement_bytes)throw fail('CARD_STATEMENT_LOST');
+      if(op===null)op=c.op_kind;else if(c.op_kind!==op)throw fail('BATCH_MIXED_OPS');
+      if(riskOf(o.actuators.get(c.op_kind),c.op_kind,pv.target_id)!=='normal')throw fail('BATCH_HIGH_RISK');
+      items.push({request_id:id,statement_sha256:sha256(Buffer.from(pv.statement_bytes))});}
+    const bytes=buildBatchStatement({op_kind:op,cards:items});
+    const batch_k=K('abatch',sha256(bytes));
+    if(J.batches.has(batch_k))throw fail('BATCH_REUSED');
+    if(typeof sig!=='string'||sig.length>8192)throw fail('BATCH_BAD_SIGNATURE');
+    for(const id of request_ids)verifying.add(id);
+    try{
+      let ok=false;try{ok=await o.verifier(bytes,sig,{namespace:nsForMode(o.approvalMode),principal:principalForMode(o.approvalMode,o.verifier)})===true;}catch{ok=false;}
+      if(!ok)return {approved:false,verdict:'DENIED',reasons:['BATCH_BAD_SIGNATURE']};
+      // re-checked after the await, then written with no await in between
+      const t2=now();for(const id of request_ids){const c=J.cards.get(id);if(!c||c.state!=='pending')throw fail('BATCH_CARD_NOT_PENDING');if(t2>=c.deadline)throw fail('BATCH_CARD_EXPIRED');}
+      if(J.batches.has(batch_k))throw fail('BATCH_REUSED');
+      write({type:'batch-approve',batch_k,op_kind:op,n:request_ids.length});
+      for(const id of request_ids)write({type:'approve',request_id:id,via:'batch',batch_k});
+      return {approved:true,count:request_ids.length,op_kind:op};
+    }finally{for(const id of request_ids)verifying.delete(id);}
+  }
+  /** Register an owner-signed grant (src/grant.mjs). Owner only (the Broker checks the peer uid); never reachable from an agent request. */
+  async function grantAdd({statement,sig,peer,cli}={}){
+    if(!J.ok)throw fail(J.code);
+    if(typeof o.grantVerifier!=='function')throw fail('GRANT_VERIFIER_MISSING');
+    const p=parseGrantStatement(statement);if(!p.ok)throw fail(p.code);const g=p.g;
+    if(o.grantVerifier.fingerprints instanceof Set&&!o.grantVerifier.fingerprints.has(g.issuer_fingerprint))throw fail('GRANT_ISSUER_MISMATCH');
+    const t=now();if(!(t<g.expires_ms))throw fail('GRANT_EXPIRED');if(g.issued_ms>t+GRANT_LIMITS.skew_ms)throw fail('GRANT_TIME_BAD');
+    const act=o.actuators.get(g.op_kind);if(!act)throw fail('ACTUATOR_NOT_REGISTERED');
+    const fo=grantOpProblem(g.op_kind,axesFor(act.meta,g.op_kind));if(fo)throw fail(fo);
+    const tp=grantTargetProblem(g.op_kind,g.target_pattern,{target_ns:nsOf(act,g.op_kind),config:cfgOf(g.op_kind)});if(tp)throw fail(tp);
+    if(!(o.agents instanceof Map)||!o.agents.has(g.agent))throw fail('GRANT_AGENT_UNKNOWN');
+    if(J.grants.has(g.grant_id))throw fail('GRANT_REUSED');
+    let ok=false;try{ok=typeof sig==='string'&&sig.length<=8192&&await o.grantVerifier(Buffer.from(statement,'utf8'),sig)===true;}catch{ok=false;}
+    if(!ok)throw fail('GRANT_BAD_SIGNATURE');
+    if(J.grants.has(g.grant_id))throw fail('GRANT_REUSED');   // again after the await: one registration per grant id
+    if(!(now()<g.expires_ms))throw fail('GRANT_EXPIRED');
+    write({type:'grant',grant_id:g.grant_id,agent:g.agent,op_kind:g.op_kind,target_kind:g.target_kind,target_pattern:g.target_pattern,max_uses:g.max_uses,
+      per_window:g.per_window??null,max_bytes:g.max_bytes??null,issued_at:g.issued_at,expires_at:g.expires_at,issuer_fingerprint:g.issuer_fingerprint,statement_k:K('agrant',statement),actor:actorOf(peer,cli)});
+    return {registered:true,grant:grantSummary(J.grants.get(g.grant_id),now())};
+  }
+  function grantList(){return {grants:[...J.grants.values()].map((g)=>grantSummary(g,now()))};}
+  function grantRevoke({grant_id,peer,cli}={}){const g=typeof grant_id==='string'&&ID_RE.test(grant_id)?J.grants.get(grant_id):null;if(!g)throw fail('GRANT_UNKNOWN');
+    if(g.revoked)throw fail('GRANT_REVOKED');write({type:'grant-revoke',grant_id,actor:actorOf(peer,cli)});return {revoked:true};}
   function reject({request_id}){const c=J.cards.get(request_id);if(!c||c.state!=='pending')throw fail('CARD_NOT_PENDING');
     write({type:'reject',request_id,deny_k:c.deny_k});previews.delete(request_id);return {rejected:true};}
   function resolve({attempt_id,resolution}){
@@ -362,7 +598,9 @@ export function createActuatorEngine(o){
   async function verify({attempt_id}){
     const a=J.attempts.get(attempt_id);if(!a)throw fail('ATTEMPT_UNKNOWN');const act=o.actuators.get(a.op_kind);if(!act)throw fail('ACTUATOR_NOT_REGISTERED');
     if(a.outcome==='PENDING')throw fail('ATTEMPT_IN_FLIGHT');
-    return {result:await verifyAttempt(attempt_id,a,act,{outcome:a.outcome,record_ref:a.record_ref??null}),resolved:J.attempts.get(attempt_id).resolved??null};
+    return {result:await verifyAttempt(attempt_id,a,act,{outcome:a.outcome,record_ref:a.record_ref??null,...(typeof a.target_id==='string'?{target_id:a.target_id}:{})}),resolved:J.attempts.get(attempt_id).resolved??null};   // rc10.3
   }
-  return {request,prepare,pending,approve,reject,resolve,verify,ok:()=>J.ok&&!hostFail,code:()=>hostFail??J.code};
+  return {request,prepare,pending,approve,approveBatch,grantAdd,grantList,grantRevoke,reject,resolve,verify,ok:()=>J.ok&&!hostFail&&!anchorFail,code:()=>hostFail??anchorFail??J.code,
+    anchorCheck:anchorGate,   // resolves to null, or the code every request is refused with (the Tier 2 start-up check or a bad policy)
+    anchor:()=>AP&&typeof AP.describe==='function'?AP.describe():{require:'off',sinks:[]}};
 }
