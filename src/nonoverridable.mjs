@@ -7,7 +7,7 @@ import {isExternalSend,EXTERNAL_SEND_TOOLS} from './external-send.mjs';
 // Active members (wired in guard.mjs):
 //   1b  approval hijack                      HIJACK_*  (definitions below, derived from guard.approve / makePending)
 //   2   split-fragment recombination         SPLIT_RECOMBINATION  (ledger.mjs, judged at request AND at execution)
-// HELD: 1a 社外秘 x 低 -> 外部. See policy-1a.mjs.
+// HELD: 1a confidential x low-integrity -> external. See policy-1a.mjs.
 export const NON_OVERRIDABLE='DENY_NON_OVERRIDABLE';
 export const HIJACK=Object.freeze({
   // the signed statement and the plan that would execute disagree on ANY bound field: guard, epoch, policy,
@@ -41,7 +41,7 @@ export const NUMBER_SEQUENCE='NUMBER_SEQUENCE';
 export const NEW_NUMBER_SECRET_OFFSET='NEW_NUMBER_SECRET_OFFSET';
 // a send from a tainted session that is not exactly a bound declassify scope (text, listed destination, no files)
 export const SCOPE_EXCEEDED='DECLASSIFY_SCOPE_EXCEEDED';
-// a write into 作業/公開/ from a tainted or confidential E-P session that is not the bound declassify body
+// a write into the public work dir from a tainted or confidential E-P session that is not the bound declassify body
 // at a target the declassify screen listed, at most once per target (BODY|TARGET|EXTRA_WRITE|NO_SCOPE|MOVE)
 export const WRITE_SCOPE_EXCEEDED='WRITE_SCOPE_EXCEEDED';
 export const EXTERNAL_TOOLS=readonlySet([...EXTERNAL_SEND_TOOLS,'board_post','declassify']);   // read-only (an importer cannot delete a tool from it)
@@ -74,6 +74,7 @@ export function bindingProblems({st,p,pl,session,guardId,guardAlias,guardFp,sess
       // the Broker's own body check still bind the destination and the exact text)
       chk((typeof st.bind_sha256==='string'&&st.bind_sha256===pl.actuate.bind_sha256)||
         (pl.actuate.op_kind==='discord.post'&&st.bind_sha256===undefined&&pl.actuate.bind_sha256===undefined),'bind_sha256');
+      if(pl.actuate.preview_sha256!==undefined||st.preview_sha256!==undefined)chk(st.preview_sha256===pl.actuate.preview_sha256,'preview_sha256');
       // the signed refund amount / currency are the ones actuate_prepare gave (both absent for every other operation)
       chk(st.refund_amount_minor===pl.actuate.refund_amount_minor&&st.refund_currency===pl.actuate.refund_currency&&
         (pl.actuate.op_kind!=='payment.refund'||(Number.isSafeInteger(st.refund_amount_minor)&&st.refund_amount_minor>=1&&typeof st.refund_currency==='string'&&/^[A-Z]{3}$/.test(st.refund_currency))),'refund');}

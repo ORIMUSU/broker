@@ -15,6 +15,8 @@ import {canon} from './canon.mjs';
 const FORBIDDEN=new Set(['__proto__','constructor','prototype']);
 const STRING_KEYS=new Set(['type','minLength','maxLength','pattern']);
 const INTEGER_KEYS=new Set(['type','minimum','maximum']);
+const UNION_KEYS=new Set(['type','minLength','maxLength','pattern','minimum','maximum']);
+const UNION_TYPES=new Set(['string','integer','boolean']);
 const OBJECT_KEYS=new Set(['type','properties','required','additionalProperties']);
 export const MAX_CANON_BYTES=64*1024;
 const bad=(code)=>({ok:false,code});
@@ -34,6 +36,32 @@ export function validateArgs(entry,args,{maxCanonBytes=entry&&Number.isSafeInteg
   for(const r of schema.required)if(!Object.hasOwn(args,r))return bad('ARGS_MISSING_FIELD');
   const clean={};
   for(const [k,ps] of Object.entries(schema.properties)){
+    if(Array.isArray(ps.type)){
+      if(ps.type.length===0||new Set(ps.type).size!==ps.type.length||ps.type.some((t)=>!UNION_TYPES.has(t)))return bad('SCHEMA_UNSUPPORTED');
+      for(const kk of Object.keys(ps))if(!UNION_KEYS.has(kk))return bad('SCHEMA_UNSUPPORTED');
+      if(ps.type.includes('integer')&&(!Number.isSafeInteger(ps.minimum)||!Number.isSafeInteger(ps.maximum)||ps.minimum>ps.maximum))return bad('SCHEMA_UNSUPPORTED');
+      if(!Object.hasOwn(args,k))continue;
+      const d=Object.getOwnPropertyDescriptor(args,k);
+      if(!d||!Object.hasOwn(d,'value'))return bad('ARGS_ACCESSOR');
+      const v=d.value;
+      if(typeof v==='boolean'&&ps.type.includes('boolean')){clean[k]=v;continue;}
+      if(typeof v==='number'&&ps.type.includes('integer')){
+        if(!Number.isSafeInteger(v)||Object.is(v,-0))return bad('ARGS_TYPE');
+        if(v<ps.minimum)return bad('ARGS_TOO_SMALL');
+        if(v>ps.maximum)return bad('ARGS_TOO_BIG');
+        clean[k]=v;continue;
+      }
+      if(typeof v==='string'&&ps.type.includes('string')){
+        if(!v.isWellFormed())return bad('ARGS_BAD_UNICODE');
+        if(v.includes('\u0000'))return bad('ARGS_NUL');
+        if(v!==v.normalize('NFC'))return bad('ARGS_NOT_NFC');
+        if(Number.isInteger(ps.minLength)&&v.length<ps.minLength)return bad('ARGS_TOO_SHORT');
+        if(Number.isInteger(ps.maxLength)&&v.length>ps.maxLength)return bad('ARGS_TOO_LONG');
+        if(typeof ps.pattern==='string'){const re=entry.patterns&&entry.patterns.get(k);if(!(re instanceof RegExp))return bad('SCHEMA_UNSUPPORTED');re.lastIndex=0;if(!re.test(v))return bad('ARGS_PATTERN');}
+        clean[k]=v;continue;
+      }
+      return bad('ARGS_TYPE');
+    }
     if(ps.type==='integer'){
       for(const kk of Object.keys(ps))if(!INTEGER_KEYS.has(kk))return bad('SCHEMA_UNSUPPORTED');
       if(!Number.isSafeInteger(ps.minimum)||!Number.isSafeInteger(ps.maximum)||ps.minimum>ps.maximum)return bad('SCHEMA_UNSUPPORTED');
@@ -67,7 +95,7 @@ export function validateArgs(entry,args,{maxCanonBytes=entry&&Number.isSafeInteg
     if(v.includes('\u0000'))return bad('ARGS_NUL');
     if(v!==v.normalize('NFC'))return bad('ARGS_NOT_NFC');
     // lengths are UTF-16 code units (JSON Schema counts code points; for the patterns used here, which are ASCII-only except
-    // content/text, the difference only makes the bound stricter for astral characters). 推測: acceptable for v1.
+    // content/text, the difference only makes the bound stricter for astral characters). Note: acceptable for v1.
     if(Number.isInteger(ps.minLength)&&v.length<ps.minLength)return bad('ARGS_TOO_SHORT');
     if(Number.isInteger(ps.maxLength)&&v.length>ps.maxLength)return bad('ARGS_TOO_LONG');
     if(typeof ps.pattern==='string'){

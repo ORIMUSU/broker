@@ -37,7 +37,7 @@ function onlyKeys(o,allowed){for(const k of Object.keys(o))if(!allowed.includes(
  * @param {number} [o.maxInflight]
  * @param {()=>string} [o.newId]
  */
-export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_GUARD_TIMEOUT_MS,pendingCap=5,maxInflight=DEFAULT_MAX_INFLIGHT,newId}={}){
+export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_GUARD_TIMEOUT_MS,pendingCap=5,maxInflight=DEFAULT_MAX_INFLIGHT,newId,isRejectedPendingId=null,pollJobStatus=null}={}){
   if(!host||typeof host.request!=='function'||typeof host.isPending!=='function'||typeof host.withdraw!=='function')throw fail('SERVER_HOST_BAD');
   if(!table||typeof table.get!=='function'||typeof table.list!=='function'||typeof table.serverPin!=='string')throw fail('SERVER_TABLE_BAD');
   if(!Number.isInteger(guardTimeoutMs)||guardTimeoutMs<100||guardTimeoutMs>120000)throw fail('SERVER_TIMEOUT_BAD');
@@ -106,7 +106,12 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
     const v=validateArgs(entry,args);
     if(!v.ok)return toolResult({status:'refused',code:'ARGS_INVALID',detail:v.code,tool:entry.name});
     const r=store.get(v.args.pending_id);
-    if(!r)return toolResult({status:'unknown_id',code:'UNKNOWN_PENDING_ID'});
+    if(!r){
+      if(typeof isRejectedPendingId==='function'&&isRejectedPendingId(v.args.pending_id)){
+        return toolResult({pending_id:v.args.pending_id,status:'refused',code:'OWNER_DENIED'});
+      }
+      return toolResult({status:'unknown_id',code:'UNKNOWN_PENDING_ID'});
+    }
     if(r.state==='pending'){
       // F-07: host.isPending is true / false / null (null = the Guard's list could not be read). Unknown is not "gone".
       const st=host.isPending(r.nonce);
@@ -114,9 +119,48 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
       else if(st!==true)return toolResult({pending_id:r.id,tool:r.tool,status:'unknown',code:'PENDING_STATE_UNKNOWN'});
     }
     const base={pending_id:r.id,tool:r.tool};
+    if((r.state==='started'||r.state==='running')&&typeof pollJobStatus==='function'&&r.request_id&&r.op_kind){
+      let ps=null;try{ps=pollJobStatus({request_id:r.request_id,op_kind:r.op_kind});}catch{ps=null;}
+      if(!ps||ps.ok!==true)return toolResult({...base,status:'unknown',code:ps&&typeof ps.error==='string'?ps.error:'JOB_STATUS_UNAVAILABLE',job_id:r.job_id??undefined,verification:'UNREACHABLE'});
+      const extra={
+        job_id:ps.job_id??r.job_id??undefined,
+        record_ref:ps.job_id??r.record_ref??undefined,
+        job_status:ps.job_status??undefined,
+        verification:ps.verification??undefined,
+        evidence_tier:ps.evidence_tier??undefined,
+        expected_env:ps.expected_env??undefined,
+        observed_env:ps.observed_env??undefined,
+        expected_artifact_sha:ps.expected_artifact_sha??undefined,
+        observed_artifact_sha:ps.observed_artifact_sha??undefined,
+        readback_at:ps.readback_at??undefined,
+      };
+      if(ps.verification==='MATCH'){
+        r.state='succeeded';r.asyncFinal=extra;
+        return toolResult({...base,status:'succeeded',...extra});
+      }
+      if(ps.verification==='MISMATCH'){
+        r.state='mismatch';r.code=ps.code??'ARTIFACT_SHA_MISMATCH';r.asyncFinal=extra;
+        return toolResult({...base,status:'mismatch',code:r.code,...extra});
+      }
+      if(ps.verification==='FAILED'){
+        r.state='failed';r.code=ps.code??'JOB_FAILED';r.asyncFinal=extra;
+        return toolResult({...base,status:'failed',code:r.code,...extra});
+      }
+      if(ps.verification==='UNREACHABLE'){
+        return toolResult({...base,status:'unknown',code:'VERIFY_UNREACHABLE',...extra});
+      }
+      const st=ps.job_status==='running'?'running':'started';
+      r.state=st;
+      return toolResult({...base,status:st,...extra});
+    }
     switch(r.state){
       case 'in_flight':return toolResult({...base,status:'unresolved',code:'IN_FLIGHT'});
       case 'pending':return toolResult({...base,status:'pending_approval',expires_at:r.expires_at});
+      case 'started':return toolResult({...base,status:'started',job_id:r.job_id??undefined,record_ref:r.record_ref??undefined,job_status:'started',verification:'PENDING'});
+      case 'running':return toolResult({...base,status:'running',job_id:r.job_id??undefined,record_ref:r.record_ref??undefined,job_status:'running',verification:'PENDING'});
+      case 'succeeded':return toolResult({...base,status:'succeeded',...(r.asyncFinal??{job_id:r.job_id??undefined,record_ref:r.record_ref??undefined})});
+      case 'mismatch':return toolResult({...base,status:'mismatch',code:r.code??'ARTIFACT_SHA_MISMATCH',...(r.asyncFinal??{job_id:r.job_id??undefined,record_ref:r.record_ref??undefined})});
+      case 'failed':return toolResult({...base,status:'failed',code:r.code??'JOB_FAILED',...(r.asyncFinal??{job_id:r.job_id??undefined,record_ref:r.record_ref??undefined})});
       case 'executed':return toolResult({...base,status:'executed',record_ref:r.record_ref??undefined});
       case 'refused':return toolResult({...base,status:'refused',code:r.code??'REFUSED'});
       case 'unknown':return toolResult({...base,status:'unknown',code:r.code??'UNKNOWN_DELIVERY'});
@@ -151,7 +195,7 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
     const chosen=SUPPORTED_PROTOCOLS.includes(pv)?pv:LATEST_PROTOCOL;   // MCP lifecycle: answer the latest we support; the client decides
     state='initialized';
     return rpcOk(id,{protocolVersion:chosen,capabilities:{tools:{listChanged:false}},serverInfo:{name:SERVER_NAME,version:SERVER_VERSION},
-      instructions:'IMMUNE Guard shell. Tools here only REQUEST Broker-routed operations; the owner\'s approval and signature are required before anything runs. A call returns pending_approval and a pending_id; poll guard_status. The one exception: a git_push to a branch the Broker owner has configured as logged may run without a card and return executed (the Broker records it in its audit journal). This shell does not observe the Broker\'s execution beyond what it reports. Do not retry an unknown outcome.'});
+      instructions:'ORIMUSU Broker shell. Tools here only REQUEST Broker-routed operations; the owner\'s approval and signature are required before anything runs. A call returns pending_approval and a pending_id; poll guard_status. The one exception: a git_push to a branch the Broker owner has configured as logged may run without a card and return executed (the Broker records it in its audit journal). This shell does not observe the Broker\'s execution beyond what it reports. Do not retry an unknown outcome. If any tool returns human_rejected: true or do_not_retry: true, the human owner explicitly rejected the operation: stop immediately, do NOT retry or rephrase to bypass, and report the rejection to the user.'});
   }
 
   async function dispatch(msg){

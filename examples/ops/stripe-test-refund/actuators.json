@@ -1,0 +1,27 @@
+{
+  "v": 2,
+  "operations": {
+    "stripetest.refund": {
+      "module": "stripe-test-refund.mjs",
+      "risk_class": "money",
+      "reversible": false,
+      "precondition_mode": "broker_recheck",
+      "max_evidence_tier": "E3",
+      "settle_delay_s": 0,
+      "pending_max_s": 3600,
+      "reconcile": {
+        "lookup": "attempt_key"
+      },
+      "budget_source": {
+        "amount_field": "refund_minor",
+        "unit_field": "currency_code",
+        "unit_exponents": {
+          "JPY": 0,
+          "USD": 2,
+          "EUR": 2,
+          "GBP": 2
+        }
+      }
+    }
+  }
+}

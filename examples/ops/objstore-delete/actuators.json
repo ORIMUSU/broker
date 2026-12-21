@@ -1,0 +1,22 @@
+{
+  "v": 2,
+  "operations": {
+    "objstore.delete": {
+      "module": "objstore-delete.mjs",
+      "risk_class": "delete",
+      "reversible": false,
+      "precondition_mode": "remote_cas",
+      "max_evidence_tier": "E3",
+      "settle_delay_s": 0,
+      "pending_max_s": 3600,
+      "reconcile": {
+        "lookup": "attempt_key"
+      },
+      "budget_source": {
+        "amount_field": "object_count",
+        "unit_const": "OBJECTS",
+        "exponent": 0
+      }
+    }
+  }
+}

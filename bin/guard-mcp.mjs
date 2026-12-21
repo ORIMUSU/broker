@@ -9,6 +9,7 @@
 // unknown option, always adds one explanation line after the code line (there is no config yet, so nothing can be echoed).
 import {hintFor,isKnownCode,knownCodeList} from '../src/mcp/hints.mjs';
 import {SERVER_NAME,SERVER_VERSION} from '../src/mcp/tool-table.mjs';
+import {checkSupportedOs} from '../src/platform.mjs';
 const argv=process.argv.slice(2);
 const USAGE=`usage: guard-mcp <absolute path of the config file>
        guard-mcp --explain <CODE>   print the cause and the next step for a refusal code (case-insensitive)
@@ -25,6 +26,7 @@ if(a0==='--explain'){
   if(argv.length!==2||!code){process.stderr.write('usage: guard-mcp --explain <CODE>\n'+(argv.length===1?`known codes: ${knownCodeList().join(', ')}\nexample: guard-mcp --explain LAUNCH_USAGE (all codes: docs/MCP-QUICKSTART.md, section 8 "Errors and fixes")\n`:''));process.exit(2);}
   if(!isKnownCode(code)){process.stderr.write(`unknown code: ${/^[A-Z0-9_]{1,64}$/.test(code)?code:'(not a code)'}\nknown codes: ${knownCodeList().join(', ')}\nsee docs/MCP-QUICKSTART.md, section 8 "Errors and fixes"\n`);process.exit(2);}
   const h=hintFor(code);process.stdout.write(`${code}\ncause: ${h.cause}\nnext step: ${h.next}\n`);process.exit(0);}
+{const os=checkSupportedOs();if(!os.ok){process.stderr.write(os.code+'\n'+os.next+'\n');process.exit(2);}}
 if(argv.length===0||(argv.length===1&&a0.startsWith('-'))){
   process.stderr.write(`LAUNCH_USAGE\n${argv.length===0?'no config path given':'unknown option'}: guard-mcp needs the absolute path of its config file; run "guard-mcp --help" or "guard-mcp --explain LAUNCH_USAGE"\n`);process.exit(2);}
 {const [a,b]=process.versions.node.split('.').map(Number);if(a<22||(a===22&&b<15)){process.stderr.write('STARTUP_NODE_TOO_OLD\n');

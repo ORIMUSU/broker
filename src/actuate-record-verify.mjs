@@ -96,6 +96,10 @@ export async function verifyActuateRecord(a){
   if(!delegation||typeof x.delegation_sha!=='string'||delegationSha(delegation)!==x.delegation_sha||b.delegation_k!==K('adeleg',x.delegation_sha))return no('DELEGATION_MISMATCH');
   if(delegation.op_kind!==x.op_kind||!checkTargetScope(delegation,{target_kind:x.target_kind,target_id:x.target_id}).ok)return no('DELEGATION_SCOPE_BAD');
   if(!(at<Date.parse(delegation.expires_at)))return no('DELEGATION_EXPIRED_AT_USE');
-  if(typeof x.body_digest!=='string'||b.plan_k!==K('aplan',[x.op_kind,x.target_id,x.body_digest]))return no('PLAN_MISMATCH');
+  if(typeof x.preview_sha256==='string'){if(st.preview_sha256!==x.preview_sha256)return no('PREVIEW_MISMATCH');}
+  else if(Object.hasOwn(st,'preview_sha256'))return no('PREVIEW_MISMATCH');
+  // v2 records bind plan_k to preview_sha256; legacy (rc10.3) records keep the exact original check below
+  if(typeof x.preview_sha256==='string'){if(typeof x.body_digest!=='string'||b.plan_k!==K('aplan',[x.op_kind,x.target_id,x.body_digest,x.preview_sha256]))return no('PLAN_MISMATCH');}
+  else if(typeof x.body_digest!=='string'||b.plan_k!==K('aplan',[x.op_kind,x.target_id,x.body_digest]))return no('PLAN_MISMATCH');
   return {ok:true,attempt_id:x.attempt_id,record_ref:e.record_ref,begin_seq:b.seq,end_seq:e.seq,lines:ch.rows.length};
 }

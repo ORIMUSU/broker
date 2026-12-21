@@ -12,7 +12,7 @@
 //                     row range x contiguous column range; projections under one scope are pairwise disjoint
 //   policy 'once'   : at most one free partial write per approval; 'declared': free partial writes are refused, only
 //                     parts declared at approval time (write_parts, on the screen and in the digest) may be written
-//   unit 'clause'   : clause boundaries (after 、，,;；：:) in addition; only for declared parts
+//   unit 'clause'   : clause boundaries (after ASCII and CJK punctuation) in addition; only for declared parts
 export const DERIVE_V='immune-derive-v2';   // v2 = approved bytes written verbatim
 export const MIN_PART_CHARS=8;
 export const MAX_CSV_ROWS=1000, MAX_CSV_COLS=64;

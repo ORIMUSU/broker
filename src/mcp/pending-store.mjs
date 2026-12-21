@@ -91,13 +91,18 @@ export function createPendingStore({cap=5,maxRecords=256,now=Date.now,newId=()=>
   function recordOutcome(nonce,outcome){
     const r=typeof nonce==='string'?byNonce.get(nonce):null;
     if(!r||!outcome||typeof outcome!=='object')return false;
-    const st=outcome.status==='executed'?'executed':outcome.status==='unknown'?'unknown':outcome.status==='refused'?'refused':null;
+    const st=outcome.status==='executed'?'executed':outcome.status==='started'?'started':outcome.status==='unknown'?'unknown':outcome.status==='refused'?'refused':null;
     if(!st)return false;
     if(isLive(r)){r.state=st;if(byKey.get(r.key)===r)byKey.delete(r.key);}
     else if(r.state!=='not_pending'&&r.state!=='expired')return false;   // first observed outcome wins
     else r.state=st;
     r.code=typeof outcome.code==='string'?outcome.code:null;
     r.record_ref=typeof outcome.record_ref==='string'?outcome.record_ref:null;
+    if(st==='started'){
+      r.job_id=typeof outcome.job_id==='string'?outcome.job_id:(r.record_ref??null);
+      r.request_id=typeof outcome.request_id==='string'?outcome.request_id:null;
+      r.op_kind=typeof outcome.op_kind==='string'?outcome.op_kind:null;
+    }
     return true;
   }
   /** mark a pending record as no longer listed by the Guard (status poll) */

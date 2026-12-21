@@ -21,7 +21,7 @@
 // recognised and refused with TOOL_TABLE_PIN_OUTDATED, which says how to pin again. Annotations are display hints only; nothing in the shell or the Broker trusts them.
 import {canon,sha256,HEX64} from './canon.mjs';
 export const SERVER_NAME='immune-guard-mcp';
-export const SERVER_VERSION='0.3.0-rc10.3';
+export const SERVER_VERSION='0.4.0-rc1';
 const fail=(c)=>Object.assign(new Error(c),{code:c});
 const deepFreeze=(o)=>{if(o&&typeof o==='object'&&!Object.isFrozen(o)){Object.freeze(o);for(const v of Object.values(o))deepFreeze(v);}return o;};
 // Schemas mirror the actuators' own argument checks (src/actuators/git-push.mjs PATH_OK and target_from; mail-send.mjs ADDR and
@@ -227,9 +227,18 @@ const STATUS=deepFreeze({
 export const KNOWN_GATED_TOOLS=Object.freeze(Object.keys(GATED));
 const GATED_ANN=Object.freeze({readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true});
 const STATUS_ANN=Object.freeze({readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false});
-function listFor(expose){
+function mergeGated(extraGated){
+  if(!extraGated||typeof extraGated!=='object')return GATED;
+  const keys=Object.keys(extraGated);
+  if(keys.length===0)return GATED;
+  for(const k of keys){
+    if(k==='guard_status'||Object.hasOwn(GATED,k))throw fail('ACTUATOR_MANIFEST_TOOL_COLLISION');
+  }
+  return {...GATED,...extraGated};
+}
+function listFor(expose,allGated=GATED){
   const out=[];
-  for(const name of expose){const g=GATED[name];out.push({name,title:g.title,description:g.description,inputSchema:g.inputSchema,annotations:GATED_ANN});}
+  for(const name of expose){const g=allGated[name];out.push({name,title:g.title,description:g.description,inputSchema:g.inputSchema,annotations:GATED_ANN});}
   out.push({name:'guard_status',title:STATUS.title,description:STATUS.description,inputSchema:STATUS.inputSchema,annotations:STATUS_ANN});
   return out;
 }
@@ -240,22 +249,24 @@ const pinFields=(t)=>Object.fromEntries(Object.entries({name:t.name,title:t.titl
 /** sha256 over the pinned fields of each tool, in list order */
 export const listSha256Of=(list)=>sha256(canon(list.map(pinFields)));
 /** sha256 of the tool list for this expose set, in list order — the value the trusted launcher pins. */
-export function computeListSha256(expose){
-  checkExposeShape(expose);
-  return listSha256Of(listFor(expose));
+export function computeListSha256(expose,extraGated){
+  const allGated=mergeGated(extraGated);
+  checkExposeShape(expose,allGated);
+  return listSha256Of(listFor(expose,allGated));
 }
 /** the pin as versions before 0.3.0-rc4 computed it (name + inputSchema only); used only to recognise an outdated pin */
-export function legacyListSha256(expose){
-  checkExposeShape(expose);
-  return sha256(canon(listFor(expose).map((t)=>({name:t.name,inputSchema:t.inputSchema}))));
+export function legacyListSha256(expose,extraGated){
+  const allGated=mergeGated(extraGated);
+  checkExposeShape(expose,allGated);
+  return sha256(canon(listFor(expose,allGated).map((t)=>({name:t.name,inputSchema:t.inputSchema}))));
 }
 /** a copy of the tool list for this expose set (what tools/list answers) */
-export function toolListFor(expose){checkExposeShape(expose);return JSON.parse(JSON.stringify(listFor(expose)));}
-function checkExposeShape(expose){
+export function toolListFor(expose,extraGated){const allGated=mergeGated(extraGated);checkExposeShape(expose,allGated);return JSON.parse(JSON.stringify(listFor(expose,allGated)));}
+function checkExposeShape(expose,allGated=GATED){
   if(!Array.isArray(expose))throw fail('STARTUP_EXPOSE_BAD');
   const seen=new Set();
   for(const n of expose){
-    if(typeof n!=='string'||!Object.hasOwn(GATED,n))throw fail('STARTUP_UNKNOWN_TOOL');
+    if(typeof n!=='string'||!Object.hasOwn(allGated,n))throw fail('STARTUP_UNKNOWN_TOOL');
     if(seen.has(n))throw fail('STARTUP_DUPLICATE_TOOL');
     seen.add(n);
   }
@@ -266,20 +277,21 @@ function compilePatterns(schema){
   return m;
 }
 /**
- * @param {{expose:string[], isExternalSend:(t:string)=>boolean, pinnedListSha256:string}} o
+ * @param {{expose:string[], isExternalSend:(t:string)=>boolean, pinnedListSha256:string, extraGated?:Record<string,object>}} o
  */
-export function createToolTable({expose,isExternalSend,pinnedListSha256}){
-  checkExposeShape(expose);
+export function createToolTable({expose,isExternalSend,pinnedListSha256,extraGated}){
+  const allGated=mergeGated(extraGated);
+  checkExposeShape(expose,allGated);
   if(typeof isExternalSend!=='function')throw fail('STARTUP_HOST_BAD');
   if(typeof pinnedListSha256!=='string'||!HEX64.test(pinnedListSha256))throw fail('TOOL_TABLE_PIN_REQUIRED');
-  for(const n of expose){let ok=false;try{ok=isExternalSend(GATED[n].guardTool)===true;}catch{ok=false;}if(!ok)throw fail('STARTUP_NOT_EXTERNAL_SEND');}
-  const list=deepFreeze(listFor(expose).map((t)=>({...t})));
+  for(const n of expose){let ok=false;try{ok=isExternalSend(allGated[n].guardTool)===true;}catch{ok=false;}if(!ok)throw fail('STARTUP_NOT_EXTERNAL_SEND');}
+  const list=deepFreeze(listFor(expose,allGated).map((t)=>({...t})));
   const listSha256=listSha256Of(list);
   if(listSha256!==pinnedListSha256)throw fail(sha256(canon(list.map((t)=>({name:t.name,inputSchema:t.inputSchema}))))===pinnedListSha256?'TOOL_TABLE_PIN_OUTDATED':'TOOL_TABLE_PIN_MISMATCH');
   const serverPin=sha256(canon({server:SERVER_NAME,version:SERVER_VERSION,tools_sha256:listSha256}));
   const entries=new Map();
-  for(const n of expose){const g=GATED[n];
-    entries.set(n,Object.freeze({name:n,kind:'gated',guardTool:g.guardTool,targetFrom:g.targetFrom,bindOptional:g.bindOptional===true,grantable:GRANTABLE_TOOLS.has(n),inputSchema:g.inputSchema,...(Number.isSafeInteger(g.maxArgBytes)?{maxArgBytes:g.maxArgBytes}:{}),
+  for(const n of expose){const g=allGated[n];
+    entries.set(n,Object.freeze({name:n,kind:'gated',guardTool:g.guardTool,targetFrom:g.targetFrom,bindOptional:g.bindOptional===true,grantable:GRANTABLE_TOOLS.has(n)||g.grantable===true,inputSchema:g.inputSchema,...(Number.isSafeInteger(g.maxArgBytes)?{maxArgBytes:g.maxArgBytes}:{}),
       inputSchemaSha256:sha256(canon(g.inputSchema)),patterns:compilePatterns(g.inputSchema)}));}
   entries.set('guard_status',Object.freeze({name:'guard_status',kind:'status',guardTool:null,targetFrom:null,inputSchema:STATUS.inputSchema,
     inputSchemaSha256:sha256(canon(STATUS.inputSchema)),patterns:compilePatterns(STATUS.inputSchema)}));

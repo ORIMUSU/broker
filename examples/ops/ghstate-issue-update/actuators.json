@@ -1,0 +1,13 @@
+{
+  "v": 2,
+  "operations": {
+    "ghstate.issue_update": {
+      "module": "ghstate-issue-update.mjs",
+      "risk_class": "state_change",
+      "reversible": true,
+      "precondition_mode": "broker_recheck",
+      "max_evidence_tier": "E3",
+      "settle_delay_s": 0
+    }
+  }
+}

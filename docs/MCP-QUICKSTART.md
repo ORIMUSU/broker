@@ -1,8 +1,10 @@
-# MCP quickstart: Guard-gated tools for MCP clients (Linux, release candidate)
+# MCP quickstart (`0.4.0-rc1`): Guard-gated tools for MCP clients (Linux `light`/`strict`, macOS `light`, Windows via WSL2)
 
 `bin/guard-mcp.mjs` is a stdio MCP server (JSON-RPC 2.0, MCP protocol `2025-11-25`) that offers an AI agent a **fixed, pinned table of tools**. Every tool that acts on the outside world goes through the Guard in `src/` and the Broker in `tools/guard-broker.mjs`: the agent gets a card back, and nothing happens until the owner approves and signs that exact card; a gated tool is never decided `AUTO` in the MCP shell, except an opt-in `git_push` to a logged branch that the Broker runs and journals without a card (section 9). Guard-side reads (`read_file`, `read_web`, `read_mail`, `read_task`) are not MCP tools: they are decided automatically on the host side and each one is written to the tamper-evident evidence chain (section 2).
 
-Needs: Linux, **Node.js 22.15 or newer** (the Broker needs `process.execve`), `git`, a C compiler (`cc`) and `/usr/bin/ssh-keygen`. No dependencies, no build step, no network.
+Needs: Linux (`light` or `strict`), macOS (`light` evaluation), or Windows via WSL2 (Linux filesystem), **Node.js 22.15 or newer** (the Broker needs `process.execve`), `git`, a C compiler (`cc`) and `/usr/bin/ssh-keygen`. No dependencies, no build step, no network.
+
+New here? Start with the [README](../README.md) and [QUICKSTART.md](../QUICKSTART.md): `node bin/guard.mjs init`, `node bin/guard.mjs try`, `node bin/guard.mjs doctor`, then `node bin/guard.mjs up --dir <ws>`. Cards from an MCP client, whether they come from this Broker MCP server or from stdio MCP servers wrapped with `guard mcp wrap-config`, are approved or rejected in the same terminal (`node bin/guard.mjs approve --dir <ws>`) or via the zero-dependency local Web approval UI (`node bin/guard.mjs approve --web --dir <ws>`, section 12). Both share one deterministic approval card formatter.
 
 ## 1. One-command demo (no sudo, no account, no network)
 
@@ -78,7 +80,7 @@ The server speaks MCP over stdio. Every client needs the same three things: the 
 ```json
 {
   "mcpServers": {
-    "immune-guard": {
+    "orimusu-broker": {
       "command": "/usr/bin/node",
       "args": ["/opt/immune-guard/bin/guard-mcp.mjs", "/etc/immune-guard/guard-mcp.json"]
     }
@@ -91,7 +93,7 @@ The server speaks MCP over stdio. Every client needs the same three things: the 
 ```json
 {
   "mcpServers": {
-    "immune-guard": {
+    "orimusu-broker": {
       "type": "stdio",
       "command": "/usr/bin/node",
       "args": ["/opt/immune-guard/bin/guard-mcp.mjs", "/etc/immune-guard/guard-mcp.json"]
@@ -105,6 +107,8 @@ The server speaks MCP over stdio. Every client needs the same three things: the 
 ```text
 /usr/bin/node /opt/immune-guard/bin/guard-mcp.mjs /etc/immune-guard/guard-mcp.json
 ```
+
+**Cursor: enable the server.** After placing `.cursor/mcp.json` in the project, open Cursor's MCP management screen (`Customize → Manage` or `Settings → Tools & MCP`) and switch **orimusu-broker** to **ON** (enabled). A newly added MCP server stays off until you enable it there.
 
 Before you point a client at it, check the command by hand: `node /opt/immune-guard/bin/guard-mcp.mjs --version` prints the version, and a refusal prints one code line (use `--explain <CODE>`, section 8).
 
@@ -283,7 +287,7 @@ In a directory, a `*.jsonl` or `*.json` file is read only when it holds Guard ro
 Example output:
 
 ```text
-guard-metrics 0.3.0-rc10.3: 15 rows (11 actuator journal, 4 Guard evidence)
+guard-metrics 0.4.0-rc1: 15 rows (11 actuator journal, 4 Guard evidence)
 
 Owner cards
   total                                4
@@ -340,7 +344,22 @@ In the demo the owner's approval arrives over a private pipe. For a real deploym
 - `journal_path` (optional, absolute, parent directory owned by the shell's user): an append-only, hash-chained JSON Lines file (`0600`) with one line per card shown, approved, denied or refused: type, time, operation kind, a hash of the pending id. It never holds a statement, target, message body, nonce or signature. `guard-metrics` reads it for the owner's response times. Before an approved operation runs, the receiver writes an `approve_intent` line; if that line cannot be written (read-only file, missing or unwritable path), the approval is refused with `M8_RECEIVER_JOURNAL_FAILED` and nothing runs (the card stays pending, so the owner can approve again once the journal is fixed). `guard-metrics` counts `approve_intent` as neither a card nor an outcome, so an approval is counted once.
 - A card on which the receiver saw a mismatch, a tampered or reused signature, or an expired statement is burned in the receiver's own state at once, so it can never be approved afterwards even if withdrawing it from the Guard failed. The socket directory and every directory above it must be real directories (no symlink anywhere on the path).
 
-**The owner's tool** is `tools/guard-approve-mcp.mjs` (`guard-approve-mcp`):
+**Interactive approval watch (recommended, 1 command).** Keep one terminal open alongside your MCP client (Cursor, Claude Desktop, Claude Code):
+
+```bash
+node bin/guard.mjs approve --dir ~/guard-ws
+# or directly with explicit socket/key:
+node tools/guard-approve-mcp.mjs watch --socket ~/guard-ws/run/approve.sock --key ~/guard-ws/owner/owner_ed25519
+```
+
+Watch mode resolves `DIR/run/approve.sock` and `DIR/owner/owner_ed25519` automatically, waits calmly while `guard-mcp` is idle or restarting, and displays each approval card as it arrives:
+- `y` — sign with your owner SSH key and approve (for **high-risk / irreversible** operations or recently rejected targets, bare `y` is refused; type the displayed `approve <short-id>` token to confirm).
+- `n` — reject and record a durable `OWNER_DENIED` / `do_not_retry` block so identical retries are refused.
+- `s` — print the full signed statement before deciding.
+- `q` (or `Ctrl+C`) — exit cleanly.
+- **Strict TTY requirement (fail closed):** `stdin` must be an interactive terminal; piped or non-interactive input (for example `echo y | ...`) is refused immediately with `GUARD_TTY_REQUIRED` (no `--yes` or `--allow-non-tty` bypass exists). The owner private key must have mode `0600`/`0400` (`GUARD_KEY_BAD_MODE` otherwise).
+
+**Manual one-shot commands** (`tools/guard-approve-mcp.mjs`). Run them (for example in a separate terminal) **while the MCP client stays connected to `guard-mcp` and waits for approval** — disconnecting the client exits `guard-mcp` and closes the receiver socket (`RECEIVER_UNREACHABLE`):
 
 ```bash
 node tools/guard-approve-mcp.mjs list    --socket /run/immune-guard-mcp/approve.sock
@@ -386,13 +405,16 @@ What the receiver refuses (each one runs nothing at the Broker, and a mismatch a
 | `guard try [--dir DIR] [--yes]` | One protected run on the practice repository: two commits are offered with `git_push_commits`, the request without a signature becomes a card (nothing pushed), the owner key signs that card, the push runs once and is read back, the same card is refused a second time, a force push is refused before any card, and the journal's HMAC chain and anchor are checked. On a terminal it asks before signing (`--yes` skips the question); without a terminal it signs nothing and pushes nothing unless `--yes` is given. It can be run any number of times: the journal is kept and extended, and every run pushes two new commits. |
 | `guard doctor [--dir DIR] [--json]` | Offline checks with PASS / WARN / FAIL and one next step each: Node, git, ssh-keygen, permissions, the Broker config, the charter signature and binding, both pins, the helpers, the Broker process, the journal and anchor, and the isolation posture. It never prints a key or a token. In the light profile it prints a WARN row `parent folders`: with one OS user, anything running as that user can replace the folders above the workspace. This WARN is expected in the light profile. A strict workspace does not get it: `guard doctor --profile strict` checks those folders instead (row `parent folders`): every folder above the workspace must be a real folder (not a symbolic link) owned by root or the workspace owner and not writable by group or others (a sticky folder only when the workspace owner owns it). |
 | `guard up` / `guard down [--dir DIR]` | Starts the Broker for DIR in the background (pid in `DIR/run/broker.pid`, log in `DIR/run/broker.log`) and stops exactly that pid. |
+| `guard approve [--dir DIR]` | Unified interactive approval watch terminal (requires a TTY) for **both** `guard-mcp` (`approve.sock`) and generic MCP gate (`guard mcp serve` / `wrap-config`) cards (`y` approve, `n` reject, `s` show, `q` quit; high-risk requires `approve <short-id>`). |
+| `guard add --list \| <op> --dir DIR` | Enable a built-in operation (e.g. `slack.post`, `discord.post`, `github.release`, `github.pr_create`) in one command: updates `delegations.json`, `guard-mcp.json` + pin, and re-signs the charter. |
 | `guard anchor verify [--dir DIR \| --journal FILE --key FILE] [--json]` | Runs `tools/guard-anchor.mjs verify`. |
 
 **Light and strict profiles.**
 
-- **light** (the default): the agent, the MCP shell and the Broker run as one OS user. Every card still needs the owner's SSH signature, and the Broker checks it before anything runs. But a program that runs as this same OS user with a shell (your agent included) can read the Broker's files and any credential the Broker holds: **the light profile does not isolate credentials from such an agent.** `guard init`, `guard doctor` and `guard up` say so every time. The start-up warnings of `guard up`, of the MCP shell and of `guard mcp serve` state the same limit in the same words: an agent with a shell as this same OS user can read the credential files, edit the Guard's own files and sign with a passphrase-less local owner key, so credentials are not isolated from it; use the strict profile (a separate OS user) before adding production credentials. Use it to learn the flow and with practice repositories, not with production tokens. In this profile the Broker uses its non-root signature verifier (namespace `immune-guard-test-v1`). The MCP shell runs in this profile too: `guard init` writes `mcp/guard-mcp.json` with `"profile": "light"` (signer files in the workspace, `host_options.signer_mode` `"local"`, the charter's local signature `charter/MANIFEST.local.sig`) and a client snippet that starts `guard-mcp` exactly as written once the Broker runs: `guard up --dir DIR`, then add `DIR/client/<file>` to your client. At every start the shell prints two `GUARD_WARNING` lines on stderr saying what this profile does not isolate. `guard doctor` checks that the config loads (`MCP shell config`).
-- **strict**: the Broker runs as its own OS user, so the agent's user cannot read the Broker's key, journal or credentials. `guard init --profile strict --broker-user NAME` prints the root steps (create the user, hand the Broker state to it, start the Broker as that user); it never runs them. Then follow section 7 for the two-user setup and the root-owned MCP shell install. Do this before you add production credentials. Also pass `--agent-user NAME` when the agent and the MCP shell run as their own OS user, separate from the owner and the Broker user: it records that user as `agent_user` in `guard.json`, `guard init --profile strict` then refuses to run as that user (`GUARD_RUNNING_AS_AGENT`), and `guard doctor --profile strict` fails when it runs as that user or when that user is the Broker user (without `--agent-user` it warns that no agent user is declared). `--agent-user` needs the strict profile and a name different from the Broker user. The printed root steps also open the workspace for passing through (`chmod 0710`, and `chgrp` to a group that holds the Broker user and the agent user, on the workspace and `owner/`; `o+x` is not needed when they share the workspace group, so `0711` only if one of them is not in it: the Broker user and the agent reach `broker/`, the signer files and `run/broker.sock`, but cannot list them) and, with `--agent-user`, put `run/` in the agent's group with mode `2750` and start the Broker with `--socket-mode 0660`. Then check the layout as the Broker user (`runuser -u NAME -- node bin/guard.mjs doctor --profile strict --dir DIR`): the Broker's config is readable only by that user, and the check accepts running as it when an agent user is declared. It still fails a workspace that group or others can read or write, a group-writable socket directory, a symbolic link, a wrong owner, and an unsafe folder above the workspace or around the signer files.
+- **light** (the default; supported on **Linux and macOS** for local evaluation and development): the agent, the MCP shell and the Broker run as one OS user. Every card still needs the owner's SSH signature, and the Broker checks it before anything runs. But a program that runs as this same OS user with a shell (your agent included) can read the Broker's files and any credential the Broker holds: **the light profile does not isolate credentials from such an agent.** `guard init`, `guard doctor` and `guard up` say so every time. The start-up warnings of `guard up`, of the MCP shell and of `guard mcp serve` state the same limit in the same words: an agent with a shell as this same OS user can read the credential files, edit the Guard's own files and sign with a passphrase-less local owner key, so credentials are not isolated from it; use the strict profile (a separate OS user) before adding production credentials. Use it to learn the flow and with practice repositories, not with production tokens. In this profile the Broker uses its non-root signature verifier (namespace `immune-guard-test-v1`). The MCP shell runs in this profile too: `guard init` writes `mcp/guard-mcp.json` with `"profile": "light"` (signer files in the workspace, `host_options.signer_mode` `"local"`, the charter's local signature `charter/MANIFEST.local.sig`) and a client snippet that starts `guard-mcp` exactly as written once the Broker runs: `guard up --dir DIR`, then add `DIR/client/<file>` to your client. At every start the shell prints two `GUARD_WARNING` lines on stderr saying what this profile does not isolate. `guard doctor` checks that the config loads (`MCP shell config`).
+- **strict** (**Linux-only**; fails closed with `GUARD_STRICT_LINUX_ONLY` on macOS): the Broker runs as its own OS user, so the agent's user cannot read the Broker's key, journal or credentials. `guard init --profile strict --broker-user NAME` prints the root steps (create the user, hand the Broker state to it, start the Broker as that user); it never runs them. Then follow section 7 for the two-user setup and the root-owned MCP shell install. Do this before you add production credentials. Also pass `--agent-user NAME` when the agent and the MCP shell run as their own OS user, separate from the owner and the Broker user: it records that user as `agent_user` in `guard.json`, `guard init --profile strict` then refuses to run as that user (`GUARD_RUNNING_AS_AGENT`), and `guard doctor --profile strict` fails when it runs as that user or when that user is the Broker user (without `--agent-user` it warns that no agent user is declared). `--agent-user` needs the strict profile and a name different from the Broker user. The printed root steps also open the workspace for passing through (`chmod 0710`, and `chgrp` to a group that holds the Broker user and the agent user, on the workspace and `owner/`; `o+x` is not needed when they share the workspace group, so `0711` only if one of them is not in it: the Broker user and the agent reach `broker/`, the signer files and `run/broker.sock`, but cannot list them) and, with `--agent-user`, put `run/` in the agent's group with mode `2750` and start the Broker with `--socket-mode 0660`. Then check the layout as the Broker user (`runuser -u NAME -- node bin/guard.mjs doctor --profile strict --dir DIR`): the Broker's config is readable only by that user, and the check accepts running as it when an agent user is declared. It still fails a workspace that group or others can read or write, a group-writable socket directory, a symbolic link, a wrong owner, and an unsafe folder above the workspace or around the signer files.
 - Docker Desktop on macOS is not an isolation boundary for this purpose. Use Linux with separate OS users.
+- **Windows**: native Win32 fails closed (`GUARD_UNSUPPORTED_OS`). Run Guard inside **WSL2 (Linux)** on the Linux filesystem (e.g. `~/guard-ws`, never `/mnt/c/...`) and point your Windows MCP client at it via `wsl.exe`.
 
 **Journal anchors.** The Broker keeps a local tail anchor next to its actuator journal (Tier 1, always on). The optional top-level `anchor` key in `guard-broker.json` adds a policy and an independent witness log (Tier 2):
 
@@ -465,3 +487,48 @@ For example, a memory server's add tool is either `ALLOW` or `APPROVE` as a whol
 **Strict-profile diagnostics: `guard doctor`.** On Linux, `guard doctor` reports whether `bwrap` and `unshare --user --net` work without root (each is run once with a no-op command; nothing is mounted or written outside the new namespaces) and whether `podman` is installed (looked up only). It never runs `sudo` or a package manager. The result "strict profile readiness" says whether this host can start an agent or an upstream with no network and a private view of the system; it does not do that for you. On macOS, Docker Desktop is not an isolation boundary for this purpose.
 
 **Errors.** `guard --help` lists options; `node bin/guard-mcp.mjs --explain <CODE>` prints the cause and next step for these codes too. Config-file problems: `GUARD_MCP_CONFIG_MISSING`, `GUARD_MCP_CONFIG_BAD`, `GUARD_MCP_BACKUP_EXISTS` (run `unwrap-config` or pass `--force`), `GUARD_MCP_NOTHING_TO_WRAP`, `GUARD_MCP_BACKUP_TAMPERED`, `GUARD_MCP_BACKUP_MISSING` (no backup to restore: the file was not wrapped from this workspace), `GUARD_MCP_CONFIG_EDITED` (edited after wrapping; `--force` restores), `GUARD_MCP_SECRETS_SYMLINK`, `GUARD_MCP_SECRETS_BAD`. Gate files: `MCP_CONFIG_SYMLINK`, `MCP_CONFIG_NOT_OWNER`, `MCP_CONFIG_BAD_MODE`, `MCP_GATE_CONFIG_BAD`. Upstream problems: `MCP_UPSTREAM_UNAVAILABLE`, `MCP_UPSTREAM_SPAWN_FAILED`, `MCP_UPSTREAM_EXITED`, `MCP_UPSTREAM_TIMEOUT`, `MCP_PROTOCOL_UNSUPPORTED`. Cards: `MCP_APPROVAL_REQUIRED`, `MCP_ARGS_TOO_LARGE_FOR_REVIEW`, `MCP_CARD_ARGS_MISMATCH`, `GUARD_MCP_CARD_USED`, `GUARD_MCP_CARD_EXPIRED`. Memory servers: `MCP_MEMORY_SECRET_REFUSED`, `MCP_MEMORY_NOTICE_SPOOF`, `MCP_MEMORY_LEDGER_FAILED`, `MCP_MEMORY_LEDGER_BROKEN`.
+
+
+## Local Web approval UI (`guard approve --web`)
+
+`node bin/guard.mjs approve --web --dir <ws>` starts a zero-dependency local Web approval UI for the same cards as the approval terminal: cards from the Broker MCP server (`[mcp-broker]`) and from wrapped stdio MCP servers (`[mcp-gate]`). Approvals are signed with the same owner SSH key paths. In the browser you can inspect the target and the exact statement that will be signed, approve or reject each card, and review earlier decisions.
+
+```bash
+node bin/guard.mjs approve --web --dir ~/guard-ws [--port <port>] [--open] [--no-native-notify]
+```
+
+**Options.**
+
+- `--port <port>`: listen on a fixed local port (`0` or `1..65535`; anything else is refused with `GUARD_PORT_INVALID`), so the browser keeps the same origin across restarts. Without it, the UI uses a random free port.
+- `--open`: launch your default browser (`open` on macOS, `xdg-open` on Linux) with the one-time URL, without a shell. If the launch fails or the OS is not supported, the server keeps running and the URL stays printed in the terminal. `--open` without `--web` is refused.
+- `--no-native-notify` or `GUARD_NO_NATIVE_NOTIFY=1`: suppress the OS native notifications (useful in tests and CI). `--no-native-notify` without `--web` is refused.
+
+**Startup and terminal output.** The UI prints its one-time URL (`http://127.0.0.1:<port>/#token=...`) only to the terminal that launched it. While it runs, it writes concise 1-line `Pending` / `Approved` / `Rejected` / `Expired` logs with non-secret summaries only; a closed output pipe (`EPIPE`) does not stop the server.
+
+**Browser behavior.**
+
+- The page keeps the session token in tab-scoped `sessionStorage`, so a reload stays signed in. It uses no `localStorage`, cookies or `window.name`. On HTTP 401 the stored token is cleared; a new `#token=` (on load or via `hashchange`) replaces it, and the URL hash is removed right away.
+- The page uses a fixed light theme and stays in a single tab.
+- A bottom `Recent Decisions` log lists earlier decisions. It is restored after a restart from the owner-only file `<ws>/.guard-web-recent-decisions.json` (`0600`, atomic sibling-temp write with `fsync` and rename, symlinks refused on read and write). The file stores only non-secret fields (`ts`, `time`, `decision`, `summary`); a missing, corrupt or unexpected file simply yields an empty history.
+- New cards can be announced with a synthesized chime, browser desktop notifications, and OS native notifications (`osascript` on macOS, `notify-send` on Linux, invoked without a shell). Notification text holds only a title and a short non-secret summary.
+
+**Security checks (fail-closed).**
+
+- Binds strictly to `127.0.0.1`. The per-launch 256-bit session token is printed only to the launch terminal and is never written to workspace files, logs, journals or MCP responses.
+- `Host` must be `127.0.0.1:<port>` on every request (DNS rebinding defense). `Origin` must be `http://127.0.0.1:<port>` on state-changing `POST` requests (CSRF defense), and state-changing actions accept `POST` only (`GET` returns 405).
+- The token is compared in constant time (`crypto.timingSafeEqual`) on all `/api/*` endpoints.
+- Strict Content Security Policy with a per-request nonce (`default-src 'none'`, `frame-ancestors 'none'`, no inline scripts).
+- High-risk cards need a second confirmation step.
+- WYSIWYS (what you see is what you sign): `POST /api/approve` carries the statement hash shown in the browser; immediately before signing, the server re-reads the live card, recomputes its statement SHA-256 and compares in constant time. Any mismatch fails closed (HTTP 409, no signature, no execution).
+
+## Post-Rejection Retry Prevention (Two-Layer Defense, `0.4.0-rc1`)
+
+When the human owner explicitly rejects a pending operation (`guard-approve-mcp deny` or `guard approve --deny`):
+
+1. **Layer A (Guard-side fail-closed enforcement, persistent across restarts):**
+   - The MCP shell records a durable `HUMAN_REJECTED` block in its hash-chained block store (keyed by server pin, tool, schema hash, and canonical arguments) and records the `OWNER_DENIED` outcome before withdrawing the card.
+   - Polling `guard_status` returns `status: "refused"`, `code: "OWNER_DENIED"`, `decision: "REJECTED"`, `human_rejected: true`, `do_not_retry: true`, and a plain-language stop instruction — **including after a `guard-mcp` restart** when `approval_receiver.journal_path` is enabled.
+   - Any subsequent retry — with the same `pending_id` / `request_id`, or a brand-new call with the same normalized `(op, target, args)` — is blocked fail-closed (`REJECTED_RETRY_BLOCKED` / `DENIED_CONTENT_RESUBMITTED`, `human_rejected: true`, `do_not_retry: true`, `NOT_EXECUTED`), **including across `guard-mcp` and Broker restarts**.
+   - **Match granularity & rephrased calls:** automatic Layer-A retry blocking matches normalized `(op, target, args)` (tool, schema hash, canonical arguments). A rephrased call with different arguments on the same target is never executed silently — it requires a fresh human approval card, and the approval receiver adds a `Warning` line on that card when a request for the same `(op, target)` was recently rejected in the session.
+2. **Layer B (Agent & client contract):**
+   - Any MCP client or agent that receives `human_rejected: true` or `do_not_retry: true` **MUST stop immediately**, MUST NOT silently retry or rephrase the request to bypass the rejection, and MUST report the rejection to the user.

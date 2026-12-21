@@ -1,0 +1,620 @@
+// IMMUNE Guard: shared approval card formatter used by BOTH terminal watch (tools/guard-approve-mcp.mjs)
+// and the local Web approval UI (src/web-approve-server.mjs). Zero dependencies.
+//
+// Security invariant:
+// - The top summary (What / Where / What changes) is derived deterministically ONLY from normalized,
+//   signed payload fields. Agent-supplied free text (note, description, reason, summary, comment,
+//   message, etc.) is NEVER mixed into the top summary and is always separated under
+//   "Requester note (agent-supplied)".
+// - Reversibility ("REVERSIBLE") is shown ONLY when confirmed by structured operation metadata.
+import { createHash } from 'node:crypto';
+import { reviewText } from './mcp/gate-core.mjs';
+
+export const WHAT_CARD_LIMIT = 160;
+export const WHAT_TRUNC_HINT = '... (press s for full)';
+
+const AGENT_FREE_TEXT_KEYS = new Set([
+  'note',
+  'description',
+  'reason',
+  'summary',
+  'comment',
+  'message',
+  'rationale',
+  'explanation',
+  'requester_note',
+  'memo',
+  'justification',
+]);
+
+const HIGH_RISK_GATE_TOOL_RE = /(?:^|[._-])(delete|remove|drop|destroy|wipe|purge|refund|pay|transfer|charge|exec|shell|sudo|push|release|publish|force|reset|kill|terminate|revoke)(?:$|[._-])/i;
+
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+
+export function oneLine(s, n = 160) {
+  return String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').slice(0, n);
+}
+
+export function whatForWatch(full, shown) {
+  const t = String(full ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+  if (t.length <= WHAT_CARD_LIMIT) return shown;
+  const keep = Math.max(0, WHAT_CARD_LIMIT - WHAT_TRUNC_HINT.length);
+  let pre = t.slice(0, keep);
+  const last = pre.charCodeAt(pre.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) pre = pre.slice(0, -1);
+  return pre + WHAT_TRUNC_HINT;
+}
+
+export function highRiskConfirmToken(pendingId) {
+  return 'approve ' + String(pendingId ?? '').slice(0, 10);
+}
+
+export function isHighRiskGateCard(card, recentRejection = false) {
+  if (!card || typeof card !== 'object') return true;
+  if (recentRejection === true) return true;
+  if (card.review) return true;
+  if (card.risk === 'HIGH' || card.risk === 'high') return true;
+  return HIGH_RISK_GATE_TOOL_RE.test(String(card.tool ?? ''));
+}
+
+function shortSha(s) {
+  if (typeof s !== 'string') return '';
+  const cleaned = s.startsWith('sha256:') ? s.slice(7) : s;
+  return cleaned.slice(0, 8);
+}
+
+function looksLikeSha(s) {
+  return typeof s === 'string' && /^(?:[0-9a-f]{40,64}|sha256:[0-9a-f]{64})$/i.test(s);
+}
+
+const FIXED_TZ_ABBR = Object.freeze({
+  UTC: 'UTC',
+  'Etc/UTC': 'UTC',
+  'Etc/GMT': 'UTC',
+  'Asia/Tokyo': 'JST',
+  'Asia/Seoul': 'KST',
+  'Asia/Shanghai': 'CST',
+  'Asia/Taipei': 'CST',
+  'Asia/Hong_Kong': 'HKT',
+  'Asia/Singapore': 'SGT',
+  'Asia/Bangkok': 'ICT',
+  'Asia/Jakarta': 'WIB',
+  'Asia/Manila': 'PHT',
+  'Asia/Kolkata': 'IST',
+  'Asia/Calcutta': 'IST',
+  'Asia/Dubai': 'GST',
+  'Pacific/Honolulu': 'HST',
+  'America/Phoenix': 'MST',
+});
+
+/**
+ * Return a readable short timezone abbreviation (e.g. "JST" for Asia/Tokyo instead of "GMT+9",
+ * while keeping DST-accurate Intl abbreviations such as EST/EDT, PST/PDT, GMT/BST, and falling back
+ * safely for unknown or international zones).
+ */
+export function formatTimezoneAbbr(date = new Date(), timeZone) {
+  const d = date instanceof Date ? date : new Date(date);
+  let resolvedTz = '';
+  let intlTz = '';
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZoneName: 'short',
+      ...(timeZone ? { timeZone } : {}),
+    });
+    resolvedTz = timeZone || fmt.resolvedOptions().timeZone || '';
+    intlTz = fmt.formatToParts(d).find((p) => p.type === 'timeZoneName')?.value ?? '';
+  } catch {
+    if (typeof timeZone === 'string' && Object.hasOwn(FIXED_TZ_ABBR, timeZone)) {
+      return FIXED_TZ_ABBR[timeZone];
+    }
+    return 'UTC';
+  }
+  if (resolvedTz && Object.hasOwn(FIXED_TZ_ABBR, resolvedTz)) {
+    return FIXED_TZ_ABBR[resolvedTz];
+  }
+  return intlTz || 'UTC';
+}
+
+/**
+ * Format an ISO expiry timestamp as local time + timezone abbreviation + remaining time,
+ * e.g. "12:38 JST (10m left)", "12:38 JST (<1m left)", "12:38 JST (expired)".
+ */
+export function formatLocalExpiry(expiresAt, nowMs = Date.now(), opts = {}) {
+  const raw = oneLine(expiresAt, 40);
+  const ms = Date.parse(expiresAt);
+  if (!Number.isFinite(ms)) return raw || 'unknown';
+
+  const d = new Date(ms);
+  let hhmm = '';
+  let tz = '';
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZoneName: 'short',
+      ...(opts.timeZone ? { timeZone: opts.timeZone } : {}),
+    });
+    const parts = fmt.formatToParts(d);
+    const h = parts.find((p) => p.type === 'hour')?.value ?? '';
+    const m = parts.find((p) => p.type === 'minute')?.value ?? '';
+    hhmm = (h === '24' ? '00' : h) + ':' + m;
+    tz = formatTimezoneAbbr(d, opts.timeZone);
+  } catch {
+    const pad = (x) => String(x).padStart(2, '0');
+    hhmm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+    tz = 'local';
+  }
+
+  const diffSec = Math.round((ms - nowMs) / 1000);
+  let rem;
+  if (diffSec <= 0) {
+    rem = 'expired';
+  } else if (diffSec < 60) {
+    rem = '<1m left';
+  } else if (diffSec < 3600) {
+    rem = Math.round(diffSec / 60) + 'm left';
+  } else {
+    const hrs = Math.floor(diffSec / 3600);
+    const mins = Math.round((diffSec % 3600) / 60);
+    rem = mins > 0 ? (hrs + 'h ' + mins + 'm left') : (hrs + 'h left');
+  }
+
+  return (hhmm + (tz ? ' ' + tz : '') + ' (' + rem + ')').trim();
+}
+
+function tryParseJsonObject(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const v = JSON.parse(trimmed);
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractKvLines(text) {
+  const kv = {};
+  if (typeof text !== 'string') return kv;
+  for (const ln of text.split('\n')) {
+    const idx = ln.indexOf(':');
+    if (idx > 0) {
+      const k = ln.slice(0, idx).trim();
+      const v = ln.slice(idx + 1).trim();
+      if (k && !Object.hasOwn(kv, k)) kv[k] = v;
+    }
+  }
+  return kv;
+}
+
+function extractRequesterNoteFromObj(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const k of AGENT_FREE_TEXT_KEYS) {
+    if (Object.hasOwn(obj, k) && typeof obj[k] === 'string' && obj[k].trim()) {
+      return reviewText(obj[k].trim());
+    }
+  }
+  return null;
+}
+
+function stripTargetPrefix(target, prefix) {
+  const t = String(target ?? '');
+  return t.startsWith(prefix) ? t.slice(prefix.length) : t;
+}
+
+function buildDeterministicBrokerSummary({ opKind, target, fields, amount }) {
+  const op = oneLine(opKind || 'operation', 64);
+  const tgt = oneLine(target || 'unknown target', 120);
+
+  if (op === 'deploy.staging_release' || op.startsWith('deploy.')) {
+    const env = typeof fields.env === 'string' && fields.env ? oneLine(fields.env, 32) : stripTargetPrefix(tgt, 'deploy:');
+    const fromSha = typeof fields.expected_current_sha === 'string' ? shortSha(fields.expected_current_sha) : '';
+    const toSha = typeof fields.artifact_sha === 'string' ? shortSha(fields.artifact_sha) : '';
+    if (fromSha && toSha) return 'Deploy to ' + env + ' \u00b7 ' + fromSha + ' \u2192 ' + toSha;
+    if (toSha) return 'Deploy to ' + env + ' \u00b7 ' + toSha;
+    return 'Deploy to ' + env;
+  }
+
+  if (op === 'git.push_commits' || op === 'git.push') {
+    const ref = stripTargetPrefix(stripTargetPrefix(tgt, 'git-commits:'), 'git:');
+    const tip = typeof fields.head === 'string' ? shortSha(fields.head)
+      : (typeof fields.commit === 'string' ? shortSha(fields.commit) : '');
+    return tip ? ('Push commits to ' + ref + ' \u00b7 ' + tip) : ('Push commits to ' + ref);
+  }
+
+  if (op === 'payment.refund' || op === 'stripetest.refund') {
+    const pi = stripTargetPrefix(tgt, 'stripe-test:');
+    return amount ? ('Refund ' + amount + ' on ' + pi) : ('Refund on ' + pi);
+  }
+
+  if (op === 'resource.delete' || op === 'file.delete' || op === 'objstore.delete') {
+    return 'Delete ' + tgt;
+  }
+
+  if (op === 'file.write') {
+    return 'Write file ' + tgt;
+  }
+
+  if (op === 'file.move') {
+    return 'Move file ' + tgt;
+  }
+
+  if (op === 'slack.post' || op === 'discord.post') {
+    const svc = op.startsWith('slack.') ? 'Slack' : 'Discord';
+    return 'Post to ' + svc + ' \u00b7 ' + tgt;
+  }
+
+  if (op === 'github.pr_create') {
+    return 'Create GitHub PR \u00b7 ' + tgt;
+  }
+
+  if (op === 'github.release') {
+    return 'Publish GitHub release \u00b7 ' + tgt;
+  }
+
+  if (op === 'http.request') {
+    const method = typeof fields.method === 'string' ? oneLine(fields.method.toUpperCase(), 12) : 'HTTP';
+    return method + ' request \u00b7 ' + tgt;
+  }
+
+  if (op === 'mail.send') {
+    return 'Send email \u00b7 ' + tgt;
+  }
+
+  if (op === 'flagops.rollout_set') {
+    const pct = fields.percent !== undefined ? (' \u00b7 ' + oneLine(String(fields.percent), 12) + '%') : '';
+    return 'Set rollout on ' + tgt + pct;
+  }
+
+  return amount ? (op + ' \u00b7 ' + tgt + ' \u00b7 ' + amount) : (op + ' \u00b7 ' + tgt);
+}
+
+function buildFactualBrokerRiskLine({ opKind, target, riskClass, reversible, amount, executionMode }) {
+  const tgt = oneLine(target || 'target', 90);
+  if (riskClass === 'money' || opKind === 'payment.refund' || opKind === 'stripetest.refund') {
+    return 'External financial side effect on ' + tgt + (amount ? ' (' + amount + ')' : '') + '; irreversible once executed.';
+  }
+  if (riskClass === 'delete' || opKind === 'resource.delete' || opKind === 'file.delete' || opKind === 'objstore.delete') {
+    return 'Destructive deletion on ' + tgt + '; removed data may not be recoverable.';
+  }
+  if (opKind === 'deploy.staging_release' || opKind.startsWith('deploy.')) {
+    const revTxt = reversible === true ? 'reversible by redeploying previous artifact' : (reversible === false ? 'irreversible' : 'reversibility unconfirmed');
+    return 'External deployment to ' + tgt + ' (async job with SHA read-back; ' + revTxt + ').';
+  }
+  if (opKind === 'git.push_commits' || opKind === 'git.push') {
+    return 'External git ref update on ' + tgt + (reversible === true ? '; reversible via revert/force-push if allowed.' : '; reversibility depends on remote policy.');
+  }
+  if (reversible === false) {
+    return 'Irreversible external side effect on ' + tgt + '; cannot be undone once executed.';
+  }
+  if (reversible === true) {
+    return 'External state change on ' + tgt + (executionMode === 'async' ? ' (async)' : '') + '; operation metadata marks it reversible.';
+  }
+  return 'External operation on ' + tgt + '; reversibility is not confirmed by operation metadata.';
+}
+
+/**
+ * Parse and normalize a Broker MCP card ([mcp-broker]) into the unified view model.
+ */
+export function formatBrokerApprovalCard(card, { nowMs = Date.now(), timeZone } = {}) {
+  const opKind = String(card?.op_kind ?? '');
+  const target = String(card?.target ?? '');
+  const statement = typeof card?.statement === 'string' ? card.statement : '';
+  const statementSha = typeof card?.statement_sha256 === 'string'
+    ? card.statement_sha256
+    : (statement ? sha(Buffer.from(statement, 'utf8')) : '');
+
+  let parsedStmt = null;
+  try {
+    const nl = statement.indexOf('\n');
+    if (nl >= 0) parsedStmt = JSON.parse(statement.slice(nl + 1));
+  } catch {
+    parsedStmt = null;
+  }
+
+  const pvText = typeof parsedStmt?.preview?.text === 'string' ? parsedStmt.preview.text : '';
+  const pvJson = tryParseJsonObject(pvText);
+  const pvKv = pvJson ? {} : extractKvLines(pvText);
+  const cf = parsedStmt?.preview_obj?.core_fields && typeof parsedStmt.preview_obj.core_fields === 'object'
+    ? parsedStmt.preview_obj.core_fields
+    : null;
+  const facts = parsedStmt?.facts && typeof parsedStmt.facts === 'object' ? parsedStmt.facts : null;
+
+  // Structured non-note fields (only from signed statement)
+  const fields = {};
+  const addStructured = (src) => {
+    if (!src || typeof src !== 'object') return;
+    for (const [k, v] of Object.entries(src)) {
+      if (AGENT_FREE_TEXT_KEYS.has(k.toLowerCase())) continue;
+      if (v !== undefined && v !== null && !Object.hasOwn(fields, k)) fields[k] = v;
+    }
+  };
+  addStructured(facts);
+  addStructured(cf);
+  addStructured(pvJson);
+  addStructured(pvKv);
+
+  // Extract agent-supplied requester note separately (NEVER into summary)
+  let requesterNote = null;
+  if (pvJson) requesterNote = extractRequesterNoteFromObj(pvJson);
+  if (!requesterNote) {
+    for (const k of AGENT_FREE_TEXT_KEYS) {
+      if (Object.hasOwn(pvKv, k) && pvKv[k]) {
+        requesterNote = reviewText(pvKv[k]);
+        break;
+      }
+    }
+  }
+  if (!requesterNote && typeof parsedStmt?.preview_obj?.adapter_note === 'string' && parsedStmt.preview_obj.adapter_note.trim()) {
+    const an = reviewText(parsedStmt.preview_obj.adapter_note.trim());
+    // adapter_note may carry requester note; treat it as separate requester note when it looks free-form
+    requesterNote = an;
+  }
+
+  // Amount / scope
+  let amount = null;
+  if (cf && cf.amount !== undefined && cf.unit) {
+    amount = oneLine(cf.amount + ' ' + cf.unit + (cf.exponent ? ' (10^-' + cf.exponent + ')' : ''), 80);
+  } else if (pvKv.amount) {
+    amount = oneLine(pvKv.amount, 80);
+  } else if (parsedStmt?.refund && typeof parsedStmt.refund === 'object' && parsedStmt.refund.amount_minor !== undefined) {
+    amount = oneLine(parsedStmt.refund.amount_minor + ' ' + (parsedStmt.refund.currency ?? ''), 80);
+  } else {
+    const m = /\b(\d+)\s+([A-Za-z]{3})\b/.exec(pvText);
+    if (m) amount = oneLine(m[1] + ' ' + m[2].toUpperCase(), 80);
+  }
+
+  // Risk class & honest reversibility (only true when explicitly confirmed)
+  const riskClass = (cf && typeof cf.risk_class === 'string' ? cf.risk_class : null)
+    || pvKv.risk_class
+    || (opKind === 'payment.refund' || opKind === 'stripetest.refund' ? 'money'
+      : (opKind === 'resource.delete' || opKind === 'objstore.delete' || opKind === 'file.delete' ? 'delete' : ''));
+
+  let reversible = null;
+  if (cf && typeof cf.reversible === 'boolean') {
+    reversible = cf.reversible;
+  } else if (pvKv.reversible === 'true') {
+    reversible = true;
+  } else if (pvKv.reversible === 'false') {
+    reversible = false;
+  } else if (riskClass === 'money' || riskClass === 'delete') {
+    reversible = false;
+  }
+
+  const isHighRiskOp = reversible === false || riskClass === 'money' || riskClass === 'delete' || riskClass === 'high' || riskClass === 'critical';
+  const recentRejection = card?.recent_target_rejection === true;
+  const highRisk = isHighRiskOp || recentRejection;
+
+  // Deterministic factual summary (NEVER contains requesterNote)
+  const summary = buildDeterministicBrokerSummary({ opKind, target, fields, amount });
+
+  // Factual "What happens" preview (excluding agent-supplied free-text keys from JSON)
+  let whatFull = '';
+  if (pvJson) {
+    const factualObj = {};
+    for (const [k, v] of Object.entries(pvJson)) {
+      if (!AGENT_FREE_TEXT_KEYS.has(k.toLowerCase())) factualObj[k] = v;
+    }
+    whatFull = Object.keys(factualObj).length > 0 ? JSON.stringify(factualObj) : summary;
+  } else {
+    const nonNoteLines = pvText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => {
+        if (!l) return false;
+        const idx = l.indexOf(':');
+        if (idx > 0) {
+          const k = l.slice(0, idx).trim().toLowerCase();
+          if (AGENT_FREE_TEXT_KEYS.has(k) || k === 'reversible') return false;
+        }
+        return true;
+      });
+    whatFull = nonNoteLines.length > 0 ? nonNoteLines.join(' · ') : summary;
+  }
+  const what = whatForWatch(whatFull, oneLine(whatFull, WHAT_CARD_LIMIT));
+
+  // Collect full SHAs for details
+  const fullShas = [];
+  for (const [k, v] of Object.entries(fields)) {
+    if (looksLikeSha(v)) fullShas.push({ label: k, value: String(v) });
+  }
+
+  const executionMode = typeof parsedStmt?.execution_mode === 'string' ? parsedStmt.execution_mode : null;
+  const riskLine = buildFactualBrokerRiskLine({ opKind, target, riskClass, reversible, amount, executionMode });
+  const warning = recentRejection
+    ? 'A similar request on this target was recently rejected — verify this is not an automated retry.'
+    : null;
+
+  const badge = highRisk
+    ? (reversible === false ? '[HIGH RISK · IRREVERSIBLE]' : '[HIGH RISK]')
+    : (reversible === true ? '[NORMAL · REVERSIBLE]' : '[NORMAL]');
+
+  const reversibilityLabel = reversible === true ? 'REVERSIBLE' : (reversible === false ? 'IRREVERSIBLE' : null);
+
+  return {
+    source: 'mcp-broker',
+    sourceLabel: '[mcp-broker] (guard-mcp)',
+    pending_id: String(card?.pending_id ?? ''),
+    op_kind: opKind,
+    target,
+    summary,
+    what,
+    what_full: whatFull,
+    amount,
+    requesterNote: requesterNote ? oneLine(requesterNote, 400) : null,
+    requesterNoteFull: requesterNote,
+    risk: highRisk ? 'HIGH' : 'normal',
+    highRisk,
+    recentRejection,
+    reversible,
+    reversibilityLabel,
+    badge,
+    riskLine,
+    warning,
+    expires_at: String(card?.expires_at ?? ''),
+    expiresDisplay: formatLocalExpiry(card?.expires_at, nowMs, { timeZone }),
+    confirmToken: highRisk ? highRiskConfirmToken(card?.pending_id) : null,
+    statement_sha256: statementSha,
+    details: {
+      source: '[mcp-broker] (guard-mcp)',
+      pending_id: String(card?.pending_id ?? ''),
+      op_kind: opKind,
+      target,
+      statement_sha256: statementSha,
+      full_shas: fullShas,
+      full_payload: statement,
+    },
+  };
+}
+
+/**
+ * Parse and normalize a Generic MCP Gate card ([mcp-gate]) into the unified view model.
+ */
+export function formatGateApprovalCard(card, { recentRejection = false, cardSha256 = '', nowMs = Date.now(), timeZone } = {}) {
+  const server = reviewText(String(card?.server ?? ''));
+  const tool = reviewText(String(card?.tool ?? ''));
+  const opLabel = server + '/' + tool;
+  const target = 'mcp://' + opLabel;
+  const highRisk = isHighRiskGateCard(card, recentRejection);
+
+  const pvRaw = typeof card?.preview === 'string' ? card.preview : '';
+  const pvFull = reviewText(pvRaw);
+  const pvJson = tryParseJsonObject(pvRaw);
+
+  // Extract agent-supplied requester note separately (NEVER into summary)
+  const requesterNote = pvJson ? extractRequesterNoteFromObj(pvJson) : null;
+
+  // Build deterministic summary from server/tool + structured non-note scalar keys
+  const keyBits = [];
+  if (pvJson) {
+    const priorityKeys = ['env', 'path', 'file', 'target', 'repo', 'branch', 'ref', 'channel', 'id', 'url', 'table', 'key', 'name'];
+    const seen = new Set();
+    for (const k of priorityKeys) {
+      if (Object.hasOwn(pvJson, k) && !AGENT_FREE_TEXT_KEYS.has(k.toLowerCase())) {
+        const v = pvJson[k];
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          keyBits.push(k + '=' + oneLine(reviewText(String(v)), 48));
+          seen.add(k);
+        }
+      }
+      if (keyBits.length >= 2) break;
+    }
+    if (keyBits.length === 0) {
+      for (const [k, v] of Object.entries(pvJson)) {
+        if (seen.has(k) || AGENT_FREE_TEXT_KEYS.has(k.toLowerCase())) continue;
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          keyBits.push(k + '=' + oneLine(reviewText(String(v)), 48));
+          if (keyBits.length >= 2) break;
+        }
+      }
+    }
+  }
+  const summary = keyBits.length > 0
+    ? ('MCP ' + oneLine(opLabel, 64) + ' \u00b7 ' + keyBits.join(', '))
+    : ('MCP ' + oneLine(opLabel, 80));
+
+  // Honest reversibility: MCP gate tools do NOT provide verified rollback metadata, so NEVER claim REVERSIBLE.
+  const reversible = card?.reversible === true ? true : (highRisk ? false : null);
+  const reversibilityLabel = reversible === true ? 'REVERSIBLE' : (reversible === false ? 'IRREVERSIBLE' : null);
+
+  const badge = highRisk
+    ? (reversible === false ? '[HIGH RISK · IRREVERSIBLE]' : '[HIGH RISK]')
+    : (reversible === true ? '[NORMAL · REVERSIBLE]' : '[NORMAL]');
+
+  const riskLine = card?.review
+    ? 'Tool definition changed or unpinned for ' + oneLine(opLabel, 64) + '; inspect full definition diff in details before approving.'
+    : highRisk
+      ? 'High-risk external MCP tool call on ' + oneLine(target, 80) + '; side effects may not be reversible.'
+      : 'External MCP tool call on ' + oneLine(target, 80) + '; reversibility is not confirmed by tool metadata.';
+
+  const warning = recentRejection
+    ? 'A similar request on this target was recently rejected — verify this is not an automated retry.'
+    : null;
+
+  const what = whatForWatch(pvFull, oneLine(pvFull, WHAT_CARD_LIMIT));
+  const fullShas = [];
+  if (typeof card?.args_sha256 === 'string') fullShas.push({ label: 'args_sha256', value: card.args_sha256 });
+  if (typeof card?.tool_def_sha256 === 'string') fullShas.push({ label: 'tool_def_sha256', value: card.tool_def_sha256 });
+
+  const statementSha = cardSha256 || (typeof card?.args_sha256 === 'string' ? card.args_sha256 : '');
+
+  return {
+    source: 'mcp-gate',
+    sourceLabel: '[mcp-gate] (guard mcp serve)',
+    pending_id: String(card?.card_id ?? ''),
+    op_kind: opLabel,
+    target,
+    summary,
+    what: what || '(press s to view full card)',
+    what_full: pvFull,
+    amount: null,
+    requesterNote: requesterNote ? oneLine(requesterNote, 400) : null,
+    requesterNoteFull: requesterNote,
+    risk: highRisk ? 'HIGH' : 'normal',
+    highRisk,
+    recentRejection,
+    reversible,
+    reversibilityLabel,
+    badge,
+    riskLine,
+    warning,
+    expires_at: String(card?.expires_at ?? ''),
+    expiresDisplay: formatLocalExpiry(card?.expires_at, nowMs, { timeZone }),
+    confirmToken: highRisk ? highRiskConfirmToken(card?.card_id) : null,
+    statement_sha256: statementSha,
+    details: {
+      source: '[mcp-gate] (guard mcp serve)',
+      pending_id: String(card?.card_id ?? ''),
+      op_kind: opLabel,
+      target,
+      statement_sha256: statementSha,
+      full_shas: fullShas,
+      full_payload: pvFull,
+    },
+  };
+}
+
+/**
+ * Render a unified card view model for terminal watch mode.
+ * Full payload, full SHAs, Source, Pending ID, and Statement hash are kept in the [s] details view.
+ */
+export function formatTerminalWatchCard(view) {
+  const lines = [
+    '',
+    '=== ORIMUSU Broker Approval Request ===',
+    '  Summary      : ' + oneLine(view.summary, 160),
+    '  Action       : ' + oneLine(view.op_kind, 64) + '  ' + view.badge,
+    '  Target       : ' + oneLine(view.target, 120),
+    ...(view.amount ? ['  Amount/Scope : ' + oneLine(view.amount, 80)] : []),
+    '  What happens : ' + (view.what || '(press s to view full statement)'),
+    ...(view.requesterNote ? ['  Requester note (agent-supplied): ' + whatForWatch(view.requesterNoteFull ?? view.requesterNote, oneLine(view.requesterNote, WHAT_CARD_LIMIT))] : []),
+    '  Risk & Impact: ' + oneLine(view.riskLine, 200),
+    ...(view.warning ? ['  Warning      : ' + oneLine(view.warning, 200)] : []),
+    '  Expires      : ' + oneLine(view.expiresDisplay, 64),
+    '  Details      : press [s] for Source, Pending ID, Statement hash, and full payload',
+  ];
+  return lines.join('\n') + '\n';
+}
+
+/**
+ * Render the expanded [s] details block for terminal watch mode.
+ */
+export function formatTerminalCardDetails(view) {
+  const d = view.details || {};
+  const lines = [
+    '  Source         : ' + oneLine(d.source ?? view.sourceLabel, 120),
+    '  Pending ID     : ' + oneLine(d.pending_id ?? view.pending_id, 80),
+    '  Statement hash : ' + oneLine(d.statement_sha256 ?? view.statement_sha256, 80),
+  ];
+  if (Array.isArray(d.full_shas) && d.full_shas.length > 0) {
+    for (const item of d.full_shas) {
+      lines.push('  SHA (' + oneLine(item.label, 32) + ') : ' + oneLine(item.value, 96));
+    }
+  }
+  return lines.join('\n') + '\n';
+}

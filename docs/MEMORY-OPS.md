@@ -99,7 +99,7 @@ Use this to remove a non-work record from `work-memory`, a grant id, or anything
 
 **If the ledger chain breaks** (`MCP_MEMORY_LEDGER_BROKEN`): keep the file as it is for review and do not repair it. To go on, stop the clients, rename the file (for example to `memory-ledger.broken-YYYYMMDD.jsonl`, in the same directory) and note why; the next write starts a new chain. A ledger whose last line cannot be read refuses every write (`MCP_MEMORY_LEDGER_FAILED`) until then.
 
-## 7. One store per session: not verified (未確認)
+## 7. One store per session: not verified
 
 The strongest fix for a non-work record in work memory would be that a work session never sees the non-work server at all (and the other way round), so the agent has no store to choose. What this repository verifies: `guard mcp wrap-config --config FILE` wraps whichever client file you name (so two client files, each with one memory server, can be wrapped into the same `DIR`), and `guard mcp serve --server NAME` starts only the named upstream. What it does not verify: whether a given client keeps one session to one configuration file, and whether it merges another configuration into it (for example a per-user file together with a per-project one, as section 3 of MCP-QUICKSTART describes for Cursor). That is client behaviour; no test here covers it, and Guard does not enforce it. Treat it as not verified, and keep the settings of sections 1 to 6.
 

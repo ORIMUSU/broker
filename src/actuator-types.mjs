@@ -25,7 +25,11 @@ export const COMMON_REASONS=Object.freeze({
   TARGET_UNRESOLVED:'UNRESOLVED', CARD_PENDING:'UNRESOLVED',
 });
 /** Verification result classes (verify() output compared by the common layer with the journal receipt). */
-export const VERIFY=Object.freeze({MATCH:'MATCH',MISMATCH:'MISMATCH',NOT_FOUND:'NOT_FOUND',UNREACHABLE:'UNREACHABLE'});
+export const VERIFY=Object.freeze({MATCH:'MATCH',MISMATCH:'MISMATCH',PENDING:'PENDING',NOT_FOUND:'NOT_FOUND',UNREACHABLE:'UNREACHABLE'});
+export const EVIDENCE_TIERS=Object.freeze(['E0','E1','E2','E3']);
+export const EVIDENCE_RANK=Object.freeze({E0:0,E1:1,E2:2,E3:3});
+export const RISK_CLASSES=Object.freeze(['money','delete','send','state_change','other']);
+export const PRECONDITION_MODES=Object.freeze(['remote_cas','broker_recheck','none']);
 
 /**
  * @typedef {Object} Delegation  delegation v1
@@ -87,10 +91,11 @@ export const VERIFY=Object.freeze({MATCH:'MATCH',MISMATCH:'MISMATCH',NOT_FOUND:'
 
 const REASON_RE=/^[A-Z][A-Z0-9_]{0,39}$/;
 /** Pure: structural check of an actuator module. */
-export function checkActuator(a){
+export function checkActuator(a,allowedKinds=OP_KINDS){
   const bad=(c)=>({ok:false,code:c});
   if(!a||typeof a!=='object')return bad('ACTUATOR_BAD');
-  const m=a.meta;if(!m||!OP_KINDS.includes(m.op_kind)||typeof m.exit!=='string'||!Array.isArray(m.control))return bad('ACTUATOR_META_BAD');
+  const hasKind=(k)=>allowedKinds instanceof Set?allowedKinds.has(k):Array.isArray(allowedKinds)&&allowedKinds.includes(k);
+  const m=a.meta;if(!m||!hasKind(m.op_kind)||typeof m.exit!=='string'||!Array.isArray(m.control))return bad('ACTUATOR_META_BAD');
   for(const f of ['resolveTarget','execute','verify'])if(typeof a[f]!=='function')return bad('ACTUATOR_PART_MISSING');
   return {ok:true};
 }

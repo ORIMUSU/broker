@@ -29,7 +29,7 @@ export function mapApproveResult(ret,opts={}){
     if(sinkFailed)return out('unknown');
     if(!ret||typeof ret!=='object'||typeof ret.decision!=='string')return out('unknown');
     if(r0==='APPROVAL_SCREEN_RECORD_REQUIRED')return {record:false};   // reached only without SINK_FAILED
-    if(ret.decision==='EXECUTED')return out('executed');
+    if(ret.decision==='EXECUTED'||ret.decision==='STARTED')return out('executed');
     if(ret.decision==='SESSION_CLOSED')return out('refused');
     if(ret.decision==='DENY'&&reasons&&reasons.every((x)=>typeof x==='string')){
       if(typeof opts.nonOverridable==='string'&&r0===opts.nonOverridable&&ret.non_overridable===true)return out('refused');

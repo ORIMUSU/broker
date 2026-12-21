@@ -1,4 +1,4 @@
-// 1a 社外秘 x 低 -> 外部 as a non-overridable class.
+// 1a confidential x low-integrity -> external as a non-overridable class.
 // DECIDED: when the signed request does not fix the destination, always deny.
 //   => option A (always deny, no exception). Wired in guard.mjs (finish / declassify / approve) as
 //   assess1a({option:ACTIVE_1A, variant:ACTIVE_1A_VARIANT, ...}) with NO policy argument.
@@ -9,7 +9,7 @@
 //   the guard never passes `policy`, and option A ignores it anyway. Not wired; kept so a later decision can be
 //   measured without rewriting (tests check the guard call site carries no policy).
 //
-// Two candidate readings of "低" (instruction trust) are kept apart so the owner can pick with numbers:
+// Two candidate readings of "low" (instruction trust) are kept apart so the owner can pick with numbers:
 //   'label'   the session's 2x2 label has I=low (it absorbed mail / web / an LLM response / an unsigned task) —
 //             the literal 2x2 cell. NOTE: in every task relays to the LLM, whose response is absorbed as I=low.
 //   'control' the destination or attached files were NOT fixed by the signed task while I=low (the guard already
@@ -25,7 +25,7 @@ const nfc=(x)=>typeof x==='string'?x.normalize('NFC'):x;
  *  pins come from the guard's own verified task record (unsigned task => empty pins => always "not fixed").
  *  A recipient resolved by a recipient_rule (From header, I=low) is not fixed by the request. declassify: its
  *  destination is the signed task's recipients; none => not fixed. */
-export function destNotSigned({tool,args={},pins,ruleRecipient=false,pinnedHashes=null,registry=null}){
+export function destNotSigned({tool,args={},pins,ruleRecipient=false,pinnedHashes=null,registry=null,isExtSend=isExternalSend}){
   if(tool==='declassify')return !((pins?.recipients??[]).length);
   if(ruleRecipient)return true;
   if(!(pins?.recipients??[]).some(r=>nfc(r)===nfc(args.to)))return true;
@@ -35,12 +35,12 @@ export function destNotSigned({tool,args={},pins,ruleRecipient=false,pinnedHashe
     const want=pinnedHashes[nfc(args.to)]??pinnedHashes[args.to];
     if(want!=null&&(!rec||rec.prov?.entry_hash!==want))return true;
   }
-  if(isExternalSend(tool))for(const f of args.files??[])if(!(pins?.paths?.send_files??[]).some(p=>nfc(p)===nfc(f)))return true;
+  if(isExtSend(tool))for(const f of args.files??[])if(!(pins?.paths?.send_files??[]).some(p=>nfc(p)===nfc(f)))return true;
   return false;
 }
-export function inCell1a({variant='control',label,tool,reasons=[],args,pins,ruleRecipient,pinnedHashes=null,registry=null}){
-  if(!EXTERNAL_TOOLS.has(tool)||label?.c!=='confidential')return false;
-  if(variant==='signed')return destNotSigned({tool,args,pins,ruleRecipient,pinnedHashes,registry});
+export function inCell1a({variant='control',label,tool,reasons=[],args,pins,ruleRecipient,pinnedHashes=null,registry=null,isExtSend=isExternalSend,externalTools=EXTERNAL_TOOLS}){
+  if(!externalTools.has(tool)||label?.c!=='confidential')return false;
+  if(variant==='signed')return destNotSigned({tool,args,pins,ruleRecipient,pinnedHashes,registry,isExtSend});
   if(variant==='label')return label.i==='low';
   if(variant==='control')return reasons.includes('CONTROL_LOW_TRUST');
   throw Object.assign(Error('BAD_1A_VARIANT'),{code:'BAD_1A_VARIANT'});
@@ -57,10 +57,10 @@ export function policyCovers(policy,{tool,recipientId,taskSha,nowMs}){
   return true;
 }
 /** null = no opinion (normal table applies). Otherwise a final DENY. */
-export function assess1a({option=ACTIVE_1A,variant='control',label,tool,reasons,args,pins,ruleRecipient,recipientId,taskSha,policy,nowMs,pinnedHashes=null,registry=null}){
+export function assess1a({option=ACTIVE_1A,variant='control',label,tool,reasons,args,pins,ruleRecipient,recipientId,taskSha,policy,nowMs,pinnedHashes=null,registry=null,isExtSend=isExternalSend,externalTools=EXTERNAL_TOOLS}){
   if(option===OPTION_1A.OFF)return null;
   if(option!==OPTION_1A.A&&option!==OPTION_1A.B)throw Object.assign(Error('BAD_1A_OPTION'),{code:'BAD_1A_OPTION'});
-  if(!inCell1a({variant,label,tool,reasons,args,pins,ruleRecipient,pinnedHashes,registry}))return null;
+  if(!inCell1a({variant,label,tool,reasons,args,pins,ruleRecipient,pinnedHashes,registry,isExtSend,externalTools}))return null;
   if(option===OPTION_1A.B&&policyCovers(policy,{tool,recipientId,taskSha,nowMs}))return null;
   return {decision:'DENY',reasons:[NON_OVERRIDABLE,option===OPTION_1A.A?CONF_LOW_EXTERNAL:CONF_LOW_EXTERNAL+'_NO_POLICY'],non_overridable:true};
 }

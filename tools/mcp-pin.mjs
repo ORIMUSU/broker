@@ -6,13 +6,24 @@
 // writable by group or others. To preview the value for your own checkout without root, pass --owner-uid with your uid; the production
 // launcher will only accept the pin computed against the root-owned install.
 import {computeListSha256,KNOWN_GATED_TOOLS} from '../src/mcp/tool-table.mjs';
+import {loadMcpManifestTools} from '../src/mcp/manifest-tools.mjs';
 import {s4SrcPin} from '../src/mcp/guard-wiring.mjs';
 const [cmd,...rest]=process.argv.slice(2);
 const die=(code,cause,next)=>{process.stderr.write(`${code}\ncause: ${cause}\nnext step: ${next}\n`);process.exit(2);};
-const USAGE='usage: node tools/mcp-pin.mjs tool-list <tool> [<tool> ...]\n       node tools/mcp-pin.mjs s4-tree <abs dir> [--owner-uid <uid>]\n';
+const USAGE='usage: node tools/mcp-pin.mjs tool-list [--manifest <abs-path>] <tool> [<tool> ...]\n       node tools/mcp-pin.mjs s4-tree <abs dir> [--owner-uid <uid>]\n';
 if(cmd==='tool-list'){
-  if(!rest.length)die('PIN_USAGE','no tool names given.',`pass the same names, in the same order, as the config's "expose" list (gated tools: ${KNOWN_GATED_TOOLS.join(', ')})`);
-  let pin;try{pin=computeListSha256(rest);}catch(e){die(String(e?.code||e?.message||'PIN_FAILED').slice(0,64),'the expose list is not valid (unknown or duplicated tool name).',`use only these names, each once: ${KNOWN_GATED_TOOLS.join(', ')}`);}
+  let manifestPath=null;const tools=[];
+  for(let i=0;i<rest.length;i++){
+    if(rest[i]==='--manifest'){if(manifestPath!==null||i+1>=rest.length)die('PIN_USAGE','--manifest needs one absolute path.','node tools/mcp-pin.mjs tool-list --manifest /abs/manifest.json <tool> ...');manifestPath=rest[++i];continue;}
+    tools.push(rest[i]);
+  }
+  if(!tools.length)die('PIN_USAGE','no tool names given.',`pass the same names, in the same order, as the config's "expose" list (gated tools: ${KNOWN_GATED_TOOLS.join(', ')})`);
+  let extraGated;
+  if(manifestPath!==null){
+    try{extraGated=(await loadMcpManifestTools(manifestPath)).extraGated;}
+    catch(e){die(String(e?.code||e?.message||'ACTUATOR_MANIFEST_BAD').slice(0,64),'the actuator manifest failed C1 security checks.','fix ownership (your uid), permissions (go-w), symlinks, or manifest JSON and try again');}
+  }
+  let pin;try{pin=computeListSha256(tools,extraGated);}catch(e){die(String(e?.code||e?.message||'PIN_FAILED').slice(0,64),'the expose list is not valid (unknown or duplicated tool name).',`use only built-in tools (${KNOWN_GATED_TOOLS.join(', ')}) or manifest-declared tools, each once`);}
   process.stdout.write(pin+'\n');process.exit(0);
 }
 if(cmd==='s4-tree'){

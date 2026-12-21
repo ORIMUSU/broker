@@ -6,11 +6,11 @@
 import {TOOLS} from './tools.mjs';
 import {WORK_DIR} from './flow.mjs';
 const nfc=(s)=>typeof s==='string'?s.normalize('NFC'):s;
-export function checkControl({session,task,tool,args,ruleRecipient}){
-  const spec=TOOLS[tool];const reasons=[];
+export function checkControl({session,task,tool,args,ruleRecipient,tools=TOOLS}){
+  const spec=Object.hasOwn(tools,tool)?tools[tool]:undefined;const reasons=[];
   if(!spec)return {decision:'DENY',reasons:['UNKNOWN_TOOL']};
   if(spec.base)return {decision:'AUTO',reasons};
-  // A1: writing into the session's own 作業/<env>/ is AUTO.
+  // A1: writing into the session's own work/<env>/ directory is AUTO.
   if(tool==='file_write'&&typeof args.path==='string'&&args.path.normalize('NFC').startsWith(WORK_DIR[session.env]??'\0'))return {decision:'AUTO',reasons};
   const pins=task?.pins??{recipients:[],tools:[],paths:{read:[],write:[],send_files:[]}};
   const plan=new Set([...(pins.tools??[]),...(session.plan?.tools??[])]);

@@ -1,7 +1,7 @@
 // IMMUNE Guard MCP shell: durable block record. Trusted side; never reachable from an MCP tool.
 // An append-only, hash-chained line record at config.block_store.path. One JSON object per line, one event per line, fixed field order, LF-terminated:
 //   start   {v,seq,type,at,h}                                        one per start of the shell
-//   block   {v,seq,type,key,cause,nh,at,tool,h}                      cause: OUTCOME_NOT_OBSERVED | OUTCOME_UNKNOWN; block_sha256 = sha256 of the line body without h
+//   block   {v,seq,type,key,cause,nh,at,tool,h}                      cause: OUTCOME_NOT_OBSERVED | OUTCOME_UNKNOWN | HUMAN_REJECTED; block_sha256 = sha256 of the line body without h
 //   outcome {v,seq,type,nh,status,code,attempt_ref,at,h}             status: executed | refused | unknown; the FIRST outcome per nh is the only one (write-once)
 //   clear   {v,seq,type,key,block_sha256,nonce_h,at,h}               the only way to remove an OUTCOME_UNKNOWN block
 //   lock_release {v,seq,type,pid,proc_start,boot_id,reason,at,h}: one line per manual release of a stale lock (changes no state)
@@ -36,7 +36,7 @@ const S=STORE_CODES,R=RUNTIME_CODES;
 const REAL_FS={openSync,readSync,writeSync,fsyncSync,closeSync,fstatSync,lstatSync};
 const ZERO='0'.repeat(64);
 const HEX64=/^[0-9a-f]{64}$/,TOOL_RE=/^[a-z][a-z0-9_]{0,63}$/,CODE_RE=/^[A-Z][A-Z0-9_]{0,63}$/,REF_RE=/^[A-Za-z0-9._:-]{1,64}$/,AT_RE=/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
-const CAUSES=['OUTCOME_NOT_OBSERVED','OUTCOME_UNKNOWN'],STATUSES=['executed','refused','unknown'];
+const CAUSES=['OUTCOME_NOT_OBSERVED','OUTCOME_UNKNOWN','HUMAN_REJECTED'],STATUSES=['executed','refused','unknown'];
 const sha=(s)=>createHash('sha256').update(s).digest('hex');
 const uidOf=(spec,p)=>Number.isInteger(spec)?spec:typeof spec==='function'?spec(p):NaN;
 const isAt=(s)=>typeof s==='string'&&AT_RE.test(s)&&new Date(s).toISOString()===s;

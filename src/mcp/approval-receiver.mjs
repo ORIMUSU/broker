@@ -26,6 +26,7 @@
 //   Each line has only type, at, op_kind (card), deadline (card), request_id (sha256 of the pending_id, 32 hex) and chain: never a
 //   statement, body, target, nonce or signature. tools/guard-metrics.mjs reads it for owner response times.
 import {createServer} from 'node:net';
+import {socketPathMax} from '../platform.mjs';
 import {createHash} from 'node:crypto';
 import {lstatSync,unlinkSync,chmodSync,openSync,writeSync,closeSync,fsyncSync,readFileSync,realpathSync,constants as FC} from 'node:fs';
 import {dirname,isAbsolute,normalize,resolve} from 'node:path';
@@ -52,10 +53,21 @@ export function statementFacts(statement){
 /** an append-only, hash-chained receiver journal at `path` (created 0600 if missing; O_NOFOLLOW) -> {append(row)} ; throws on failure */
 export function openReceiverJournal(path){
   let prev='0'.repeat(64);
-  try{const t=readFileSync(path,{encoding:'utf8',flag:FC.O_RDONLY|FC.O_NOFOLLOW});const last=t.trim().split('\n').filter(Boolean).at(-1);if(last){const j=JSON.parse(last);if(typeof j.chain!=='string'||!HEX64.test(j.chain))throw new Error('chain');prev=j.chain;}}
+  const rejectedIds=new Set();
+  try{
+    const t=readFileSync(path,{encoding:'utf8',flag:FC.O_RDONLY|FC.O_NOFOLLOW});
+    const rows=t.trim().split('\n').filter(Boolean);
+    for(const line of rows){const j=JSON.parse(line);if(j&&j.type==='reject'&&typeof j.request_id==='string')rejectedIds.add(j.request_id);}
+    const last=rows.at(-1);
+    if(last){const j=JSON.parse(last);if(typeof j.chain!=='string'||!HEX64.test(j.chain))throw new Error('chain');prev=j.chain;}
+  }
   catch(e){if(!e||e.code!=='ENOENT')throw Object.assign(new Error(C.JOURNAL),{code:C.JOURNAL});}
-  return Object.freeze({append(row){const body=JSON.stringify(row);const chain=sha(Buffer.from(prev+'\n'+body));const line=JSON.stringify({...row,chain})+'\n';
-    const fd=openSync(path,FC.O_WRONLY|FC.O_APPEND|FC.O_CREAT|FC.O_NOFOLLOW,0o600);try{writeSync(fd,line);fsyncSync(fd);}finally{closeSync(fd);}prev=chain;}});
+  return Object.freeze({
+    append(row){const body=JSON.stringify(row);const chain=sha(Buffer.from(prev+'\n'+body));const line=JSON.stringify({...row,chain})+'\n';
+      const fd=openSync(path,FC.O_WRONLY|FC.O_APPEND|FC.O_CREAT|FC.O_NOFOLLOW,0o600);try{writeSync(fd,line);fsyncSync(fd);}finally{closeSync(fd);}prev=chain;
+      if(row&&row.type==='reject'&&typeof row.request_id==='string')rejectedIds.add(row.request_id);},
+    isRejectedPendingId(pid){if(typeof pid!=='string'||!PID_RE.test(pid))return false;return rejectedIds.has(sha(Buffer.from('m8-request\n'+pid)).slice(0,32));},
+  });
 }
 /**
  * @param {object} d trusted dependencies from the launcher
@@ -66,11 +78,11 @@ export function openReceiverJournal(path){
  * @param {()=>number} d.now
  * @param {{append:(row:object)=>void}|null} [d.journal]
  */
-export function createApprovalReceiver({cards,approve,withdraw,refused,now=Date.now,journal=null}){
+export function createApprovalReceiver({cards,approve,withdraw,deny=withdraw,refused,now=Date.now,journal=null}){
   if(typeof cards!=='function'||typeof approve!=='function'||typeof withdraw!=='function'||typeof refused!=='function')throw Object.assign(new Error(C.INTERNAL),{code:C.INTERNAL});
   // usedIds: approved / denied / refused through this receiver; burnedIds: a card on which a misuse was seen. Both are checked BEFORE the
   // card is looked up, so a card whose withdrawal failed (still listed by the Guard) can never be approved afterwards.
-  const usedIds=new Set(),usedSigs=new Set(),burnedIds=new Set();let closed=false;const shown=new Set();
+  const usedIds=new Set(),usedSigs=new Set(),burnedIds=new Set(),rejectedTargets=new Set();let closed=false;const shown=new Set();
   const rid=(pid)=>sha(Buffer.from('m8-request\n'+pid)).slice(0,32);
   const done=new Set();   // shown cards whose outcome line is written
   const OUTCOME=new Set(['approve','reject','burn']);
@@ -85,7 +97,7 @@ export function createApprovalReceiver({cards,approve,withdraw,refused,now=Date.
     const l=live();
     for(const c of l)if(!shown.has(c.pending_id)){const f=statementFacts(c.statement);if(jot({type:'card',request_id:rid(c.pending_id),op_kind:f?f.op_kind:null,deadline:f?f.expiresAtMs:null}))remember(shown,c.pending_id);}
     return {ok:true,cards:l.map((c)=>{const f=statementFacts(c.statement);
-      return {pending_id:c.pending_id,op_kind:f?f.op_kind:null,target:f?f.target:null,expires_at:f?f.expires_at:null,statement_sha256:sha(Buffer.from(c.statement)),statement:c.statement};})};
+      return {pending_id:c.pending_id,op_kind:f?f.op_kind:null,target:f?f.target:null,expires_at:f?f.expires_at:null,statement_sha256:sha(Buffer.from(c.statement)),statement:c.statement,...(f&&rejectedTargets.has(f.op_kind+'\u0000'+f.target)?{recent_target_rejection:true}:{})};})};
   }
   async function approveOne(m){
     if(!onlyKeys(m,['v','op','pending_id','op_kind','target','statement_sha256','sig']))return {ok:false,code:C.BAD};
@@ -106,16 +118,17 @@ export function createApprovalReceiver({cards,approve,withdraw,refused,now=Date.
     let r;try{r=await approve(c.nonce,sig,{screenSha:ssha});}catch{r=null;}
     if(!r||typeof r!=='object')return {ok:false,code:C.INTERNAL};
     if(r.ok!==true)return {ok:false,code:typeof r.code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(r.code)?r.code:C.INTERNAL};
-    const st=r.status==='executed'||r.status==='refused'||r.status==='unknown'?r.status:'unknown';
-    if(st==='executed')jot({type:'approve',request_id:rid(pid)});else if(st==='refused')jot({type:'burn',request_id:rid(pid)});
-    return {ok:true,status:st};
+    const st=r.status==='executed'||r.status==='started'||r.status==='refused'||r.status==='unknown'?r.status:'unknown';
+    if(st==='executed'||st==='started')jot({type:'approve',request_id:rid(pid)});else if(st==='refused')jot({type:'burn',request_id:rid(pid)});
+    return {ok:true,status:st,...(st==='started'&&typeof r.job_id==='string'?{job_id:r.job_id}:{})};
   }
   function denyOne(m){
     if(!onlyKeys(m,['v','op','pending_id'])||typeof m.pending_id!=='string'||!PID_RE.test(m.pending_id))return {ok:false,code:C.BAD};
     if(usedIds.has(m.pending_id))return {ok:false,code:C.REPLAY};
     const c=live().find((x)=>x.pending_id===m.pending_id);if(!c)return {ok:false,code:C.NO_PENDING};
-    let ok=false;try{ok=withdraw(c.nonce)===true;}catch{ok=false;}
-    try{refused(c.nonce,'OWNER_DENIED');}catch{}remember(usedIds,c.pending_id);jot({type:'reject',request_id:rid(c.pending_id)});
+    const f=statementFacts(c.statement);
+    let ok=false;try{ok=deny(c.nonce)===true;}catch{ok=false;}
+    try{refused(c.nonce,'OWNER_DENIED');}catch{}remember(usedIds,c.pending_id);if(f)remember(rejectedTargets,f.op_kind+'\u0000'+f.target);jot({type:'reject',request_id:rid(c.pending_id)});
     return ok?{ok:true,status:'withdrawn'}:{ok:false,code:C.INTERNAL};
   }
   /** one request object -> one answer object. Never throws. */
@@ -148,7 +161,7 @@ export function checkSocketPath(p,uid=process.getuid()){
   return null;
 }
 /** a Unix socket path must fit sockaddr_un.sun_path: 107 bytes plus the NUL on Linux */
-export const SOCKET_PATH_MAX=107;
+export const SOCKET_PATH_MAX=socketPathMax();
 /** why a socket path is refused for its length (naming the length and the limit), or null when it fits */
 export function socketPathTooLong(p,what='the socket path'){const n=typeof p==='string'?Buffer.byteLength(p):0;
   return n>SOCKET_PATH_MAX?what+' is too long: '+n+' bytes (the Unix-socket limit is '+SOCKET_PATH_MAX+' bytes); use a shorter path':null;}

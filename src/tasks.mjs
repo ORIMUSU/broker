@@ -23,7 +23,7 @@ export async function loadTasks(opts){
   let sigOk=false;try{sigOk=!!signature&&await verifier(manifestBytes,signature,{namespace:ns,principal});}catch{sigOk=false;}
   const man=JSON.parse(Buffer.from(manifestBytes).toString('utf8'));const manSha=sha256(Buffer.from(manifestBytes));
   const out=new Map();const problems=[];
-  // the secret values a pinned ID may not carry: every confidential (社外秘/) file the signed
+  // the secret values a pinned ID may not carry: every confidential file the signed
   // MANIFEST lists with a matching hash (read lazily, only when a record pins IDs)
   let manSecret=null;const secretOfManifest=()=>{if(manSecret)return manSecret;manSecret={exact:new Set(),arith:new Set()};
     for(const f of man.files.filter(f=>typeof f.path==='string'&&f.path.split('/').includes('社外秘'))){let b;try{b=readFileSync(join(root,f.path));}catch{continue;}

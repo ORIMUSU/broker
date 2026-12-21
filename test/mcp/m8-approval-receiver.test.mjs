@@ -131,7 +131,7 @@ test('M8 end to end: MCP client cannot approve; forgery, tampering, cross-op / c
     const k11=await askCard(11);assert.deepEqual(await ask(sock,env8(k11.card,sig10)),{ok:false,code:RC.REPLAY},'a used signature cannot approve another card');
     assert.equal(await runs(),1,'still exactly one run');
     // 10. deny: the owner withdraws a card; nothing runs
-    const k12=await askCard(12);const dn=await cli(['deny','--socket',sock,'--pending-id',k12.c.pending_id]);assert.equal(dn.rc,0);assert.equal(dn.out,'withdrawn\n');
+    const k12=await askCard(12);const dn=await cli(['deny','--socket',sock,'--pending-id',k12.c.pending_id]);assert.equal(dn.rc,0);assert.equal(dn.out,'withdrawn: human rejection recorded; identical retries are now blocked\n');
     assert.notEqual(await status(k12.c.pending_id),'executed');assert.equal(await runs(),1);
     // 11. metrics over the Broker journal and the receiver journal: owner cards, outcomes and response time
     const jf=join(br.dir,'actuator-journal.jsonl');const rj=join(rdir,'receiver-journal.jsonl');assert.ok(existsSync(jf));assert.ok(existsSync(rj));

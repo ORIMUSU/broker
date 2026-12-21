@@ -80,6 +80,7 @@ export function interpretGuardResult(res,{entry,args,now,grantId}){
     if(targetId!==tf.prefix+args[tf.arg])return badCard('CARD_TARGET_MISMATCH');
     if(tf.contentArg){const pv=st.preview;if(!pv||typeof pv!=='object'||pv.text!==args[tf.contentArg])return badCard('CARD_BODY_MISMATCH');}
   }
+  if(st.preview_sha256!==undefined&&(typeof st.preview_sha256!=='string'||!HEX64.test(st.preview_sha256)))return badCard('CARD_UNVERIFIABLE');
   const bindSha=noBind?sha256(canon({no_broker_bind:true,target_id:targetId,preview_sha256:sha256(String(st.preview.text))})):st.bind_sha256;
-  return {kind:'card',nonce,expiresAtMs:expMs,expires_at:new Date(expMs).toISOString(),targetId,brokerBindSha256:bindSha};
+  return {kind:'card',nonce,expiresAtMs:expMs,expires_at:new Date(expMs).toISOString(),targetId,brokerBindSha256:bindSha,...(typeof st.preview_sha256==='string'?{preview_sha256:st.preview_sha256}:{})};
 }

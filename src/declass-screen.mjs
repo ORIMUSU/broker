@@ -10,20 +10,20 @@ import {DERIVE_V,MIN_PART_CHARS,WS_LIST,MARKER_LIST,segmentCount,parseCsv} from 
 export const SCOPE_V='immune-declass-scope-v1';
 export const MAX_LINES=40;
 const DIGITS=/\p{Nd}+/gu;
-/** redacted structure: one string per line; digit runs -> pinned number or ‹数字N›, other runs -> ‹N字› */
+/** redacted structure: one string per line; digit runs -> pinned number or redacted digit token, other runs -> length token */
 export function redact(text,pinned=[]){
   const pins=new Set(pinned.map(n=>String(n).normalize('NFKC')));
   const lines=String(text).split('\n');const out=[];
   for(const line of lines.slice(0,MAX_LINES)){
     let r='',last=0;
-    const other=(seg)=>{const n=[...seg].length;if(n)r+=`‹${n}字›`;};
-    for(const m of line.matchAll(DIGITS)){other(line.slice(last,m.index));const v=m[0].normalize('NFKC');r+=pins.has(v)?v:`‹数字${[...m[0]].length}›`;last=m.index+m[0].length;}
+    const other=(seg)=>{const n=[...seg].length;if(n)r+=`<${n}-char>`;};
+    for(const m of line.matchAll(DIGITS)){other(line.slice(last,m.index));const v=m[0].normalize('NFKC');r+=pins.has(v)?v:`<${[...m[0]].length}-digit>`;last=m.index+m[0].length;}
     other(line.slice(last));out.push(r);
   }
-  if(lines.length>MAX_LINES)out.push(`‹残り ${lines.length-MAX_LINES} 行›`);
+  if(lines.length>MAX_LINES)out.push(`<${lines.length-MAX_LINES} more lines>`);
   return out;
 }
-/** the digit runs the screen HIDES (shown as ‹数字N›): exactly redact()'s rule — Unicode \p{Nd} runs whose NFKC value
+/** the digit runs the screen HIDES (shown as redacted digit tokens): exactly redact()'s rule — Unicode \p{Nd} runs whose NFKC value
  *  is not pinned. Returns their lengths in code points. Used by the guard so that "hidden on the screen" has ONE definition. */
 export function hiddenDigitRuns(text,pinned=[]){
   const pins=new Set(pinned.map(n=>String(n).normalize('NFKC')));
@@ -35,12 +35,12 @@ export function pinnedPresent(text,pinned=[]){
   return pinned.map(String).filter(n=>found.has(n.normalize('NFKC')));
 }
 // --
-// A public-side write from a tainted/confidential session is shown VERBATIM on the approval screen (no ‹数字N›/‹N字›
+// A public-side write from a tainted/confidential session is shown VERBATIM on the approval screen (no redacted tokens
 // masking), and is refused at request time while its body holds ANY unpinned number. One definition for both.
 // Verbatim display: the descriptor carries the body AS WRITTEN (descriptor.body, exact string, nothing dropped); the signer
 // tool renders it, showing every character that does not print as itself as
 // ‹U+XXXX› (Cc except \n, Cf incl. bidi/zero-width/BOM, Zl, Zp, Cs, Co, Cn, Zs other than U+0020, ignorable fillers,
-// variation selectors, RTL letters/digits, overlay/enclosing or 3rd+ stacked marks); 2+ blank lines -> ‹空行×N›, 8+ spaces -> ‹空白×N›.
+// variation selectors, RTL letters/digits, overlay/enclosing or 3rd+ stacked marks); 2+ blank lines and 8+ spaces are collapsed to markers.
 // unpinned numbers, any form. Forms (reason detail): DIGITS = any \p{Nd} run after NFKC (ASCII, full-width, superscript,
 // circled, parenthesized, math, every script's decimal digits; 1–2-digit pieces of a split number count: no threshold);
 // NUMERIC_SYMBOL = \p{Nl}/\p{No} whose NFKC has no digit (Roman numerals, Aegean, …); KANJI = a kanji numeral not inside an
@@ -49,9 +49,9 @@ export function pinnedPresent(text,pinned=[]){
 export const KANJI_NUMERALS='〇零一二三四五六七八九十百千万萬億兆壱壹弐貳参參肆伍陸漆捌玖拾佰陌阡仟廿卅';
 const KANJI_RE=new RegExp(`[${KANJI_NUMERALS}]`,'gu');
 /** kanji false-positive bound: ONLY these fixed words (the numeral there is not a quantity) mask their numerals; nothing
- *  else does. A word carries no value (presence only). Ordinals/counters (一つ, 一度, 二部, 三月 …) stay numbers. */
+ *  else does. A word carries no value (presence only). Ordinals/counters stay numbers. */
 export const KANJI_WORDS=Object.freeze(['一般','一部','一緒','一覧','一方','一致','一括','一連','一環','一貫','一応','一層','一体','一切','一旦','一斉','一定','一時','一律','一新','一同','同一','統一','唯一','均一','単一','画一','万一','十分','四半期']);
-/** multiplier written right after an ALLOWED (pinned) digit token, e.g. 「13147 千円」: one of these, at most one space between */
+/** CJK multiplier written right after an ALLOWED (pinned) digit token: one of these, at most one space between */
 const MULT_AFTER_PIN=/^[ \u3000]?(?:百万|千万|[十百千万億兆])/u;
 const NUMBER_WORD=/\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion)\b/giu;
 export function unpinnedNumbers(text,pinned=[]){
@@ -70,7 +70,7 @@ export function unpinnedNumbers(text,pinned=[]){
 }
 /** canonical scope (no raw content: the text enters only through the guard's keyed hash) */
 export function scopeOf({textKey,text,handoffTo,destinations,taskSha,writes=[],dopts,parts,newNumbers,tableRelease=false}){
-  // the write scope (targets under 作業/公開/, one write each, body = the bound text) is part of the digest
+  // the write scope (targets under public work dir, one write each, body = the bound text) is part of the digest
   return {v:SCOPE_V,text_key:textKey,chars:[...String(text)].length,bytes:Buffer.byteLength(String(text)),handoff_to:handoffTo,
     destinations:[...destinations].sort(),files:[],task:taskSha??null,writes:[...writes].sort(),
     // the new numbers listed on the screen (each occurrence, as written, with its value) are part of the scope
@@ -91,7 +91,7 @@ function extraDerive(text,dopts,parts){
 export const scopeDigest=(scope)=>sha256(Buffer.from(canon(scope),'utf8'));
 /** the descriptor that replaces preview.text on the declassify approval screen */
 /** the screen renders a new number's ASCII value only when the agent wrote it in ASCII
- *  digits (with ASCII separators); a number written in another form (kanji, 大字, full-width, other scripts, words) is listed as
+ *  digits (with ASCII separators); a number written in another form (kanji, daiji, full-width, other scripts, words) is listed as
  *  written and its value is null on the screen (the scope / digest keep the value; decisions are unchanged) */
 export const asciiForm=(shown)=>/^[0-9](?:[0-9,.' ]*[0-9])?$/.test(String(shown));
 // notation variants (screen only; no decision, budget, assembly or content check reads this): which listed new numbers

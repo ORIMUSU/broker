@@ -18,6 +18,7 @@
 import {lstatSync,openSync,fstatSync,readSync,closeSync,constants} from 'node:fs';
 import {isAbsolute,dirname,normalize} from 'node:path';
 import {parseStrict} from './strict-json.mjs';
+import {socketPathMax} from '../platform.mjs';
 import {KNOWN_GATED_TOOLS} from './tool-table.mjs';
 
 export const CONFIG_MAX_BYTES=65536;
@@ -33,7 +34,7 @@ const E=CONFIG_CODES;
 export class ConfigError extends Error{constructor(code,field,detail){super(code);this.code=code;if(field!==undefined)this.field=field;if(typeof detail==='string')this.detail=detail;}}
 const fail=(code,field)=>{throw new ConfigError(code,field);};
 
-const TOP_KEYS=['version','expose','tool_table_pin','guard_host_uids','guard_uid_enabled','block_store_path','nonce_store_path','owner_clear','lock_path','guard_wiring','approval_receiver','profile'];
+const TOP_KEYS=['version','expose','tool_table_pin','guard_host_uids','guard_uid_enabled','block_store_path','nonce_store_path','owner_clear','lock_path','guard_wiring','approval_receiver','profile','actuator_manifest'];
 const TOP_REQUIRED=['version','expose','tool_table_pin','guard_host_uids','block_store_path','nonce_store_path','owner_clear','lock_path'];
 // the signer paths live under owner_clear only (no second signers path). No testSigners key in the production config.
 const OC_KEYS=['namespace','principal','allowed_signers','profile','krl'];
@@ -148,7 +149,10 @@ function validateFields(c){
   if(typeof c.version!=='number')fail(E.BAD_TYPE,'version');
   if(c.version!==1)fail(E.BAD_VALUE,'version');
   if(!Array.isArray(c.expose)||c.expose.some((x)=>typeof x!=='string'))fail(E.BAD_TYPE,'expose');
-  if(c.expose.length===0||new Set(c.expose).size!==c.expose.length||c.expose.some((x)=>!EXPOSE_ALLOWED.includes(x)))fail(E.BAD_VALUE,'expose');
+  const hasManifest=Object.hasOwn(c,'actuator_manifest');
+  if(hasManifest){if(typeof c.actuator_manifest!=='string')fail(E.BAD_TYPE,'actuator_manifest');splitAbs(c.actuator_manifest,'actuator_manifest');}
+  const exposeOk=(x)=>EXPOSE_ALLOWED.includes(x)||(hasManifest&&/^[a-z][a-z0-9_]{0,39}$/.test(x)&&x!=='guard_status');
+  if(c.expose.length===0||new Set(c.expose).size!==c.expose.length||c.expose.some((x)=>!exposeOk(x)))fail(E.BAD_VALUE,'expose');
   if(typeof c.tool_table_pin!=='string')fail(E.BAD_TYPE,'tool_table_pin');
   if(!PIN_RE.test(c.tool_table_pin))fail(E.BAD_VALUE,'tool_table_pin');
   if(!Array.isArray(c.guard_host_uids)||c.guard_host_uids.some((x)=>typeof x!=='number'))fail(E.BAD_TYPE,'guard_host_uids');
@@ -163,7 +167,7 @@ function validateFields(c){
     if(typeof ar.socket_path!=='string')fail(E.MISSING_FIELD,'approval_receiver.socket_path');
     splitAbs(ar.socket_path,'approval_receiver.socket_path');
     // a Unix socket path must fit sockaddr_un.sun_path (107 bytes plus the NUL on Linux): refused here, with its length, before anything starts
-    {const n=Buffer.byteLength(ar.socket_path);if(n>107)throw new ConfigError(E.BAD_VALUE,'approval_receiver.socket_path','approval_receiver.socket_path is too long: '+n+' bytes (the Unix-socket limit is 107 bytes); use a shorter path');}}
+    {const sm=socketPathMax(),n=Buffer.byteLength(ar.socket_path);if(n>sm)throw new ConfigError(E.BAD_VALUE,'approval_receiver.socket_path','approval_receiver.socket_path is too long: '+n+' bytes (the Unix-socket limit is '+sm+' bytes); use a shorter path');}}
   const oc=c.owner_clear;
   if(!isPlainObj(oc))fail(E.BAD_TYPE,'owner_clear');
   for(const k of Object.keys(oc))if(!OC_KEYS.includes(k))fail(E.UNKNOWN_KEY,'owner_clear.'+k);
@@ -209,6 +213,7 @@ export function loadConfigCore(configPath,env){
   if(Object.hasOwn(c,'approval_receiver'))out.approval_receiver=Object.freeze({socket_path:c.approval_receiver.socket_path,...(c.approval_receiver.journal_path?{journal_path:c.approval_receiver.journal_path}:{})});
   if(Object.hasOwn(c,'guard_wiring'))out.guard_wiring=JSON.parse(JSON.stringify(c.guard_wiring));
   if(Object.hasOwn(c,'profile'))out.profile=c.profile;   // a copy; guard-wiring.mjs freezes its own
+  if(Object.hasOwn(c,'actuator_manifest'))out.actuator_manifest=c.actuator_manifest;
   return Object.freeze(out);
 }
 /** Never throws. On any failure (including an unexpected error) -> rc 2 and ONE code line for stderr. env undefined = production. */

@@ -13,11 +13,12 @@ import {join,resolve,dirname,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomBytes,createHash} from 'node:crypto';
 import {checkMkdirTarget,safeMkdirSync,nearestExistingAncestor} from '../safe-mkdir.mjs';
+import {socketPathMax,helperSpec,formatCcFailure,checkSupportedOs,checkProfilePlatform,isSupportedPlatform,checkWslDrvFs,checkPosixModeEnforced} from '../platform.mjs';
 export const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..','..');
 const PKG=JSON.parse(readFileSync(join(ROOT,'package.json'),'utf8'));
 export const VERSION=PKG.version;
 const sha=(b)=>createHash('sha256').update(b).digest('hex');
-const SOCK_MAX=107;
+const SOCK_MAX=socketPathMax();
 const AGENT='agent:local';
 const MAIN='refs/heads/main';
 const TOOLS=['git_push_commits'];
@@ -50,7 +51,7 @@ function dir(p,mode=0o700){
 function defaultDir(){const st=process.env.XDG_STATE_HOME&&isAbsolute(process.env.XDG_STATE_HOME)?process.env.XDG_STATE_HOME:process.env.HOME?join(process.env.HOME,'.local','state'):null;
   if(!st)fail('GUARD_DIR_REQUIRED','pass --dir /abs/path/for/the/workspace');return join(st,'immune-guard');}
 function sharedTemp(p){let r=p;for(let d=p;;d=dirname(d)){if(existsSync(d)){try{r=join(realpathSync(d),p.slice(d.length));}catch{}break;}if(d===dirname(d))break;}
-  return ['/tmp','/var/tmp','/dev/shm'].some((t)=>r===t||r.startsWith(t+'/'));}
+  return ['/tmp','/var/tmp','/dev/shm','/private/tmp','/private/var/tmp'].some((t)=>r===t||r.startsWith(t+'/'));}
 function wsDir(v){const raw=v.dir??defaultDir();const d=resolve(raw);if(sharedTemp(d))fail('GUARD_DIR_SHARED_TEMP','choose a private directory, not under /tmp, /var/tmp or /dev/shm');
   try{checkMkdirTarget(raw);}catch(e){fail(e.code==='PATH_PSEUDO_FS'?'GUARD_DIR_PSEUDO_FS':'GUARD_DIR_BAD',e.code==='PATH_PSEUDO_FS'?'choose a normal directory, not under /proc or /sys (for example under $HOME)':e.code==='PATH_AMBIGUOUS'?'pass --dir without ".." after a symbolic link (use the real path of the directory)':'pass --dir with a valid absolute path');}
   return d;}
@@ -66,15 +67,19 @@ export function readWorkspace(d){const f=join(d,'guard.json');if(!existsSync(f))
   if(!w||w.format!=='immune-guard-workspace-v1')fail('GUARD_WORKSPACE_BAD','run guard init in a new directory');return w;}
 export function paths(d){return {d,owner:join(d,'owner'),broker:join(d,'broker'),run:join(d,'run'),bin:join(d,'bin'),charter:join(d,'charter'),mcp:join(d,'mcp'),client:join(d,'client'),
   sandbox:join(d,'sandbox'),tryRun:join(d,'try-run'),sock:join(d,'run','broker.sock'),ready:join(d,'run','broker.ready'),pid:join(d,'run','broker.pid'),log:join(d,'run','broker.log')};}
-function buildHelpers(P){const out={so:join(P.bin,'libset-nondumpable.so'),pc:join(P.bin,'broker-peercred')};
-  for(const [o,args,src] of [[out.so,['-shared','-fPIC'],'set-nondumpable.c'],[out.pc,['-O2'],'broker-peercred.c']]){
+function buildHelpers(P){const spec=helperSpec(P.bin);const out={so:spec.libPath,pc:spec.pcPath};
+  for(const [o,args,src] of [[out.so,spec.libFlags,'set-nondumpable.c'],[out.pc,spec.pcFlags,'broker-peercred.c']]){
     const r=spawnSync('cc',[...args,'-o',o,join(ROOT,'src',src)],{encoding:'utf8',env:{...process.env,TMPDIR:P.bin}});
-    if(r.error||r.status!==0)fail('GUARD_CC_FAILED','install gcc or clang (cc --version must work), then run guard init again');chmodSync(o,0o755);}
+    if(r.error||r.status!==0)fail('GUARD_CC_FAILED',formatCcFailure({src,args,outPath:o,result:r}));chmodSync(o,0o755);}
   return out;}
 
 // ---------------------------------------------------------------- init
 export function init(v){
-  const d=wsDir(v);const profile=v.profile??'light';if(profile!=='light'&&profile!=='strict')fail('GUARD_USAGE','--profile must be light or strict');
+  {const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}
+  const d=wsDir(v);
+  {const wsl=checkWslDrvFs(d);if(!wsl.ok)fail(wsl.code,wsl.next);}
+  const profile=v.profile??'light';if(profile!=='light'&&profile!=='strict')fail('GUARD_USAGE','--profile must be light or strict');
+  {const pp=checkProfilePlatform(profile);if(!pp.ok)fail(pp.code,pp.next);}
   const client=v.client??'generic';if(!['claude','cursor','generic'].includes(client))fail('GUARD_USAGE','--client must be claude, cursor or generic');
   if(profile==='strict'&&!(typeof v['broker-user']==='string'&&/^[a-z_][a-z0-9_-]{0,31}$/.test(v['broker-user'])))fail('GUARD_USAGE','the strict profile needs --broker-user <name> (the OS user the Broker will run as)');
   // the agent user (optional): the OS user the agent and the MCP shell run as. The owner must never run guard init as that user.
@@ -84,7 +89,7 @@ export function init(v){
     const a=spawnSync('/usr/bin/id',['-u','--',agentUser],{encoding:'utf8'});const au=a.status===0&&/^[0-9]+$/.test(String(a.stdout).trim())?Number(String(a.stdout).trim()):null;
     if(au!==null&&au===process.getuid())fail('GUARD_RUNNING_AS_AGENT','guard init --profile strict is running as the agent user '+agentUser+' (uid '+au+'); nothing was created. Run it as the owner, not as the user the agent runs as');}
   if(existsSync(d)&&readdirSync(d).length)fail('GUARD_DIR_NOT_EMPTY','pass --dir with a new or empty directory (guard doctor --dir '+d+' checks an existing workspace)');
-  const P=paths(d);if(Buffer.byteLength(P.sock)>SOCK_MAX)fail('GUARD_DIR_TOO_LONG','the Broker socket path would exceed 107 bytes; pass a shorter --dir');
+  const P=paths(d);if(Buffer.byteLength(P.sock)>SOCK_MAX)fail('GUARD_DIR_TOO_LONG','the Broker socket path would exceed '+SOCK_MAX+' bytes on '+process.platform+'; pass a shorter --dir');
   for(const [what,ok] of [['ssh-keygen',existsSync('/usr/bin/ssh-keygen')],['git',existsSync('/usr/bin/git')]])if(!ok)fail('GUARD_PREREQ_MISSING',what+' is required (install it, then run guard init again)');
   const existed=existsSync(d);
   {const a=nearestExistingAncestor(d);try{accessSync(a,FS.W_OK|FS.X_OK);}catch{fail('GUARD_DIR_NOT_WRITABLE',a+' is not writable by this user, so '+d+' cannot be created there; pass --dir under a directory you can write (for example under $HOME)');}}
@@ -99,7 +104,9 @@ export function init(v){
   finally{TRUST=null;}
 }
 function initSteps(v,d,P,profile,client){
-  dir(d);for(const p of [P.owner,P.broker,P.run,P.bin,P.charter,P.mcp,P.client,P.sandbox,join(P.broker,'sig'),join(P.broker,'actuator-config'),join(P.mcp,'state'),join(P.mcp,'sig')])dir(p);
+  dir(d);
+  {const pm=checkPosixModeEnforced(d,lstatSync(d).mode);if(!pm.ok)fail(pm.code,pm.next);}
+  for(const p of [P.owner,P.broker,P.run,P.bin,P.charter,P.mcp,P.client,P.sandbox,join(P.broker,'sig'),join(P.broker,'actuator-config'),join(P.mcp,'state'),join(P.mcp,'sig')])dir(p);
   // owner key: the given one (its .pub must exist), or a new ed25519 key in owner/ (no passphrase: fine for practice, see the notice)
   let key,generated=false;
   if(v['owner-key']!==undefined){key=resolve(v['owner-key']);if(!existsSync(key)||!existsSync(key+'.pub'))fail('GUARD_OWNER_KEY_BAD','--owner-key must name a private key file with its .pub next to it');}
@@ -109,8 +116,8 @@ function initSteps(v,d,P,profile,client){
   put(join(P.owner,'allowed_signers'),'test-approver@orimusu namespaces="immune-guard-test-v1",valid-after="'+day(-1)+'",valid-before="'+day(366)+'" '+kt+' '+blob+'\n',0o644);
   // the charter signer list (task namespace), used by guard doctor to check the charter signature
   put(join(P.owner,'charter_signers'),'owner@guard.local namespaces="immune-guard-task-v1" '+kt+' '+blob+'\n',0o644);
-  // the grant signer list (grant namespace only): guard grant issue signs with the owner key, the Broker checks it against this file
-  put(join(P.owner,'grant_signers'),'owner@guard.local namespaces="immune-guard-grant-v1" '+kt+' '+blob+'\n',0o644);
+  // the grant signer list (grant v1 and v2 namespaces only): guard grant issue signs with the owner key, the Broker checks it against this file
+  put(join(P.owner,'grant_signers'),'owner@guard.local namespaces="immune-guard-grant-v1,immune-guard-grant-v2" '+kt+' '+blob+'\n',0o644);
   if(sshKeygen(['-q','-k','-f',join(P.owner,'krl')]).status!==0)fail('GUARD_KEYGEN_FAILED','check that ssh-keygen works');chmodSync(join(P.owner,'krl'),0o644);
   // the MCP shell's owner-clear signer profile (a random principal of the required form); light: the files live here, owned by this user
   const principal='owner-'+randomBytes(16).toString('hex')+'@deploy.invalid';
@@ -157,8 +164,8 @@ function initSteps(v,d,P,profile,client){
   say('  client snippet    '+join(P.client,snippet.file)+'  ('+client+'; nothing outside the workspace was changed)');
   say('  practice repo     '+bare);
   say('');say(profile==='light'?LAYER1_NOTICE:strictSteps(w,P));say('');
-  say('Next: guard try --dir '+d+'   (then: guard doctor --dir '+d+')');
-  say('MCP client: start the Broker with  guard up --dir '+d+'  and add '+join(P.client,snippet.file)+' to your client'+(profile==='light'?'':' (after the strict-profile steps above)')+'.');
+  say('Next: node bin/guard.mjs try --dir '+d+'   (then: node bin/guard.mjs doctor --dir '+d+')');
+  say('MCP client: start the Broker with  node bin/guard.mjs up --dir '+d+'  and add '+join(P.client,snippet.file)+' to your client'+(profile==='light'?'':' (after the strict-profile steps above)')+'.');
   return 0;
 }
 function delegationShaOf(d){return sha(Buffer.from(canonJson(d)));}
@@ -178,10 +185,12 @@ function mcpConfig(P,profile,delSha,principal){const light=profile==='light';ret
       labels:join(ROOT,'config','labels.default.json')}}};}
 let pinOf=()=>null,legacyPinOf=()=>null,s4PinOf=()=>null,loadMcpConfig=()=>({ok:false,code:'NOT_LOADED'});
 export async function loadPins(){const t=await import('../mcp/tool-table.mjs');const g=await import('../mcp/guard-wiring.mjs');const cf=await import('../mcp/config.mjs');loadMcpConfig=(p)=>cf.loadConfigForStartup(p);
-  pinOf=(e)=>t.computeListSha256(e);legacyPinOf=(e)=>{try{return t.legacyListSha256(e);}catch{return null;}};s4PinOf=()=>{try{return g.s4SrcPin(ROOT,{rootUid:0});}catch{try{return g.s4SrcPin(ROOT,{rootUid:process.getuid()});}catch{return '0'.repeat(64);}}};}
+  pinOf=(e,eg)=>t.computeListSha256(e,eg);legacyPinOf=(e)=>{try{return t.legacyListSha256(e);}catch{return null;}};s4PinOf=()=>{try{return g.s4SrcPin(ROOT,{rootUid:0});}catch{try{return g.s4SrcPin(ROOT,{rootUid:process.getuid()});}catch{return '0'.repeat(64);}}};}
+// The client config names the absolute path of the Node binary that ran guard init (process.execPath), not the bare name "node":
+// macOS GUI apps (Cursor.app, Claude Desktop) and Claude Code started from them do not inherit a shell PATH with Homebrew / nvm / fnm / volta.
 function clientSnippet(client,P){const args=[join(ROOT,'bin','guard-mcp.mjs'),join(P.mcp,'guard-mcp.json')];
-  if(client==='claude')return {file:'claude-code.txt',text:'# Claude Code: run this once in your project directory\nclaude mcp add immune-guard -- node '+args.map((a)=>JSON.stringify(a)).join(' ')+'\n'};
-  const j=JSON.stringify({mcpServers:{'immune-guard':{command:'node',args}}},null,2)+'\n';
+  if(client==='claude')return {file:'claude-code.txt',text:'# Claude Code: run this once in your project directory\nclaude mcp add orimusu-broker -- '+JSON.stringify(process.execPath)+' '+args.map((a)=>JSON.stringify(a)).join(' ')+'\n'};
+  const j=JSON.stringify({mcpServers:{'orimusu-broker':{command:process.execPath,args}}},null,2)+'\n';
   return client==='cursor'?{file:'cursor-mcp.json',text:j}:{file:'mcp-client.json',text:j};}
 function strictSteps(w,P){const u=w.broker_user;return ['Strict profile: the Broker must run as its own OS user ('+u+'). guard init does not run anything as root.',
   'Review and run these steps yourself as root (they are printed, not executed):',
@@ -210,6 +219,9 @@ export function isolationProbes(){
     podman:{path:pm,works:null,detail:pm?'installed (not run by guard doctor)':'not installed'}};
   out.no_network_sandbox=!!(out.bwrap.works||out.unshare.works);return out;}
 function isolationRows(add,probe){
+  if(process.platform==='darwin'){
+    add('INFO','isolation (macOS)','Linux namespace sandboxes (bwrap / unshare) and --profile strict OS-user isolation are Linux-only; macOS supports --profile light for local evaluation/development');
+    return;}
   const b=probe.bwrap,u=probe.unshare,p=probe.podman;
   add(b.works?'PASS':'WARN','isolation: bwrap',b.path?(b.works?b.path+' runs a process in new namespaces without root (no network inside)':b.path+' present but the probe failed: '+b.detail):'not installed',
     b.works?'':b.path?'unprivileged user namespaces look restricted on this host; ask the host owner, or use separate OS users (--broker-user)':'install bubblewrap from your distribution (as the host owner), or use separate OS users (--broker-user)');
@@ -220,9 +232,10 @@ function isolationRows(add,probe){
     probe.no_network_sandbox?'':'guard init --profile strict --broker-user <name>');}
 
 // ---------------------------------------------------------------- doctor
-export function doctor(v){const d=wsDir(v);const rows=[];const add=(st,name,msg,next)=>rows.push({st,name,msg,next});
+export async function doctor(v){{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}const d=wsDir(v);const rows=[];const add=(st,name,msg,next)=>rows.push({st,name,msg,next});
+  {const wsl=checkWslDrvFs(d);if(!wsl.ok)add('FAIL','WSL2 filesystem',d+' is on Windows-mounted DrvFs (/mnt/<drive>/), which does not reliably enforce POSIX 0600/0700',wsl.next);}
   const [a,b]=process.versions.node.split('.').map(Number);add(a>22||(a===22&&b>=15)?'PASS':'FAIL','node',process.version+' (>= 22.15 needed)','install Node 22.15 or newer');
-  add(process.platform==='linux'?'PASS':'FAIL','platform',process.platform,'the Broker needs Linux');
+  add(isSupportedPlatform()?'PASS':'FAIL','platform',process.platform==='darwin'?'darwin (light profile supported for local evaluation; strict OS-user isolation requires Linux)':process.platform,'ORIMUSU Broker supports Linux (light and strict) and macOS (light only)');
   add(existsSync('/usr/bin/ssh-keygen')?'PASS':'FAIL','ssh-keygen','/usr/bin/ssh-keygen','install the OpenSSH client tools');
   add(existsSync('/usr/bin/git')?'PASS':'FAIL','git','/usr/bin/git','install git');
   const probe=isolationProbes();isolationRows(add,probe);v.__probe=probe;
@@ -242,8 +255,11 @@ export function doctor(v){const d=wsDir(v);const rows=[];const add=(st,name,msg,
      const s=JSON.parse(t.toString('utf8')).structured;expOk=Date.parse(s['charter.expires_at'])>Date.now()&&s['charter.broker_socket']===P.sock&&s['charter.profile']===w.profile;}catch{}}
    add(ok&&bound&&expOk?'PASS':'FAIL','charter',ok?(bound?(expOk?'signed by the owner key, bound to this workspace':'expired or bound elsewhere'):'task file differs from the signed manifest'):'signature does not verify','sign it again: node tools/guard-charter.mjs sign --dir '+P.charter+' --key <owner key>');}
   // pins
-  try{const c=JSON.parse(readFileSync(join(P.mcp,'guard-mcp.json'),'utf8'));const want=pinOf(c.expose);add(c.tool_table_pin===want?'PASS':'FAIL','tool table pin',c.tool_table_pin===want?'matches the exposed tools':c.tool_table_pin===legacyPinOf(c.expose)?'made by an earlier version (names and input schemas only)':'differs',
-      c.tool_table_pin!==want&&c.tool_table_pin===legacyPinOf(c.expose)?'replace tool_table_pin in '+join(P.mcp,'guard-mcp.json')+' with the output of  node tools/mcp-pin.mjs tool-list '+(Array.isArray(c.expose)?c.expose.join(' '):'<expose names>'):'run guard init in a new directory');
+  try{const c=JSON.parse(readFileSync(join(P.mcp,'guard-mcp.json'),'utf8'));
+    let extraGated;
+    if(typeof c.actuator_manifest==='string'&&c.actuator_manifest){const {loadMcpManifestTools}=await import('../mcp/manifest-tools.mjs');extraGated=(await loadMcpManifestTools(c.actuator_manifest)).extraGated;}
+    const want=pinOf(c.expose,extraGated);add(c.tool_table_pin===want?'PASS':'FAIL','tool table pin',c.tool_table_pin===want?'matches the exposed tools':(!extraGated&&c.tool_table_pin===legacyPinOf(c.expose))?'made by an earlier version (names and input schemas only)':'differs',
+      c.tool_table_pin!==want&&!extraGated&&c.tool_table_pin===legacyPinOf(c.expose)?'replace tool_table_pin in '+join(P.mcp,'guard-mcp.json')+' with the output of  node tools/mcp-pin.mjs tool-list '+(Array.isArray(c.expose)?c.expose.join(' '):'<expose names>'):'run guard init in a new directory');
     const s4=s4PinOf();add(c.guard_wiring&&c.guard_wiring.s4_src_sha256===s4?'PASS':'WARN','install pin',c.guard_wiring&&c.guard_wiring.s4_src_sha256===s4?'matches this install':'this install changed since guard init','run guard init again after an upgrade');}
   catch{add('FAIL','MCP shell config','unreadable','run guard init in a new directory');}
   add(existsSync(w.helpers?.so??'')&&existsSync(w.helpers?.pc??'')?'PASS':'FAIL','Broker helpers','built','run guard init again (needs cc)');
@@ -270,7 +286,7 @@ function report(rows,w,v){
   const f=rows.filter((r)=>r.st==='FAIL').length,wn=rows.filter((r)=>r.st==='WARN').length;say('');say('result: '+(f?'FAIL':'OK')+' ('+f+' fail, '+wn+' warn)');return f?1:0;}
 
 // ---------------------------------------------------------------- try
-export async function tryRun(v){const d=wsDir(v);const w=readWorkspace(d);const P=paths(d);const T0=Date.now();
+export async function tryRun(v){{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}const d=wsDir(v);const w=readWorkspace(d);const P=paths(d);const T0=Date.now();
   const step=(n,m)=>say('['+((Date.now()-T0)/1000).toFixed(1)+'s] '+n+' '+m);
   const [{createActuatorEngine},A,{loadEvidenceKey},{createSshVerifier},{buildStatement},{declaredBind,bindSha256},{delegationSha}]=await Promise.all([
     import('../actuate.mjs'),import('../actuators/git-push-commits.mjs'),import('../evidence-key.mjs'),import('../sshsig.mjs'),import('../approval.mjs'),import('../actuate-approval.mjs'),import('../delegation.mjs')]);
@@ -332,9 +348,15 @@ function askYes(q){return new Promise((res)=>{process.stdout.write(q);process.st
 function readPid(P){if(!existsSync(P.pid))return null;const pid=Number(readFileSync(P.pid,'utf8').trim());if(!Number.isInteger(pid)||pid<2)return null;
   // the Broker makes itself non-dumpable, so /proc/<pid>/cwd is not readable; its command line (world-readable) must name this
   // workspace's socket, so a recycled pid of another program is never signalled
-  try{const a=readFileSync('/proc/'+pid+'/cmdline','utf8').split('\0');if(!a.some((x)=>x.endsWith('/tools/guard-broker.mjs'))||a[a.indexOf('--socket')+1]!==P.sock)return null;}catch{return null;}
+  if(process.platform==='darwin'){
+    try{const r=spawnSync('/bin/ps',['-p',String(pid),'-o','args='],{encoding:'utf8',env:{PATH:'/usr/bin:/bin',LC_ALL:'C'}});
+      if(r.status!==0)return null;const cmd=String(r.stdout||'').trim();
+      if(!cmd.includes('/tools/guard-broker.mjs')||!cmd.includes('--socket '+P.sock))return null;}catch{return null;}
+  }else{
+    try{const a=readFileSync('/proc/'+pid+'/cmdline','utf8').split('\0');if(!a.some((x)=>x.endsWith('/tools/guard-broker.mjs'))||a[a.indexOf('--socket')+1]!==P.sock)return null;}catch{return null;}
+  }
   return alive(pid)?pid:null;}
-export async function up(v){const d=wsDir(v);const w=readWorkspace(d);const P=paths(d);
+export async function up(v){{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}const d=wsDir(v);const w=readWorkspace(d);const P=paths(d);
   if(readPid(P))fail('GUARD_ALREADY_UP','the Broker is already running (guard down --dir '+d+' stops it)');
   rmSync(P.ready,{force:true});
   if(w.profile==='light'){process.stderr.write('GUARD_WARNING: light profile (one OS user): the Broker runs as this OS user; an agent with a shell as this same OS user can read the credential files, edit the Guard\'s own files and sign with a passphrase-less local owner key, so credentials are not isolated from it. Use the strict profile (a separate OS user) before adding production credentials.\n');say(LAYER1_NOTICE);}
@@ -346,13 +368,18 @@ export async function up(v){const d=wsDir(v);const w=readWorkspace(d);const P=pa
     fail('GUARD_BROKER_START_FAILED','see '+P.log+' for the Broker code');}await new Promise((r)=>setTimeout(r,25));}
   put(P.pid,String(child.pid)+'\n',0o600);
   say('Broker running: pid '+child.pid+', socket '+P.sock+' (stop with: guard down --dir '+d+')');return 0;}
-export async function down(v){const d=wsDir(v);readWorkspace(d);const P=paths(d);const pid=readPid(P);
+export async function down(v){{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}const d=wsDir(v);readWorkspace(d);const P=paths(d);const pid=readPid(P);
   if(!pid){rmSync(P.pid,{force:true});say('Broker not running (nothing to stop)');return 0;}
   process.kill(pid,'SIGTERM');const t=Date.now();
   while(Date.now()-t<5000){if(!alive(pid))break;await new Promise((r)=>setTimeout(r,25));}
   if(alive(pid)){process.kill(pid,'SIGKILL');const t2=Date.now();while(alive(pid)&&Date.now()-t2<2000)await new Promise((r)=>setTimeout(r,25));}
   rmSync(P.pid,{force:true});rmSync(P.ready,{force:true});rmSync(P.sock,{force:true});say('Broker stopped (pid '+pid+')');return 0;}
-function alive(pid){try{const s=readFileSync('/proc/'+pid+'/stat','utf8');return s.slice(s.lastIndexOf(')')+2,s.lastIndexOf(')')+3)!=='Z';}catch{return false;}}
+function alive(pid){
+  if(process.platform==='darwin'){
+    try{const r=spawnSync('/bin/ps',['-p',String(pid),'-o','stat='],{encoding:'utf8',env:{PATH:'/usr/bin:/bin',LC_ALL:'C'}});
+      const st=r.status===0?String(r.stdout||'').trim():'';return st.length>0&&!st.startsWith('Z');}catch{return false;}
+  }
+  try{const s=readFileSync('/proc/'+pid+'/stat','utf8');return s.slice(s.lastIndexOf(')')+2,s.lastIndexOf(')')+3)!=='Z';}catch{return false;}}
 
 // ---------------------------------------------------------------- anchor
 export function anchor(rest,v){const args=[...rest];
@@ -361,7 +388,7 @@ export function anchor(rest,v){const args=[...rest];
   const r=spawnSync(process.execPath,[join(ROOT,'tools','guard-anchor.mjs'),...args],{stdio:'inherit'});return r.status??1;}
 
 // ---------------------------------------------------------------- main
-export const HELP='guard '+'<command> [options]  (IMMUNE Guard '+VERSION+')\n\n'+
+export const HELP='guard '+'<command> [options]  (ORIMUSU Broker '+VERSION+')\n\n'+
 '  guard init   [--dir DIR] [--profile light|strict] [--broker-user NAME] [--agent-user NAME] [--client claude|cursor|generic] [--owner-key FILE]\n'+
 '               create a ready-to-run workspace (default DIR: $XDG_STATE_HOME/immune-guard or ~/.local/state/immune-guard)\n'+
 '  guard doctor [--dir DIR] [--json]     offline self-check: PASS / WARN / FAIL, with one next step each\n'+
@@ -373,9 +400,16 @@ export const HELP='guard '+'<command> [options]  (IMMUNE Guard '+VERSION+')\n\n'
 '  guard up     [--dir DIR]              start the Broker for this workspace (pid kept in DIR/run)\n'+
 '  guard down   [--dir DIR]              stop the Broker that guard up started\n'+
 '  guard anchor verify [--dir DIR | --journal FILE --key FILE] [--json]   check a journal and its anchors\n'+
+'  guard add --list | <op> --dir DIR [--target PATTERN] [--key FILE] [--expires-days N] [--json]\n'+
+'               enable a built-in operation in a workspace (delegation, guard-mcp.json pin, and re-signed charter; no manual JSON edits)\n'+
+'  guard approve [--dir DIR] [--key FILE] [--socket PATH]\n'+
+'               unified interactive approval watch for guard-mcp and guard mcp serve (y approve / n reject / s show / q quit; requires a TTY)\n'+
+'  guard approve --web [--dir DIR] [--key FILE] [--socket PATH] [--port PORT] [--open] [--no-native-notify]\n'+
+'               local loopback Web approval UI (127.0.0.1, ephemeral or fixed --port, optional --open browser launch, OS notifications unless --no-native-notify)\n'+
 '  guard approve [--dir DIR] --list | <card-id> | --batch ID,ID,... | --deny <card-id> | --interactive\n'+
 '               the Broker\'s owner cards: approve one, approve up to 10 of one kind with one signature, refuse, or go through them one by one\n'+
-'  guard grant issue --op KIND --target PATTERN --uses N [--ttl 2h] [--per-window SECONDS:MAX] [--max-bytes N] [--dir DIR]\n'+
+'  guard grant issue --op KIND --target PATTERN --uses N [--ttl 2h] [--per-window SECONDS:MAX] [--max-bytes N]\n'+
+'               [--budget-metric M --budget-unit U --max-total N --max-per-op N [--budget-window SECONDS:MAX_AMOUNT] [--allow-high-risk]] [--dir DIR]\n'+
 '               one owner signature for N runs of one operation kind on matching targets until the expiry (never for authority-widening\n'+
 '               kinds or protected refs; --json prints the new grant_id for a script);  guard grant list [--json]  |  guard grant revoke <grant-id>\n'+
 '  guard journal policy [--dir DIR] [--json]   the policy changes the Broker journaled (delegations file, settings at start, grants), chain-checked\n'+
@@ -393,7 +427,7 @@ export const HELP='guard '+'<command> [options]  (IMMUNE Guard '+VERSION+')\n\n'
 '  guard mcp memory-ledger [--dir DIR] [--server NAME] [--run ID] [--flagged] [--json]   the memory write ledger of "memory" servers,\n'+
 '               chain-checked (flags: grant_id-shaped values, credentials refused, notice spoofing); read only (docs/MEMORY-OPS.md)\n'+
 '  guard --help | --version\n\n'+
-'First run:  guard init --dir ~/guard-ws  &&  guard try --dir ~/guard-ws  &&  guard doctor --dir ~/guard-ws\n'+
+'First run:  node bin/guard.mjs init --dir ~/guard-ws  &&  node bin/guard.mjs try --dir ~/guard-ws  &&  node bin/guard.mjs doctor --dir ~/guard-ws\n'+
 'No sudo and no network. The light profile is one OS user; see "guard init" output for what that does and does not protect.\n';
 export async function main(argv){
   const {parseArgs}=await import('node:util');
@@ -401,18 +435,21 @@ export async function main(argv){
   if(argv[0]==='--version'||argv[0]==='-v'){say('guard '+VERSION);return 0;}
   const cmd=argv[0];const rest=argv.slice(1);
   // "guard <command> --help" prints the command list (rc 0) for every command, before any option is checked or a workspace is needed
-  if(rest.some((a)=>a==='--help'||a==='-h')&&['init','doctor','try','up','down','anchor','approve','grant','harden','mcp','pin','journal'].includes(cmd)){say(HELP);return 0;}
-  try{await loadCanon();await loadPins();
+  if(rest.some((a)=>a==='--help'||a==='-h')&&['init','doctor','try','up','down','anchor','add','approve','grant','harden','mcp','pin','journal'].includes(cmd)){say(HELP);return 0;}
+  try{{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}await loadCanon();await loadPins();
     if(cmd==='mcp'||(cmd==='pin'&&rest[0]==='mcp')){const m=await import('./guard-mcp-cli.mjs');const sub=cmd==='pin'?'pin':rest[0];
       return await m.main(sub,rest.slice(1),{E:fail,wsDir,ROOT});}
+    if(cmd==='add'){const m=await import('./guard-add-cli.mjs');
+      let p;try{p=parseArgs({args:rest,allowPositionals:true,options:{list:{type:'boolean'},dir:{type:'string'},target:{type:'string'},key:{type:'string'},'expires-days':{type:'string'},json:{type:'boolean'}}});}catch(e){fail('GUARD_USAGE','guard --help lists the options ('+String(e.message).split('\n')[0]+')');}
+      return await m.addCmd(p.values,p.positionals,{fail,say,ROOT,wsDir,readWorkspace,paths});}
     if(cmd==='approve'||cmd==='grant'){const m=await import('./guard-approve-cli.mjs');
-      const opts=cmd==='approve'?{dir:{type:'string'},key:{type:'string'},list:{type:'boolean'},json:{type:'boolean'},batch:{type:'string'},deny:{type:'string'},interactive:{type:'boolean',short:'i'}}
-        :{dir:{type:'string'},key:{type:'string'},json:{type:'boolean'},op:{type:'string'},target:{type:'string'},'target-kind':{type:'string'},uses:{type:'string'},ttl:{type:'string'},'per-window':{type:'string'},'max-bytes':{type:'string'},agent:{type:'string'}};
+      const opts=cmd==='approve'?{dir:{type:'string'},key:{type:'string'},socket:{type:'string'},port:{type:'string'},watch:{type:'boolean'},web:{type:'boolean'},open:{type:'boolean'},'no-native-notify':{type:'boolean'},list:{type:'boolean'},json:{type:'boolean'},batch:{type:'string'},deny:{type:'string'},interactive:{type:'boolean',short:'i'}}
+        :{dir:{type:'string'},key:{type:'string'},json:{type:'boolean'},op:{type:'string'},target:{type:'string'},'target-kind':{type:'string'},uses:{type:'string'},ttl:{type:'string'},'per-window':{type:'string'},'max-bytes':{type:'string'},agent:{type:'string'},'budget-metric':{type:'string'},'budget-unit':{type:'string'},'max-total':{type:'string'},'max-per-op':{type:'string'},'budget-window':{type:'string'},'allow-high-risk':{type:'boolean'}};
       const args=cmd==='grant'?rest.slice(1):rest;
       let p;try{p=parseArgs({args,allowPositionals:true,options:opts});}catch(e){fail('GUARD_USAGE','guard --help lists the options ('+String(e.message).split('\n')[0]+')');}
       const deps={fail,say,wsDir,readWorkspace,paths};
       return cmd==='approve'?await m.approveCmd(p.values,p.positionals,deps):await m.grantCmd(rest[0],p.values,p.positionals,deps);}
-    if(cmd==='harden'){const m=await import('./guard-harden-cli.mjs');let p;
+    if(cmd==='harden'){const pp=checkProfilePlatform('strict');if(!pp.ok)fail(pp.code,pp.next);const m=await import('./guard-harden-cli.mjs');let p;
       try{p=parseArgs({args:rest,allowPositionals:false,options:{dir:{type:'string'},'witness-socket':{type:'string'},'witness-key-id':{type:'string'},'git-anchor-bare':{type:'string'},
         'git-anchor-remote':{type:'string'},'git-anchor-token':{type:'string'},'git-anchor-branch':{type:'string'},require:{type:'string'},apply:{type:'boolean'},force:{type:'boolean'}}});}
       catch(e){fail('GUARD_USAGE','guard --help lists the options ('+String(e.message).split('\n')[0]+')');}
@@ -427,7 +464,8 @@ export async function main(argv){
     const v=p.values;if(v.help){say(HELP);return 0;}
     switch(cmd){case 'init':return init(v);
       case 'doctor':if(v.profile!==undefined&&v.profile!=='light'&&v.profile!=='strict')fail('GUARD_USAGE','--profile must be light or strict');
-        return v.profile==='strict'?await (await import('./guard-harden-cli.mjs')).doctorStrict(v,{say,wsDir,readWorkspace,paths,report}):doctor(v);
+        if(v.profile==='strict'){const pp=checkProfilePlatform('strict');if(!pp.ok)fail(pp.code,pp.next);}
+        return v.profile==='strict'?await (await import('./guard-harden-cli.mjs')).doctorStrict(v,{say,wsDir,readWorkspace,paths,report}):await doctor(v);
       case 'try':return await tryRun(v);case 'up':return await up(v);case 'down':return await down(v);
       default:fail('GUARD_USAGE','unknown command "'+cmd+'"; guard --help lists the commands');}}
   catch(e){if(e instanceof CliError){process.stderr.write('guard: '+e.code+'\nNext step: '+e.next+'\n');return 2;}

@@ -20,10 +20,11 @@ import {fileURLToPath} from 'node:url';
 import {randomBytes} from 'node:crypto';
 import {delegationSha} from '../src/delegation.mjs';
 import {safeMkdirSync,checkMkdirTarget} from '../src/safe-mkdir.mjs';
+import {socketPathMax,helperSpec,checkSupportedOs} from '../src/platform.mjs';
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const wi=process.argv.indexOf('--workdir');
 if(wi>0&&(!process.argv[wi+1]||process.argv[wi+1].startsWith('--'))){console.error('demo cannot run: --workdir needs a directory.\nNext step: node examples/loopback-demo.mjs --workdir "$HOME/gd"  (a path that does not exist yet)');process.exit(2);}
-const SOCK_MAX=107,sockLen=(d)=>Buffer.byteLength(join(d,'run','broker.sock'));
+const SOCK_MAX=socketPathMax(),sockLen=(d)=>Buffer.byteLength(join(d,'run','broker.sock'));
 let W=resolve(wi>0?process.argv[wi+1]:'.guard-demo');let FALLBACK=null;   // FALLBACK: the short parent directory this run created (removed at the end)
 if(wi<0&&sockLen(W)>SOCK_MAX){
   const cands=[];const x=process.env.XDG_RUNTIME_DIR;if(x&&x.startsWith('/'))cands.push(x);
@@ -31,17 +32,17 @@ if(wi<0&&sockLen(W)>SOCK_MAX){
   const shared=(d)=>{let r;try{r=realpathSync(d);}catch{return true;}return ['/tmp','/var/tmp','/dev/shm'].some((t)=>r===t||r.startsWith(t+'/'));};   // never a shared temp dir
   for(const c of cands){try{if(c===join(process.env.HOME??'','.cache'))safeMkdirSync(c,{mode:0o700});if(shared(c))continue;accessSync(c,FS.W_OK|FS.X_OK);
     const p=mkdtempSync(join(c,'igd-'));chmodSync(p,0o700);if(sockLen(join(p,'d'))>SOCK_MAX){rmSync(p,{recursive:true,force:true});continue;}FALLBACK=p;W=join(p,'d');break;}catch{}}
-  if(!FALLBACK){console.error('demo cannot run: the Broker socket path under this directory would be '+sockLen(W)+' bytes (Unix limit 107), and no short writable directory was found ($XDG_RUNTIME_DIR, $HOME/.cache).\nNext step: node examples/loopback-demo.mjs --workdir "$HOME/gd"  (a short path that does not exist yet)');process.exit(2);}
-  console.log('note: this working path is too long for a Unix socket ('+sockLen(resolve('.guard-demo'))+' > 107 bytes); using the short directory '+FALLBACK+' (removed at the end)');
+  if(!FALLBACK){console.error('demo cannot run: the Broker socket path under this directory would be '+sockLen(W)+' bytes (Unix limit '+SOCK_MAX+'), and no short writable directory was found ($XDG_RUNTIME_DIR, $HOME/.cache).\nNext step: node examples/loopback-demo.mjs --workdir "$HOME/gd"  (a short path that does not exist yet)');process.exit(2);}
+  console.log('note: this working path is too long for a Unix socket ('+sockLen(resolve('.guard-demo'))+' > '+SOCK_MAX+' bytes); using the short directory '+FALLBACK+' (removed at the end)');
 }
 const dropFallback=()=>{if(FALLBACK)try{rmSync(FALLBACK,{recursive:true,force:true});}catch{}};
 // Preflight (onboarding): fail with a readable message instead of a 15 s timeout.
 if(typeof process.execve!=='function'){dropFallback();console.error('demo cannot run: the Broker needs process.execve (Node >= 22.15.0 or >= 23.11.0); this is '+process.version+'.\nNext step: install Node 22.15 or newer (check with node --version), then run the same command again.');process.exit(2);}
-if(process.platform!=='linux'){dropFallback();console.error('demo cannot run: the Discord pack is Linux-only (SO_PEERCRED, /proc); this is '+process.platform+'. The Guard CLI quickstart in the README works on macOS/Windows.');process.exit(2);}
+{const os=checkSupportedOs();if(!os.ok){dropFallback();console.error('demo cannot run: '+os.next);process.exit(2);}}
 try{checkMkdirTarget(wi>0?process.argv[wi+1]:W);}catch(e){dropFallback();console.error('demo cannot run: '+(e&&e.code==='PATH_PSEUDO_FS'?W+' is under /proc or /sys, where a directory cannot be created':e&&e.code==='PATH_AMBIGUOUS'?'--workdir uses ".." after a symbolic link (pass the real path): '+W:'--workdir is not a usable path: '+W)+'.\nNext step: node examples/loopback-demo.mjs --workdir "$HOME/gd"  (a normal path that does not exist yet)');process.exit(2);}
 if(existsSync(W)){dropFallback();console.error('demo cannot run: refusing: '+W+' exists (left over from an interrupted run?).\nNext step: remove it (rm -r "'+W+'") or pass --workdir DIR with a path that does not exist yet.');process.exit(2);}
 // the Broker socket W/run/broker.sock must fit sockaddr_un.sun_path (107 bytes on Linux); a deep clone path used to end in a bare timeout
-{const sp=join(W,'run','broker.sock'),n=Buffer.byteLength(sp);if(n>SOCK_MAX){console.error('demo cannot run: the Broker socket path would be '+n+' bytes (limit 107): '+sp+'\nNext step: pass a shorter, not-yet-existing directory, e.g.  node examples/loopback-demo.mjs --workdir "$HOME/gd"  (add --ssh for the signature variant).');process.exit(2);}}
+{const sp=join(W,'run','broker.sock'),n=Buffer.byteLength(sp);if(n>SOCK_MAX){console.error('demo cannot run: the Broker socket path would be '+n+ ' bytes (limit '+SOCK_MAX+'): '+sp+'\nNext step: pass a shorter, not-yet-existing directory, e.g.  node examples/loopback-demo.mjs --workdir "$HOME/gd"  (add --ssh for the signature variant).');process.exit(2);}}
 const SSH=process.argv.includes('--ssh');if(SSH)console.log('note: --ssh runs the demo agent with test-only options, so a "GUARD_WARNING: testOnlyAcceptUnverifiedTasks" line and a signing command with a throwaway key may appear below; both are expected in this demo and are not production settings.');const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));const kids=[];let rc=1;
 const waitFor=async(f,ms=15000)=>{const t=Date.now();while(!existsSync(f)){if(Date.now()-t>ms)throw Error('timeout waiting for '+f);await sleep(20);}};
 // Stop every child and WAIT until each has exited before removing W (SIGKILL after 3 s). A child started while stopping (the main flow keeps
@@ -59,9 +60,9 @@ try{
   for(const d of ['', 'broker','broker/bin','run','mock'])chmodSync(join(W,d),0o700);
   const B=join(W,'broker');
   writeFileSync(join(B,'evidence-hmac.key'),randomBytes(32),{mode:0o600});               // throwaway key K (32 bytes, 0600)
-  for(const [o,args] of [['libset-nondumpable.so',['-shared','-fPIC']],['broker-peercred',['-O2']]]){
-    const src=join(ROOT,'src',o==='broker-peercred'?'broker-peercred.c':'set-nondumpable.c');
-    const r=spawnSync('cc',[...args,'-o',join(B,'bin',o),src],{encoding:'utf8'});if(r.status!==0)throw Error('cc failed: '+(r.error?r.error.code==='ENOENT'?'no C compiler named "cc" on PATH (install gcc or clang)':r.error.message:r.stderr));chmodSync(join(B,'bin',o),0o755);}
+  const HS=helperSpec(join(B,'bin'));
+  for(const [o,args,srcName] of [[HS.libPath,HS.libFlags,'set-nondumpable.c'],[HS.pcPath,HS.pcFlags,'broker-peercred.c']]){
+    const r=spawnSync('cc',[...args,'-o',o,join(ROOT,'src',srcName)],{encoding:'utf8'});if(r.status!==0)throw Error('cc failed: '+(r.error?r.error.code==='ENOENT'?'no C compiler named "cc" on PATH ('+(process.platform==='darwin'?'install the Xcode Command Line Tools: xcode-select --install':'install gcc or clang')+')':r.error.message:r.stderr));chmodSync(o,0o755);}
   const mock=spawn(process.execPath,[join(ROOT,'tools/discord-mock-receiver.mjs'),'--log',join(W,'mock/receiver.jsonl'),'--ready-file',join(W,'mock/ready.json')],{stdio:'ignore'});track(mock);
   await waitFor(join(W,'mock/ready.json'));const {port}=JSON.parse(readFileSync(join(W,'mock/ready.json'),'utf8'));
   writeFileSync(join(B,'webhook-url'),`http://127.0.0.1:${port}/api/webhooks/1234567890123456789/dummy-${randomBytes(12).toString('hex')}\n`,{mode:0o600});
@@ -85,7 +86,7 @@ try{
       delegations_path:join(B,'delegations.json'),agents:{'agent:a1':[process.getuid()]},actuators:{'discord.post':{}},
       approval:{mode:'test',allowed_signers:join(A,'allowed_signers'),krl:join(A,'krl'),sig_dir:join(B,'sig')}};
     writeFileSync(join(B,'guard-broker.json'),JSON.stringify(cfg),{mode:0o600});chmodSync(join(B,'guard-broker.json'),0o600);
-    const br=spawn(process.execPath,[join(ROOT,'tools/guard-broker.mjs'),'--socket',sock,'--serve-guard','--preload',join(B,'bin/libset-nondumpable.so'),
+    const br=spawn(process.execPath,[join(ROOT,'tools/guard-broker.mjs'),'--socket',sock,'--serve-guard','--preload',HS.libPath,
       '--peercred-helper',join(B,'bin/broker-peercred'),'--ready-file',ready],{cwd:B,stdio:['ignore','ignore',openErr(join(B,'stderr.txt'))]});track(br);
     await waitFor(ready);
     const m=(statSync(ready).mode&0o777).toString(8);const rd=JSON.parse(readFileSync(ready,'utf8'));

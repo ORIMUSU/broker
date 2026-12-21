@@ -2,13 +2,13 @@
 
 This document describes direction. It is **not a commitment**, a schedule, or a feature list for a future release. Items may be delayed, changed, or dropped. Dates in other documents (for example a Product Hunt launch) are separate operational plans and do not become promises here.
 
-GROUND IMMUNE Guard is a **Technical Preview**. The Guard CLI package (`0.1.0-preview.4`) ships a **simulated Broker**. This repository also holds a Linux Broker pack and an MCP shell (release candidate) with a real Broker process: it can run git pushes (including over HTTPS), a Discord post, and Slack and GitHub API calls (releases and pull requests) after the owner signs the exact card or within an owner-signed, budgeted grant. The real service origins are accepted only when the Broker owner enables them; the recorded verification uses local repositories and local HTTPS fakes, not live accounts. It is for local evaluation. It is not production-qualified.
+ORIMUSU Broker is a **Technical Preview**. The Guard CLI package (`0.1.0-preview.4`) ships a **simulated Broker**. This repository also holds a Linux Broker pack and an MCP shell (release candidate) with a real Broker process: it can run git pushes (including over HTTPS), a Discord post, and Slack and GitHub API calls (releases and pull requests) after the owner signs the exact card or within an owner-signed, budgeted grant. The real service origins are accepted only when the Broker owner enables them; the recorded verification uses local repositories and local HTTPS fakes, not live accounts. It is for local evaluation. It is not production-qualified.
 
 ## In this repository
 
-Facts about what you can read and run today (Guard CLI package: 0.1.0-preview.4; Broker pack and MCP shell in this repository: release candidate 0.3.0-rc10.3):
+Facts about what you can read and run today (Guard CLI package: 0.1.0-preview.4; Broker pack and MCP shell in this repository: release candidate 0.4.0-rc1):
 
-- Documentation, examples, packaging scripts, and community files for GROUND IMMUNE Guard.
+- Documentation, examples, packaging scripts, and community files for ORIMUSU Broker.
 - A three-valued verdict: ADMITTED, DENIED, UNRESOLVED. Missing evidence is not treated as allow.
 - Default SHADOW (observe only).
 - Optional LIMITED_BLOCKING with a local simulated Broker.
@@ -16,7 +16,7 @@ Facts about what you can read and run today (Guard CLI package: 0.1.0-preview.4;
 - GitHub metadata mapping in the Guard CLI package, which has no GitHub write transport. The Broker pack has one for git pushes (local or HTTPS), GitHub releases and pull requests, and a Slack Bot API transport (the real services are reachable only when the Broker owner sets `real_endpoint: true`).
 - An Apache-2.0 license for the materials in this repository.
 - Historical checksums and validation records for earlier preview tarballs.
-- A separate Linux Broker pack and an MCP shell (release candidate `0.3.0-rc10.3`): owner-signed cards for outward actions (11 gated tools, including `git_push_commits`), an evidence row for every read, and a `guard` command (`node bin/guard.mjs`) for a first protected run. See `docs/MCP-QUICKSTART.md`.
+- A separate Linux Broker pack and an MCP shell (release candidate `0.4.0-rc1`): owner-signed cards for outward actions (11 gated tools, including `git_push_commits`), an evidence row for every read, and a `guard` command (`node bin/guard.mjs`) for a first protected run. See `docs/MCP-QUICKSTART.md`.
 - A generic MCP gate for any stdio MCP server (`ALLOW` / `LOGGED` / `APPROVE` / `DENY`, owner-signed tool pins), with a memory write ledger, credential refusal and a read notice for memory servers (docs/MEMORY-OPS.md).
 - Approval tools: budgeted grants (`guard grant`), per-kind logged paths (empty by default), batch approval of up to 10 same-kind cards, interactive approval, a metadata-only notification hook and `guard-metrics`.
 - Tier 2 journal anchors (a witness daemon and an anchor repository), `guard harden` and `guard doctor --profile strict`.

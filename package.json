@@ -1,17 +1,20 @@
 {
-  "name": "ground-immune-guard-broker-mcp",
-  "version": "0.3.0-rc10.3",
+  "name": "orimusu-broker",
+  "version": "0.4.0-rc1",
   "private": true,
-  "description": "GROUND IMMUNE Guard: Linux Broker pack and MCP shell (owner-approved, Broker-routed agent actions). Separate from the ground-immune-guard CLI tarball on GitHub Releases.",
+  "description": "ORIMUSU Broker: runtime execution control for AI agents. Enforce scoped delegation, require human approval when policy demands it, and verify outcomes against the target system. Runs on Linux (light and strict) and macOS (light only). The commands guard and guard-mcp remain as compatibility aliases of orimusu-broker and orimusu-broker-mcp.",
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
     "node": ">=22.15.0"
   },
   "os": [
-    "linux"
+    "linux",
+    "darwin"
   ],
   "bin": {
+    "orimusu-broker": "./bin/guard.mjs",
+    "orimusu-broker-mcp": "./bin/guard-mcp.mjs",
     "guard": "./bin/guard.mjs",
     "guard-mcp": "./bin/guard-mcp.mjs",
     "mcp-shell-admin": "./bin/mcp-shell-admin.mjs",

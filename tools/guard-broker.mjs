@@ -62,6 +62,7 @@ import {isAbsolute,normalize,dirname} from 'node:path';
 import {timingSafeEqual} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import {loadEvidenceKey,EVIDENCE_KEY_ENV} from '../src/evidence-key.mjs';
+import {socketPathMax,darwinCoreZero,darwinProcStart} from '../src/platform.mjs';
 import {parseWebhookConfig,createWebhookService,legacyWebhookSendAllowed} from '../src/webhook-broker.mjs';
 import {createActuatorEngine,ACTUATOR_JOURNAL} from '../src/actuate.mjs';
 import {loadActuators} from '../src/actuators/load.mjs';
@@ -116,7 +117,25 @@ function nonDumpable(){
   if(uid===null||uid===0)return false;   // cannot tell from /proc ownership (and a root Broker is not a supported setup)
   try{return lstatSync('/proc/self/environ').uid===0;}catch{return false;}
 }
-if(!(coreZero()&&nonDumpable())){
+if(process.platform==='darwin'){
+  // macOS light profile: validate --preload dylib hygiene when passed, and enforce RLIMIT_CORE=0 via POSIX ulimit re-exec
+  // (macOS has no prctl(PR_SET_DUMPABLE) and SIP/Hardened Runtime may strip DYLD_INSERT_LIBRARIES).
+  const so=values.preload;
+  if(typeof so==='string'&&so){
+    if(!isAbsolute(so)||normalize(so)!==so)die(2,'BROKER_PRELOAD: need an absolute path (normalised: no ".." or "//")');
+    let st;try{st=lstatSync(so);}catch(e){die(2,'BROKER_PRELOAD: '+(e.code??'MISSING'));}
+    if(st.isSymbolicLink()||!st.isFile())die(2,'BROKER_PRELOAD: not a regular file');
+    if(uid!==null&&st.uid!==uid&&st.uid!==0)die(2,'BROKER_PRELOAD: not owned by the Broker uid or root');
+    if(st.mode&0o022)die(2,'BROKER_PRELOAD: group/other writable');
+  }
+  if(!darwinCoreZero()){
+    if(process.env[REEXEC_ENV]==='1')die(2,'BROKER_DUMPABLE: RLIMIT_CORE not 0 on darwin after ulimit re-exec');
+    if(typeof process.execve!=='function')die(2,'BROKER_NODE_TOO_OLD: this Broker needs process.execve (Node >= 22.15.0 or >= 23.11.0); running '+process.version+'.');
+    const env={...process.env,[REEXEC_ENV]:'1'};
+    try{process.execve('/bin/sh',['/bin/sh','-c','ulimit -c 0 && exec "$@"','--',process.execPath,...process.execArgv,...process.argv.slice(1)],env);}
+    catch(e){die(2,'BROKER_DUMPABLE: re-exec failed '+(e.code??''));}
+  }
+}else if(!(coreZero()&&nonDumpable())){
   if(process.env[REEXEC_ENV]==='1')die(2,'BROKER_DUMPABLE: still dumpable or RLIMIT_CORE not 0 after the preload');
   // onboarding: process.execve exists from Node v22.15.0 / v23.11.0; on older Node the re-exec below used to fail with a bare "re-exec failed"
   if(typeof process.execve!=='function')die(2,'BROKER_NODE_TOO_OLD: this Broker needs process.execve (Node >= 22.15.0 or >= 23.11.0); running '+process.version+'. Upgrade Node, or start the Broker already non-dumpable with the preload');
@@ -132,9 +151,9 @@ if(!(coreZero()&&nonDumpable())){
   catch(e){die(2,'BROKER_DUMPABLE: re-exec failed '+(e.code??''));}
 }
 // every top-level key readConfig() below reads. Anything else in guard-broker.json refuses the start (BROKER_CONFIG_UNKNOWN_KEY).
-const CONFIG_KEYS=new Set(['evidence_key_path','webhook','allowed_uids','delegations_path','agents','actuators','approval','guard_host_uids','guard_uids','guard_uid_enabled','prepare_rate','logged_push_uids','anchor','grants','notify']);
+const CONFIG_KEYS=new Set(['evidence_key_path','webhook','allowed_uids','delegations_path','agents','actuators','actuator_manifest','approval','guard_host_uids','guard_uids','guard_uid_enabled','prepare_rate','logged_push_uids','anchor','grants','notify']);
 // keys that only make sense at the top level; inside actuators[kind] no actuator reads them (checked: src/actuators/*), so they are refused there
-const BROKER_ONLY_KEYS=new Set(['prepare_rate','guard_host_uids','guard_uids','guard_uid_enabled','allowed_uids','evidence_key_path','delegations_path','logged_push_uids','anchor','grants','notify']);
+const BROKER_ONLY_KEYS=new Set(['prepare_rate','guard_host_uids','guard_uids','guard_uid_enabled','allowed_uids','evidence_key_path','delegations_path','logged_push_uids','anchor','grants','notify','actuator_manifest']);
 function readConfig(){
   let dfd;try{dfd=openSync('.',FS.O_RDONLY|FS.O_DIRECTORY);}catch(e){die(2,'BROKER_CONFIG_DIR: '+(e.code??'OPEN_FAILED'));}
   try{const d=fstatSync(dfd);if(!d.isDirectory())die(2,'BROKER_CONFIG_DIR: not a directory');
@@ -163,7 +182,7 @@ function readConfig(){
       allowedUids:(j&&Array.isArray(j.allowed_uids))?j.allowed_uids.filter(x=>Number.isInteger(x)&&x>=0):[],
       // common actuator (all optional; absent = the Broker behaves as before): delegations_path (absolute, Broker-owned 0600
       // file), agents {"agent:id":[uid,...]} (which peer uid may speak for which agent id), actuators {"op.kind":{...}}.
-      delegationsPath:j&&j.delegations_path!==undefined?j.delegations_path:undefined,agents:j&&j.agents!==undefined?j.agents:undefined,actuators:j&&j.actuators!==undefined?j.actuators:undefined,
+      delegationsPath:j&&j.delegations_path!==undefined?j.delegations_path:undefined,agents:j&&j.agents!==undefined?j.agents:undefined,actuators:j&&j.actuators!==undefined?j.actuators:undefined,actuatorManifest:j&&j.actuator_manifest!==undefined?j.actuator_manifest:undefined,
       // owner-card signature check for actuate: {mode:'test'|'prod', allowed_signers, krl, test_signers?, founder_pin? XOR deployment_profile?, sig_dir? (scratch dir for ssh-keygen -Y verify; default the OS tmp dir)} -> src/approval-config.mjs buildApprovalVerifier (same as the Guard's card)
       approval:j&&j.approval!==undefined?j.approval:undefined,
       // peer uids of the Guard HOST process (not the agent): guard_host_uids. Honoured ONLY with guard_uid_enabled:true (: off by
@@ -192,7 +211,7 @@ function readConfig(){
 // connect probe of the socket path; a second Broker refuses to start (exit 2, BROKER_ALREADY_RUNNING). A lock or socket
 // left by a dead Broker (kill -9, power loss) is reclaimed. Unknown / unreadable state refuses to start (fail closed).
 const LOCK_NAME='guard-broker.lock';
-function procStart(pid){try{const t=readFileSync('/proc/'+pid+'/stat','utf8');return t.slice(t.lastIndexOf(')')+2).split(' ')[19]??null;}catch{return null;}}
+function procStart(pid){if(process.platform==='darwin')return darwinProcStart(pid);try{const t=readFileSync('/proc/'+pid+'/stat','utf8');return t.slice(t.lastIndexOf(')')+2).split(' ')[19]??null;}catch{return null;}}
 function acquireLock(){
   {let dfd;try{dfd=openSync('.',FS.O_RDONLY|FS.O_DIRECTORY);}catch(e){die(2,'BROKER_CONFIG_DIR: '+(e.code??'OPEN_FAILED'));}
    try{const d=fstatSync(dfd);if(uid!==null&&d.uid!==uid)die(2,'BROKER_CONFIG_DIR: not owned by the Broker uid');
@@ -239,7 +258,7 @@ let WEBHOOK_CFG=null;
 if(CFG.webhook!==undefined){try{WEBHOOK_CFG=parseWebhookConfig(CFG.webhook);}catch(e){die(2,'BROKER_WEBHOOK: '+(e.code??'WEBHOOK_CONFIG_BAD'));}}
 const keyPath=CFG.keyPath;
 // the common actuator settings are checked here, before the key is read (codes only)
-const ACT_ON=CFG.delegationsPath!==undefined||CFG.agents!==undefined||CFG.actuators!==undefined;
+const ACT_ON=CFG.delegationsPath!==undefined||CFG.agents!==undefined||CFG.actuators!==undefined||CFG.actuatorManifest!==undefined;
 const AGENTS=new Map();
 let APPROVAL_VERIFIER=null,APPROVAL_MODE=null;
 if(CFG.approval!==undefined){const a=CFG.approval;
@@ -274,6 +293,7 @@ if(ACT_ON){
     for(const [a,u] of AGENTS)for(const x of u)if(hosts.has(x))die(2,'BROKER_ACTUATORS: GUARD_HOST_UID_OVERLAPS_AGENT (guard_host_uids overlaps agents['+JSON.stringify(a)+'])');
   }else if(CFG.guardHostUids!==undefined&&(!Array.isArray(CFG.guardHostUids)||!CFG.guardHostUids.every((x)=>Number.isInteger(x)&&x>=0)))die(2,'BROKER_ACTUATORS: GUARD_HOST_UIDS_BAD (guard_host_uids must be [uid,...])');
   if(CFG.actuators!==undefined&&(!CFG.actuators||typeof CFG.actuators!=='object'||Array.isArray(CFG.actuators)))die(2,'BROKER_ACTUATORS: actuators must be an object');
+  if(CFG.actuatorManifest!==undefined&&typeof CFG.actuatorManifest!=='string')die(2,'BROKER_ACTUATORS: ACTUATOR_MANIFEST_PATH_BAD');
   if(CFG.loggedPushUids!==undefined&&(!Array.isArray(CFG.loggedPushUids)||CFG.loggedPushUids.length>64||!CFG.loggedPushUids.every((x)=>Number.isInteger(x)&&x>=0)))die(2,'BROKER_ACTUATORS: LOGGED_PUSH_UIDS_BAD (logged_push_uids must be [uid,...])');
 }
 // peercred: answer HMAC / compare only for connecting-peer uids in the
@@ -290,7 +310,7 @@ if(typeof sockPath!=='string'||!sockPath||!isAbsolute(sockPath)||normalize(sockP
   die(2,'BROKER_SOCKET: need an absolute --socket path (normalised: no ".." or "//")');
 // onboarding: a Unix socket path must fit sockaddr_un.sun_path (107 bytes + NUL on Linux). Longer paths used to end in an unhandled
 // `listen EINVAL` stack trace; refuse up front with a code instead (same exit code, still before any config or key is read).
-if(Buffer.byteLength(sockPath)>107)die(2,'BROKER_SOCKET: path too long ('+Buffer.byteLength(sockPath)+' bytes; the Unix-socket limit is 107). Use a shorter --socket path');
+{const sm=socketPathMax();if(Buffer.byteLength(sockPath)>sm)die(2,'BROKER_SOCKET: path too long ('+Buffer.byteLength(sockPath)+' bytes; the Unix-socket limit is '+sm+'). Use a shorter --socket path');}
 // refuse obviously-wrong argv (a 64-hex "path" used as a value)
 if(/^[0-9a-fA-F]{64}$/.test(keyPath))die(2,'BROKER_KEY_PATH: a key value is not accepted');
 // socket mode and socket directory are checked before the key is read
@@ -339,7 +359,7 @@ function peerUid(c,done){
   return ()=>{if(!fin)end();};
 }
 // metrics: fixed vocabularies only (an unknown op / domain is never echoed)
-const METRIC_OPS=new Set(['health','guard_hmac','guard_hmac_many','compare','quit','hmac','mac','digest','webhook_health','webhook_send','webhook_resolve','webhook_unknown','owner_compare','actuate','actuate_prepare','actuate_pending','actuate_approve','actuate_reject','actuate_resolve','actuate_verify','denial_append','denial_rows','denial_append','denial_rows','actuate_approve_batch','actuate_grant_add','actuate_grant_list','actuate_grant_revoke']);   // webhook / owner ops (fixed names)
+const METRIC_OPS=new Set(['health','guard_hmac','guard_hmac_many','compare','quit','hmac','mac','digest','webhook_health','webhook_send','webhook_resolve','webhook_unknown','owner_compare','actuate','actuate_prepare','actuate_status','actuate_pending','actuate_approve','actuate_reject','actuate_resolve','actuate_verify','denial_append','denial_rows','denial_append','denial_rows','actuate_approve_batch','actuate_grant_add','actuate_grant_list','actuate_grant_revoke']);   // webhook / owner ops (fixed names)
 const metric=(o)=>{try{process.stderr.write(JSON.stringify(o)+'\n');}catch{}};
 const COMPARE_DOMAINS=new Set(['secval','secorigin','destid','dest','actionfp','bodyint','decisionfp','hex','newnum','outtok','policy','resendfp','runid','srcpath','srcseal']);
 const COMPARE_MAX=1024;
@@ -379,7 +399,7 @@ if(WEBHOOK_CFG){WEBHOOK=createWebhookService(WEBHOOK_CFG,{hmac:EVK.hmac,journalF
 // the common actuator layer. On when the config names delegations/agents/actuators; discord.post uses the webhook above.
 let ENGINE=null;
 const DENIALS=createDenialStore(pjoin(process.cwd(),DENIAL_FILE),EVK.hmac);   // D9: opened on first use
-if(ACT_ON){let acts;try{acts=await loadActuators();}catch(e){die(2,'BROKER_ACTUATORS: '+(e.code??'LOAD_FAILED'));}
+if(ACT_ON){let acts;try{acts=await loadActuators(undefined,CFG.actuatorManifest!==undefined?{manifestPath:CFG.actuatorManifest}:undefined);}catch(e){die(2,'BROKER_ACTUATORS: '+(e.code??'LOAD_FAILED'));}
   // per-operation config checks that must hold before the Broker serves anything (git.push branch policy: logged_refs / protected_refs)
   for(const [k,m] of acts)if(m.policy&&typeof m.policy.checkConfig==='function'){let r;try{r=m.policy.checkConfig({config:actuatorConfig(k,CFG.actuators?.[k]??null)});}catch{r={ok:false,code:'ACTUATOR_CONFIG_CHECK_FAILED'};}
     if(!r||r.ok!==true)die(2,'BROKER_ACTUATORS: '+k+' '+(r&&typeof r.code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(r.code)?r.code:'ACTUATOR_CONFIG_BAD'));}
@@ -499,7 +519,8 @@ function handle(req,peer){
   if(op==='denial_append')return DENIALS.append(req.row);
   if(op==='denial_rows')return {rows:DENIALS.rows()};
   if(op==='actuate')return ENGINE.request(req,peer);
-  if(op==='actuate_prepare')return ENGINE.prepare(req,peer);   // hashes for the Guard's v1 statement; writes nothing
+  if(op==='actuate_prepare')return ENGINE.prepare(req,peer);
+  if(op==='actuate_status')return ENGINE.status(req,peer);   // hashes for the Guard's v1 statement; writes nothing
   if(op==='actuate_pending')return ENGINE.pending();
   if(op==='actuate_approve')return ENGINE.approve(req);
   if(op==='actuate_reject')return ENGINE.reject(req);

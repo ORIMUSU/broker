@@ -1,0 +1,23 @@
+{
+  "v": 2,
+  "operations": {
+    "webhook.send": {
+      "module": "webhook-send.mjs",
+      "risk_class": "send",
+      "reversible": true,
+      "precondition_mode": "none",
+      "precondition_required": false,
+      "max_evidence_tier": "E2",
+      "settle_delay_s": 0,
+      "pending_max_s": 3600,
+      "reconcile": {
+        "lookup": "attempt_key"
+      },
+      "budget_source": {
+        "amount_field": "message_count",
+        "unit_const": "MESSAGES",
+        "exponent": 0
+      }
+    }
+  }
+}

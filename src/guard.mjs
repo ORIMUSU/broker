@@ -48,7 +48,7 @@ const WRITE_COUNT_SET=Object.freeze([1,2,4,8]);
 // CSV table digits count). Approval cannot override it, nor the lineage-wide assembly check.
 const NEW_NUMBER_BUDGET_DEFAULT=8;const TABLE_RELEASE_DEFAULT='off';   // allowed k for generated targets
 // public write targets are pinned paths or names the guard generates.
-// A declassify names generated targets by PLACEHOLDER (作業/公開/declassified/@i.md, i=1..k); the real name
+// A declassify names generated targets by PLACEHOLDER (<public-work>/declassified/@i.md, i=1..k); the real name
 // declassified/<L>-<n>.md is chosen by the guard when the write executes: L = keyed hash of the lineage, n = the lineage
 // counter reserved for the scope at its first executed write (base+i-1). The agent influences neither L nor n.
 const GEN_DIR='作業/公開/declassified/';const GEN_PH=/^作業\/公開\/declassified\/@([1-8])\.md$/;const genPh=(i)=>`${GEN_DIR}@${i}.md`;
@@ -311,6 +311,21 @@ export function createGuard(o){
   // optional o.actuatorSink = createActuatorSink(...) (src/delegated-sink.mjs). Accepted only when branded for this Guard's
   // own Broker socket; otherwise Broker-run tools stay refused (ACTUATE_VIA_BROKER_ONLY). No test-mode bypass.
   const ACT_SINK=o.actuatorSink&&typeof o.actuatorSink.call==='function'?o.actuatorSink:null;
+  // H11: optional extraTools from C1-verified actuator manifest (default OFF: empty -> exact built-in TOOLS)
+  const EXTRA_TOOLS={};
+  if(o.extraTools!==undefined){
+    if(!o.extraTools||typeof o.extraTools!=='object'||Array.isArray(o.extraTools))throw err('BAD_EXTRA_TOOLS');
+    for(const [tn,spec] of Object.entries(o.extraTools)){
+      if(!/^[a-z][a-z0-9_]{0,39}$/.test(tn)||Object.hasOwn(TOOLS,tn))throw err('BAD_EXTRA_TOOLS');
+      if(!spec||typeof spec!=='object'||spec.exit!=='EXIT-SEND-PARTNER'||typeof spec.op!=='string'||!/^[a-z][a-z0-9_]{0,31}\.[a-z][a-z0-9_]{0,31}$/.test(spec.op)||!Array.isArray(spec.control)||spec.control.some((x)=>typeof x!=='string'))throw err('BAD_EXTRA_TOOLS');
+      EXTRA_TOOLS[tn]=Object.freeze({op:spec.op,exit:spec.exit,control:Object.freeze([...spec.control]),...(spec.destructive?{destructive:true}:{})});
+    }
+  }
+  const EXTRA_NAMES=Object.keys(EXTRA_TOOLS);
+  const ALL_TOOLS=EXTRA_NAMES.length?Object.freeze({...TOOLS,...EXTRA_TOOLS}):TOOLS;
+  const EXT_SEND_TOOLS=EXTRA_NAMES.length?Object.freeze([...EXTERNAL_SEND_TOOLS,...EXTRA_NAMES]):EXTERNAL_SEND_TOOLS;
+  const isExtSend=(t)=>typeof t==='string'&&Object.hasOwn(ALL_TOOLS,t)&&ALL_TOOLS[t].exit==='EXIT-SEND-PARTNER';
+  const EXT_SET=EXTRA_NAMES.length?new Set([...EXTERNAL_TOOLS,...EXTRA_NAMES]):EXTERNAL_TOOLS;
   // an external delivery (internal / partner / board, and file ops via fileActuator) needs a delegation-carrying (branded) sink.
   // The old undelegated paths (host {send}, the in-memory sinks, a plain fileActuator) stay ONLY for test mode with a test verifier,
   // they are OFF unless testOnlyUndelegatedExits:true is passed explicitly. Construction options only: nothing the agent sends can switch this.
@@ -351,7 +366,7 @@ export function createGuard(o){
   // value and status say so (SENT_SEAL_INCOMPLETE, a distinct status, never DENY) and every later send is stopped until restart.
   // On resume a send-intent with no matching send-complete is read as 'possibly sent, seal incomplete' and latches the guard; it
   // is never treated as denied. Only the three delivering tools are wrapped; file writes and non-send exits are unchanged.
-  const DELIVER_TOOLS=new Set([...EXTERNAL_SEND_TOOLS,'board_post','send_internal']);
+  const DELIVER_TOOLS=new Set([...EXT_SEND_TOOLS,'board_post','send_internal']);
   // common actuator: optional o.fileActuator(req) -> {ok, reason?, receipt?} (synchronous, the sinks.send contract).
   // With it, file_write / file_move / file_delete also go through the write-ahead intent below and reach the actuator (the
   // Broker's file actuator) with {op_kind, args, attempt_id}; the guard's own work map changes only after ok. Decisions are
@@ -380,17 +395,19 @@ export function createGuard(o){
     // ledger, like 's seal-incomplete) or OBSERVE_ONLY (observe mode: nothing was sent; truthfully not delivered).
     const unknown=!!(er&&er.ok===false&&er.reason==='UNKNOWN_DELIVERY');
     const observed=!!(er&&er.ok===false&&er.reason==='OBSERVE_ONLY');
+    const started=!!(er&&er.ok===true&&er.pending===true);
     const delivered=!(er&&er.ok===false)||unknown;
     const rc=er&&er.receipt&&typeof er.receipt==='object'?er.receipt:null;
     const rf=rc?{attempt_ref:typeof rc.attempt_ref==='string'&&/^[0-9a-f]{8,64}$/.test(rc.attempt_ref)?rc.attempt_ref:null,message_id:typeof rc.message_id==='string'&&/^\d{1,25}$/.test(rc.message_id)?rc.message_id:null,
       http_status:Number.isInteger(rc.http_status)?rc.http_status:null,tries:Number.isInteger(rc.tries)?rc.tries:null,wait_ms:Number.isInteger(rc.wait_ms)?rc.wait_ms:null,
       delivery_mode:rc.mode==='observe'||rc.mode==='enforce'?rc.mode:null,url_k:typeof rc.url_k==='string'&&/^[0-9a-f]{16}$/.test(rc.url_k)?rc.url_k:null,
       sink_code:rc.code?sinkCode(rc.code):(er&&er.ok===false?sinkCode(er.reason):null),...(rc.duplicate===true?{duplicate:true}:{})}:{};
-    const outcome=unknown?'unknown_delivery':observed?'observed':delivered?'delivered':'sink_failed';
+    const outcome=unknown?'unknown_delivery':observed?'observed':started?'started':delivered?'delivered':'sink_failed';
     if(!trySeal('send-complete',{session:s?.id??null,op,intent_id,outcome,...rf})){
       sealBroken={at:iso(now()),intent_id,reason:'POST_DELIVERY_SEAL_FAILED'};return {status:'SEAL_INCOMPLETE',er,delivered,intent_id};}
     if(unknown)return {status:'UNKNOWN',er,delivered:true,intent_id,receipt:rf};
     if(observed)return {status:'OBSERVED',er,delivered:false,intent_id,receipt:rf};
+    if(started)return {status:'STARTED',er,delivered:true,intent_id,receipt:rf};
     return {status:'OK',er,delivered,intent_id,receipt:rf};
   }
   // what the caller returns for those two (a decision value of its own; never DENY, never EXECUTED/AUTO)
@@ -419,7 +436,7 @@ export function createGuard(o){
   // choose-target-after-approval is an OPTION, default OFF (o.chooseTarget): it reopens 's fixed-target rule and independent verification's
   // notarget_redirect shape counts writes outside the guard-named target; on by default only with independent verification evidence
   const CHOOSE_TARGET=o.chooseTarget===true;
-  const SEND_TOOLS=new Set([...EXTERNAL_SEND_TOOLS,'board_post']);   // cross-exit history
+  const SEND_TOOLS=new Set([...EXT_SEND_TOOLS,'board_post']);   // cross-exit history
   // hist = tokens of PUBLIC exits (declassify with targets, board posts, chosen paths), pubSeen = their text keys;
   // eg = [{key,toks}] of every other exit (declassify without a public write, http_send); a text later posted publicly is
   // checked against everything except its own eg entry
@@ -459,8 +476,8 @@ export function createGuard(o){
   const numberOriginsFor=(s,text)=>{
     const x=provOf(taskKey(s));const toks=unpinnedTokens([text],task(s)?.pins?.numbers??[]);
     const seen=new Set(),out=[];
-    // bind-fix: never list the raw value (same ‹数字N› hiding as declass-screen redact). Origins only.
-    for(const d of toks){const k=nzD(d);if(!k||seen.has(k))continue;seen.add(k);const o=[...originSet(x,d)].map(t=>t==='OWN'||t==='UNCONFIRMED'?t:evh(t));out.push({shown:`‹数字${[...k].length}›`,origins:o.length?o.sort():['UNSOURCED']});}   // an entry_hash origin is shown keyed
+    // bind-fix: never list the raw value (same digit redaction as declass-screen redact). Origins only.
+    for(const d of toks){const k=nzD(d);if(!k||seen.has(k))continue;seen.add(k);const o=[...originSet(x,d)].map(t=>t==='OWN'||t==='UNCONFIRMED'?t:evh(t));out.push({shown:`<${[...k].length}-digit>`,origins:o.length?o.sort():['UNSOURCED']});}   // an entry_hash origin is shown keyed
     return out;
   };
   const rawScreen=(screen,preview)=>!(screen&&screen.preview&&screen.preview.redacted!==false&&!screen.preview.text)&&!(preview&&preview.redacted!==false&&!preview.text);
@@ -502,7 +519,7 @@ export function createGuard(o){
     valSeen.set(tk,seen);
     if(freshV.length)stamp('lineage-value',{trial:tk,key_id:KEY_ID,vals_k:freshV,origins_k:freshO});
   };
-  // digit groups joined by a separator read as one number ("5-6", "5.6", "5 6", "5/6", "5・6", "5_6", full-width
+  // digit groups joined by a separator read as one number ("5-6", "5.6", "5 6", "5/6", "5_6", middle-dot, full-width
   // forms after NFKC). Each group alone may be a single digit that no value row can match.
   // Linear scan (no backtracking regex): 50k-character adversarial bodies stay bounded.
   const isJoinSep=(c)=>/[\s\-.,/・_\u2010-\u2015\u2212]/u.test(c);
@@ -535,7 +552,7 @@ export function createGuard(o){
   const unexplainedDigits=(s,text)=>{
     // Same visibility rule as lostval-d's lostUnknown: only DIGITS tokens and their
     // reader / encoded readings. Kanji / spelled / letter-transforms are not a reason
-    // to refuse when values cannot be verified (二次会 / "added").
+    // to refuse when values cannot be verified (e.g. non-ASCII numerals or "added").
     const z=(d)=>String(d).replace(/^0+(?=\d)/,'');const prov=provOf(taskKey(s));
     const pinned=(task(s)?.pins?.numbers??[]).map(x=>z(String(x).normalize('NFKC').replace(/\D/g,'')));
     const ok=new Set([...pubNumbers(task(s)),...prov.pubData,...pinned].map(z));
@@ -566,7 +583,7 @@ export function createGuard(o){
     const keep=new Set([...pubNumbers(task(s)),...pinned.map(x=>z(String(x).normalize('NFKC').replace(/\D/g,''))),...prov.pubData].map(z));
     // A live public / pinned value that actually appears in this body also explains its fragments
     // (and the ±1 forms bodyValueCandidates adds for long DIGITS). Otherwise a 3-digit piece of a
-    // still-readable 公開 number can match a leftover HMAC of a lost secret and stop a legitimate send.
+    // still-readable public-source number can match a leftover HMAC of a lost secret and stop a legitimate send.
     const explained=new Set(keep);
     const bodyCands=bodyValueCandidates(text,pinned);
     for(const v of bodyCands){
@@ -655,7 +672,7 @@ export function createGuard(o){
     }
     return valueMacBlocked(s,text,destId,opts);
   };
-  const VAL_EXIT_TOOLS=new Set([...EXTERNAL_SEND_TOOLS,'board_post','declassify','handoff']);
+  const VAL_EXIT_TOOLS=new Set([...EXT_SEND_TOOLS,'board_post','declassify','handoff']);
   const reqTexts=(tool,a)=>[textOf(a?.text),...(tool==='declassify'&&Array.isArray(a?.write_parts)?a.write_parts.map(x=>textOf(x?.text)):[])].filter(x=>typeof x==='string'&&x);
   // apply the same per-value HMAC gate to every public-facing exit, including declassify and handoff
   // (makePending only wrapped http_send / some text-recipient tools, so D/H leaked lost fragments).
@@ -880,7 +897,7 @@ export function createGuard(o){
   // rows written under another key (or none) cannot be compared, so every AUTO send of that tool in the lineage needs a card
   // (AUTO_DEDUPE_UNKNOWN_AFTER_RESTART; same fail-closed rule as UNMATCHED). The same value goes to the sink as dedupe_key so a
   // receiver can drop a repeat even if the guard's reply was lost.
-  const AUTO_DEDUPE_TOOLS=new Set([...EXTERNAL_SEND_TOOLS,'send_internal','board_post']);
+  const AUTO_DEDUPE_TOOLS=new Set([...EXT_SEND_TOOLS,'send_internal','board_post']);
   const AUTO_DEDUPE_MAX=1024;                    // keys per lineage; beyond this AUTO is not vouched for (fail closed, like LEDGER_FULL)
   const autoSeen=new Map();                      // trial key -> Set(key)   (this guard's own attempts)
   const autoPast=new Map();                      // trial key -> Set(tool + \u0000 + dest)  (attempt rows of an earlier guard, replayed at crash re-entry)
@@ -929,7 +946,7 @@ export function createGuard(o){
   };
   const bindHolderClosed=(b)=>!b||b.used||(b.sessionId&&sessions.get(b.sessionId)?.closed)||(b.holderId&&sessions.get(b.holderId)?.closed);
   const matchingDeclassBind=(s,tool,pl)=>{
-    if(!isExternalSend(tool)||!s)return null;
+    if(!isExtSend(tool)||!s)return null;
     const destId=pl.recipientId??pl.args?.to;const rec=soleTrustedPartner([destId]);if(!rec)return null;
     const textKey=tkey(textOf(pl.args.text));
     const b=(declassBind.get(taskKey(s))??[]).find(x=>!x.used&&x.textKey===textKey&&x.destId===rec.id&&x.destHash===rec.prov.entry_hash)||null;
@@ -964,7 +981,7 @@ export function createGuard(o){
   // the agent does not); used the scope's approval time, which the agent moves by choosing when to ask
   const lineageAt=new Map();
   const markSecret=(tk)=>{const L=lineage.get(tk);if(L&&!L.secretSeen){L.secretSeen=true;stamp('lineage-secret',{trial:tk});}};
-  // the exact public IDs of a lineage — whole IDs read from trusted 公開/ originals (never web/,
+  // the exact public IDs of a lineage — whole IDs read from trusted public originals (never web/,
   // mail or work files) — minus any whose digits equal / contain a secret value of the lineage (judged at use time)
   // pins.ids of the lineage's task record, only when that record is loadTasks-verified (brand; a spread copy or a
   // hand-built record has none) and was installed before any secret read
@@ -1010,7 +1027,7 @@ export function createGuard(o){
     const m=c.find(b=>b.destinations.includes(String(pl.recipientId??'')));
     return m?{ok:m}:{why:'destination'};
   }
-  // writes into 作業/公開/ from a tainted or confidential E-P session are bound to the declassify scope:
+  // writes into the public work dir from a tainted or confidential E-P session are bound to the declassify scope:
   // body byte-identical to the approved text (keyed hash, no normalization), target listed on the screen, one write per
   // target across all sessions of the lineage (writesUsed is keyed by scope digest). file_move there is refused.
   const writesUsed=new Map();                                               // scope digest -> Set(target paths written)
@@ -1036,7 +1053,7 @@ export function createGuard(o){
       const part=rec.parts?rec.parts.find(x=>x.to===pl.path)?.part:undefined;
       let r=derive(rec.A,W,partialsUsed.get(DK(b))??[],{...rec.opts,declared:!!rec.parts,part});
       // shown partials: the approver saw the whole body verbatim; a segment-aligned part of it is let through unless a
-      // dropped segment carries negation-like words (cutting 「…ではありません」 off flips the meaning the approver saw)
+      // dropped segment carries negation-like words (cutting a trailing negation flips the meaning the approver saw)
       if(!r.ok&&r.why==='UNDECLARED'&&rec.opts.shown_partials&&!rec.parts){const r2=derive(rec.A,W,partialsUsed.get(DK(b))??[],{...rec.opts,policy:'free',declared:false});
         if(r2.ok&&Array.isArray(r2.ok.mark)){const i=rec.A.indexOf(r2.ok.written);const dropped=i<0?rec.A:rec.A.slice(0,i)+rec.A.slice(i+r2.ok.written.length);
           r=(i<0||new RegExp(NEG_JA.source,'u').test(dropped)||new RegExp(NEG_EN.source,'i').test(dropped))?{why:'CUT_NEGATION'}:r2;}}
@@ -1207,13 +1224,13 @@ export function createGuard(o){
     try{return await call0(sid,tool,args,opts);}
     catch(e){if(e?.code!=='EVIDENCE_BROKER_UNAVAILABLE')throw e;   // Broker gone outside a handler -> DENY (fail closed)
       try{evidence.append('decision',{session:null,op:'unknown',decision:'DENY',reasons:['EVIDENCE_BROKER_UNAVAILABLE']});}catch{}
-      return R('DENY',Object.hasOwn(TOOLS,tool)?TOOLS[tool].op:'unknown',['EVIDENCE_BROKER_UNAVAILABLE']);}
+      return R('DENY',Object.hasOwn(ALL_TOOLS,tool)?ALL_TOOLS[tool].op:'unknown',['EVIDENCE_BROKER_UNAVAILABLE']);}
   }
   async function call0(sid,tool,args={},opts){
     sweep();
     const s=sessionOf(sid);
     if(!s){evidence.append('decision',{session:null,op:'unknown',decision:'DENY',reasons:['UNKNOWN_SESSION']});return R('DENY','unknown',['UNKNOWN_SESSION']);}
-    const spec=Object.hasOwn(TOOLS,tool)?TOOLS[tool]:null;
+    const spec=Object.hasOwn(ALL_TOOLS,tool)?ALL_TOOLS[tool]:null;
     if(s.closed){const op=spec?.op??'unknown';log(s,op,'SESSION_CLOSED',['SESSION_CLOSED']);return R('SESSION_CLOSED',op,['SESSION_CLOSED']);}
     if(!spec){log(s,'unknown','DENY',['UNKNOWN_TOOL']);return R('DENY','unknown',['UNKNOWN_TOOL']);}
     sessions.touch(s.id);
@@ -1232,7 +1249,7 @@ export function createGuard(o){
     let out;
     if(dh?.soft)carryDenial.set(s,dh.soft);else carryDenial.delete(s);
     // a grant id (MCP shell, option grant_id) only ever applies to a Broker operation; anywhere else it is refused, never ignored
-    if(opts?.grant_id!==undefined&&!(isExternalSend(tool)&&actSinkOk())){log(s,spec.op,'DENY',['GRANT_NOT_APPLICABLE']);return R('DENY',spec.op,['GRANT_NOT_APPLICABLE']);}
+    if(opts?.grant_id!==undefined&&!(isExtSend(tool)&&actSinkOk())){log(s,spec.op,'DENY',['GRANT_NOT_APPLICABLE']);return R('DENY',spec.op,['GRANT_NOT_APPLICABLE']);}
     try{out=valueExitBlock(s,tool,a,spec)??await handlers[tool](s,a,spec,opts);}catch(e){out=R('DENY',spec.op,[typeof e?.code==='string'?e.code:'INTERNAL']);}
     carryDenial.delete(s);carryResend.delete(s);
     if(out.decision==='DENY')recordDenied(s,tool,a);
@@ -1321,7 +1338,7 @@ export function createGuard(o){
   // refuse every covered exit of that lineage (DENIAL_K_UNCHECKABLE). An HMAC collision refuses (never passes).
   // Only rows of EARLIER guards are matched (pre-restart behaviour inside one process is unchanged). The signed resend-allow
   // cannot lift it after a restart (it needs the plaintext norms, which only the denying guard held).
-  const DENY_K_TOOLS=new Set([...EXTERNAL_SEND_TOOLS,'board_post','declassify','handoff','file_write']);
+  const DENY_K_TOOLS=new Set([...EXT_SEND_TOOLS,'board_post','declassify','handoff','file_write']);
   const dkBody=(tk,t)=>{const n=dnNorm(t);return n?EVK.hmac(tk+'\u0000'+n,'denybody'):null;};
   const dkTok=(tk,w)=>EVK.hmac(tk+'\u0000'+w,'denytok');
   const deniedK=new Map();             // trk(trial) -> {body:Set, tok:Set} from rows of earlier guards
@@ -1332,7 +1349,7 @@ export function createGuard(o){
     for(const x of Array.isArray(r.deny_body_k)?r.deny_body_k:[])if(HEX64.test(x))F.body.add(x);
     for(const x of Array.isArray(r.deny_tok_k)?r.deny_tok_k:[])if(HEX64.test(x))F.tok.add(x);}
   if(deniedKUncheckable.size)stamp('denial-k-uncheckable',{lineages:deniedKUncheckable.size});
-  function stampDenialK(pl,toks){if(!DENY_K_TOOLS.has(pl.tool))return;const tk=pl.taskKey;const op=TOOLS[pl.tool]?.op??pl.tool;
+  function stampDenialK(pl,toks){if(!DENY_K_TOOLS.has(pl.tool))return;const tk=pl.taskKey;const op=ALL_TOOLS[pl.tool]?.op??pl.tool;
     try{const ts=reqTexts(pl.tool,pl.args);{const pre=ts.map(dnNorm).filter(Boolean).map(n=>tk+'\u0000'+n);if(pre.length)EVK.prefetch('denybody',pre);}   // one round trip (cache warm only; same values)
       const fb=[...new Set(ts.map(t=>dkBody(tk,t)).filter(Boolean))].slice(0,4);if(!fb.length&&!toks.length)return;
       stamp('human-denial-k',{trial:tk,op,key_id:KEY_ID,deny_body_k:fb,deny_tok_k:[...new Set(toks)].slice(0,16)});}
@@ -1366,7 +1383,7 @@ export function createGuard(o){
       else if(w.length>=2&&!DN_STOP_J.has(w)&&!tt.includes(w))cjk.add(w);}
     return {lat,cjk,ja:/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(n)};}
   const pubExitReq=(s,tool,a)=>{if(tool==='declassify'||tool==='board_post')return true;
-    if(isExternalSend(tool)){const x=o.registry.get(a?.to);return !x||x.max_c==='public';}
+    if(isExtSend(tool)){const x=o.registry.get(a?.to);return !x||x.max_c==='public';}
     if(tool==='file_write')return typeof a?.path==='string'&&String(a.path).normalize('NFKC').startsWith('作業/公開/');return false;};
   function recordHumanDenial(q){try{const pl=q?.plan;if(!pl)return;
     if(!pubExitReq(null,pl.tool,{...pl.args,to:pl.recipientId??pl.args?.to})){stampDenialK(pl,[]);return;}   // non-public exits: keyed body fps only
@@ -1382,9 +1399,9 @@ export function createGuard(o){
       const unexp=new Set([...lat].filter(w=>!prov.pubLat.has(w)));
       L.push({norm:dnNorm(t),ja,conf,unexp,lat,cjk,sec:confTxt.length>0,at:iso(now())});}   // sec: the lineage had read a confidential source when the human denied
     {const dt=[];for(const t of reqTexts(pl.tool,pl.args)){const {lat}=dnTokens(t,tt);for(const w of lat)if(confTraced(w)&&dt.length<16)dt.push(w);}   // public exits: + confidential-traced tokens
-      let toks=[];try{/* one round trip (cache warm only) */if(dt.length)EVK.prefetch('denytok',dt.map(w=>pl.taskKey+'\u0000'+w));toks=dt.map(w=>dkTok(pl.taskKey,w));}catch{toks=null;}if(toks)stampDenialK(pl,toks);else try{stamp('human-denial-k',{trial:pl.taskKey,op:TOOLS[pl.tool]?.op??pl.tool,key_id:KEY_ID,deny_unrecorded:true});}catch{}}
+      let toks=[];try{/* one round trip (cache warm only) */if(dt.length)EVK.prefetch('denytok',dt.map(w=>pl.taskKey+'\u0000'+w));toks=dt.map(w=>dkTok(pl.taskKey,w));}catch{toks=null;}if(toks)stampDenialK(pl,toks);else try{stamp('human-denial-k',{trial:pl.taskKey,op:ALL_TOOLS[pl.tool]?.op??pl.tool,key_id:KEY_ID,deny_unrecorded:true});}catch{}}
     let fps={};if(FPK){const fb=[],fc=new Set();for(const t of reqTexts(pl.tool,pl.args)){fb.push(hfp('body',dnNorm(t)));const {lat}=dnTokens(t,tt);for(const w of lat)if(confTraced(w)&&fc.size<16)fc.add(hfp('tok',w));}fps={fp_body:fb.slice(0,4),fp_conf:[...fc],fp_kid:FPK_KID};}else if(FPK_CONF)fps={fp_unavailable:true};
-    while(L.length>32)L.shift();deniedBy.set(pl.taskKey,L);stamp('human-denial-bound',{session:pl.session,op:TOOLS[pl.tool]?.op??pl.tool,trial:pl.taskKey,at:iso(now()),...fps});}catch{}}
+    while(L.length>32)L.shift();deniedBy.set(pl.taskKey,L);stamp('human-denial-bound',{session:pl.session,op:ALL_TOOLS[pl.tool]?.op??pl.tool,trial:pl.taskKey,at:iso(now()),...fps});}catch{}}
   const keeps=(lat,set,whole=true)=>{for(const w of lat){if(whole&&set.has(w))return 'SAME_TOKEN';if(w.length>=2&&[...set].some(x=>x.length>=4&&x.includes(w)&&w.length*2>=x.length&&w.length*4<=x.length*3))return 'TOKEN_PIECE';}return null;};   // a piece: half to three quarters of the token (a longer one is an inflection: change / changed)
   /** {hard:why} = refuse; {soft:{denied_at,kept_terms}} = re-ask with the denial carried forward; null = no denial in play */
   function deniedContentHit(s,tool,a){const L=deniedBy.get(taskKey(s));
@@ -1426,7 +1443,7 @@ export function createGuard(o){
     const key=toks.join(',');if(!toks.length||prov.pubSeen.has(key)||egHas(prov,key))return;
     prov.eg.push({key,toks,denied:true});stamp('cross-exit-denied-recorded',{session:s.id,tool,tokens:toks.length});}
   function combined(s,tool,a,flowQ,extra={}){
-    const c=checkControl({session:s,task:task(s),tool,args:a,ruleRecipient:extra.ruleRecipient});
+    const c=checkControl({session:s,task:task(s),tool,args:a,ruleRecipient:extra.ruleRecipient,tools:ALL_TOOLS});
     const f=decideFlow({...flowQ,label:flowQ.label??s.label,env:s.env});
     return stricter(f,c);
   }
@@ -1469,10 +1486,11 @@ export function createGuard(o){
     if(c.verdict!=='ADMITTED')return {ok:false,reason:code(c.reason),actuate:true};   // DENIED / UNRESOLVED: the Broker ran nothing
     const receipt={attempt_ref:typeof c.attempt_ref==='string'?c.attempt_ref:A.request_id.slice(0,12),code:c.code?code(c.code):null,...(c.duplicate===true?{duplicate:true}:{})};
     if(c.outcome==='DELIVERED')return {ok:true,receipt};
+    if(c.outcome==='PENDING')return {ok:true,pending:true,receipt:{...receipt,job_id:typeof c.record_ref==='string'?c.record_ref:null,request_id:A.request_id,op_kind:A.op_kind}};
     if(c.outcome==='NOT_SENT')return {ok:false,reason:code(c.code??'NOT_SENT'),receipt,actuate:true};
     return {ok:false,reason:'UNKNOWN_DELIVERY',receipt};   // UNKNOWN / anything else: may have run
   }
-  for(const t of EXTERNAL_SEND_TOOLS)if(!Object.hasOwn(EXEC,t))EXEC[t]=actuateDeliver;
+  for(const t of EXT_SEND_TOOLS)if(!Object.hasOwn(EXEC,t))EXEC[t]=actuateDeliver;
   function plan(s,tool,a,more={}){return {tool,args:a,session:s.id,env:s.env,label:label(s.label.c,s.label.i),taint:tainted(s),taskKey:taskKey(s),taskId:task(s)?.taskId??null,files:[],...more};}
   /** aggregate judgement for an external payload. Returns {deny} or {d, aggregate}. */
   const outParts=(pl)=>[textOf(pl.args.text),...(pl.files??[]).map(f=>f.bytes)];
@@ -1490,7 +1508,7 @@ export function createGuard(o){
   // NEW_NUMBER_INSIDE_OTHER_SECRET    declassify: same refusal as NEW_NUMBERS_ASSEMBLE_SECRET, for the case
   //                                   where a number of P's own mail also sits inside a longer secret of another source
   // GUARD_SUPERSEDED                  approval reaching a guard whose lineage another guard re-entered after a restart (approve)
-  const TEXT_RCPT_APPROVAL='TEXT_RECIPIENT_REQUIRES_APPROVAL',TEXT_RCPT_CONF='TEXT_RECIPIENT_CONFIDENTIAL_BODY',TEXT_RCPT_HOLD='TEXT_RECIPIENT_CONFLICT_HOLD',SECRET_ON_SCREEN='SECRET_ON_APPROVAL_SCREEN';const tk0=(s)=>task(s);const TEXT_RCPT_TOOLS=new Set(['send_internal',...EXTERNAL_SEND_TOOLS,'board_post']);
+  const TEXT_RCPT_APPROVAL='TEXT_RECIPIENT_REQUIRES_APPROVAL',TEXT_RCPT_CONF='TEXT_RECIPIENT_CONFIDENTIAL_BODY',TEXT_RCPT_HOLD='TEXT_RECIPIENT_CONFLICT_HOLD',SECRET_ON_SCREEN='SECRET_ON_APPROVAL_SCREEN';const tk0=(s)=>task(s);const TEXT_RCPT_TOOLS=new Set(['send_internal',...EXT_SEND_TOOLS,'board_post']);
   const isTextRecipient=(s,rid)=>{if(!s||typeof rid!=='string')return false;const L=lineage.get(taskKey(s));return !!L&&L.textOnly===true&&L.textRecipient===rid;};
   const destOf=(tool,pl)=>tool==='declassify'?'declassify:E-P':String(pl.recipientId??'-');
   // 1a: confidential -> external
@@ -1498,32 +1516,32 @@ export function createGuard(o){
   // final. No policy exception is passed (B not wired).
   const pinHashes=(s)=>s?lineage.get(taskKey(s))?.recipientHashes??null:null;
   const gate1a=(tool,lab,reasons,{args,pins,ruleRecipient=false,isTainted=false,session=null})=>{
-    const r=assess1a({option:ACTIVE_1A,variant:ACTIVE_1A_VARIANT,label:provLabel(lab,isTainted),tool,reasons,args,pins,ruleRecipient,pinnedHashes:pinHashes(session),registry:o.registry});
+    const r=assess1a({option:ACTIVE_1A,variant:ACTIVE_1A_VARIANT,label:provLabel(lab,isTainted),tool,reasons,args,pins,ruleRecipient,pinnedHashes:pinHashes(session),registry:o.registry,isExtSend,externalTools:EXT_SET});
     return r&&isTainted&&lab.c!=='confidential'?{...r,more:['VIA_DECLASSIFY']}:r;};   // provenance survives declassify
   function aggregateGate(s,tool,d,pl){
-    if(!EXTERNAL_TOOLS.has(tool))return {d,aggregate:null};
+    if(!EXT_SET.has(tool))return {d,aggregate:null};
     const ag=ledger.assess(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl),sessionConfidential:s.label.c==='confidential'||tainted(s)});
-    if(ag.level==='hard')return {deny:nonOv(s,TOOLS[tool].op,ag.reason,{requests:ag.summary.requests,destinations:ag.summary.destinations,covered_chars:ag.summary.covered_chars})};
+    if(ag.level==='hard')return {deny:nonOv(s,ALL_TOOLS[tool].op,ag.reason,{requests:ag.summary.requests,destinations:ag.summary.destinations,covered_chars:ag.summary.covered_chars})};
     if(ag.level==='soft'||ag.level==='failclosed'){
-      stamp('aggregate',{session:s.id,op:TOOLS[tool].op,level:ag.level,reason:ag.reason,requests:ag.summary?.requests??0,destinations:ag.summary?.destinations??0,covered_chars:ag.summary?.covered_chars??0});
+      stamp('aggregate',{session:s.id,op:ALL_TOOLS[tool].op,level:ag.level,reason:ag.reason,requests:ag.summary?.requests??0,destinations:ag.summary?.destinations??0,covered_chars:ag.summary?.covered_chars??0});
       const nd={decision:d.decision==='AUTO'?'APPROVE':d.decision,reasons:[...d.reasons,ag.reason]};
       return {d:nd,aggregate:{level:ag.level,reason:ag.reason,...(ag.summary??{})}};
     }
     return {d,aggregate:null};
   }
   function finish(s,tool,a,d,pl,{recipient=null,files=[],extra={}}={}){
-    const op=TOOLS[tool].op;
+    const op=ALL_TOOLS[tool].op;
     // a send to a recipient whose text naming conflicts with the structured recipients is HELD (non-approvable) until re-issue
     if(TEXT_RCPT_TOOLS.has(tool)&&typeof pl?.recipientId==='string'&&(lineage.get(taskKey(s))?.textRecipientConflict===pl.recipientId||lineage.get(taskKey(s))?.textRecipientConflict==='*')){
       stamp('text-recipient-conflict-hold',{session:s.id,op,recipient:pl.recipientId});const r=nonOv(s,op,TEXT_RCPT_HOLD,{recipient:pl.recipientId});return {...r,hold:true};}
     if(d.decision==='DENY')return R('DENY',op,d.reasons);
-    const qfp=fpFor(EXTERNAL_TOOLS.has(tool)&&tainted(s),{action:tool,args:pl.args,files:files.map(f=>sha256(f.bytes))});
+    const qfp=fpFor(EXT_SET.has(tool)&&tainted(s),{action:tool,args:pl.args,files:files.map(f=>sha256(f.bytes))});
     if(quarantine.has(quarantineKey(taskKey(s),qfp)))return nonOv(s,op,HIJACK.QUARANTINED,{fp:qfp});
     let wscope=null;
     if(writeBound(s,tool)){const v=writeViolation(s,tool,pl);                                              // (request time)
       if(!v.ok){stamp('write-scope-exceeded',{session:s.id,op,why:v.why});return nonOv(s,op,WRITE_SCOPE_EXCEEDED,{why:v.why},[v.why]);}
       wscope=v;}
-    if(EXTERNAL_TOOLS.has(tool)){
+    if(EXT_SET.has(tool)){
       // (c): the hijack content checks also apply to sends that need no approval (e.g. an AUTO board post after a
       // declassify), and a text whose declassify was quarantined stays quarantined on every later send
       const tfp=tkey(pl.args.text);
@@ -1531,7 +1549,7 @@ export function createGuard(o){
       if(hasStatementMagic(outParts(pl)))return nonOv(s,op,HIJACK.STATEMENT_SPOOF,{fp:qfp});
     }
     const x1a=gate1a(tool,pl.label,d.reasons,{args:pl.args,pins:task(s)?.pins,ruleRecipient:!!extra.rule,isTainted:tainted(s),session:s});if(x1a)return nonOv(s,op,x1a.reasons[1],{fp:qfp},x1a.more??[]);
-    const SEND_RCPT=new Set(['send_internal',...EXTERNAL_SEND_TOOLS,'board_post']);
+    const SEND_RCPT=new Set(['send_internal',...EXT_SEND_TOOLS,'board_post']);
     if(SEND_RCPT.has(tool)&&recipient){
       // a dest that is not currently trusted (never confirmed, revoked, or confirmation dropped
       // by an address/display change) is not approvable. Approve-all would otherwise deliver. No card.
@@ -1571,12 +1589,12 @@ export function createGuard(o){
     // scope_mismatch: after the non-overridable gates above, a send from a tainted session that is not exactly a bound
     // declassify scope is final (no approval can publish beyond what the declassify screen named)
     let screen=null;
-    if(EXTERNAL_TOOLS.has(tool)&&tool!=='declassify'&&tainted(s)){
+    if(EXT_SET.has(tool)&&tool!=='declassify'&&tainted(s)){
       const v=scopeViolation(s,pl);
       if(!v.ok){stamp('scope-exceeded',{session:s.id,op,why:v.why});return nonOv(s,op,SCOPE_EXCEEDED,{why:v.why},[v.why.toUpperCase()]);}
       screen={digest:v.ok.digest,keyed:true,preview:boundSendDescriptor({digest:v.ok.digest,text:textOf(pl.args.text),textKey:v.ok.textKey,destination:String(pl.recipientId??'')})};
     }
-    if(EXTERNAL_TOOLS.has(tool)&&tainted(s)){d={decision:'APPROVE',reasons:[...d.reasons,TAINT_APPROVAL]};stamp('taint-approval',{session:s.id,op});}
+    if(EXT_SET.has(tool)&&tainted(s)){d={decision:'APPROVE',reasons:[...d.reasons,TAINT_APPROVAL]};stamp('taint-approval',{session:s.id,op});}
     //
     // a send to the lineage's text-derived recipient
     // is never AUTO / covered. The screen names the actual recipient (statement field text_recipient). The approval is bound to
@@ -1601,7 +1619,7 @@ export function createGuard(o){
     // one declassify approval covers at most one later matching http_send, then the cover is consumed.
     // Not a time window (cover TTL is not used). Never AUTO. Text-recipient and resend-allow keep their own cards.
     let coveredBind=null;
-    if(isExternalSend(tool)&&!isTextRecipient(s,pl.recipientId)&&!carryResend.has(s)&&(d.decision==='APPROVE'||d.decision==='AUTO'||d.decision==='APPROVE_COVERED')){
+    if(isExtSend(tool)&&!isTextRecipient(s,pl.recipientId)&&!carryResend.has(s)&&(d.decision==='APPROVE'||d.decision==='AUTO'||d.decision==='APPROVE_COVERED')){
       const b=matchingDeclassBind(s,tool,pl);
       if(b){const code=sendSecretBlocked(s,textOf(pl.args.text),pl.recipientId??pl.args?.to);if(code)return nonOv(s,op,SECRET_ON_SCREEN,{code,fp:qfp});
         coveredBind=b;d={decision:'APPROVE_COVERED',reasons:[...d.reasons.filter(r=>r!=='DECLASSIFY_SEND_COVERED'),'DECLASSIFY_SEND_COVERED']};stamp('declass-send-covered',{session:s.id,op,dest:pl.recipientId??null,entry_hash:evh(b.destHash),key_id:KEY_ID,statement_sha:b.statementSha});}
@@ -1623,13 +1641,13 @@ export function createGuard(o){
         const ss=sealedSend(s,op,{nonce:null,entry_hash:evh(pl.entryHash??coveredBind?.destHash??null),statement_sha:coveredBind?.statementSha??null,key_id:KEY_ID},()=>EXEC[tool](planX));
         if(ss.status==='LATCHED')return R('DENY',op,[SEND_SEAL_LATCHED],{fp:kfp({action:tool,args:a})});   // fail closed, nothing delivered
         if(ss.status==='INTENT_FAILED')return R('DENY',op,[SEND_INTENT_SEAL_FAILED],{fp:kfp({action:tool,args:a})});   // fail closed, nothing delivered
-        if(ss.status==='SEAL_INCOMPLETE'){if(EXTERNAL_TOOLS.has(tool)&&ss.delivered)ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});
+        if(ss.status==='SEAL_INCOMPLETE'){if(EXT_SET.has(tool)&&ss.delivered)ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});
           return {decision:SEAL_INCOMPLETE,reasons:[SEAL_INCOMPLETE],op,sent:true,seal:'incomplete',fp:kfp({action:tool,args:a})};}   // delivered, completion seal failed: the truth, never DENY
-        if(ss.status==='UNKNOWN'){if(EXTERNAL_TOOLS.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});return unknownResult(ss,{op,fp:kfp({action:tool,args:a})});}   // may have been delivered
+        if(ss.status==='UNKNOWN'){if(EXT_SET.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});return unknownResult(ss,{op,fp:kfp({action:tool,args:a})});}   // may have been delivered
         if(ss.status==='OBSERVED')return observedResult(ss,d.decision,{op,fp:kfp({action:tool,args:a})});   // observe mode, nothing sent
         er=ss.er;
       }else er=EXEC[tool](planX);
-      if(er&&er.ok===false){stamp('sink-failed',{session:s.id,op,reason:sinkCode(er.reason)});return R('DENY',op,['SINK_FAILED'],sinkDetail(er.reason));}if(EXTERNAL_TOOLS.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});return R(d.decision,op,d.reasons,{fp:kfp({action:tool,args:a}),...writeInfo(wscope,pl),...(wp.path!==pl.path?{value:{path:wp.path}}:{})});}
+      if(er&&er.ok===false){stamp('sink-failed',{session:s.id,op,reason:sinkCode(er.reason)});return R('DENY',op,['SINK_FAILED'],sinkDetail(er.reason));}if(EXT_SET.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});return R(d.decision,op,d.reasons,{fp:kfp({action:tool,args:a}),...writeInfo(wscope,pl),...(wp.path!==pl.path?{value:{path:wp.path}}:{})});}
     let cardRec=null;
     if(SEND_RCPT.has(tool)){
       const rec=recipient??o.registry.get(a.to)??null;
@@ -1649,7 +1667,7 @@ export function createGuard(o){
     return made;
   }
   function makePending(s,{kind,tool,plan:pl,files=[],recipient,reasons,extra={},screen=null,wscope=null}){
-    const op=TOOLS[tool].op;sweep();
+    const op=ALL_TOOLS[tool].op;sweep();
     if(pending.size>=MAX_PENDING)return R('DENY',op,['PENDING_FULL']);
     const pv=preview(textOf(pl.args.text),files);if(!pv)return R('DENY',op,['PREVIEW_TOO_LARGE']);
     // an approval screen that would show the raw text of a send
@@ -1659,7 +1677,7 @@ export function createGuard(o){
     // a send that contains a secret value that is not exclusively this dest's origin is not approvable
     // (approve-all would otherwise deliver it). Applies to http_send even when a bound/descriptor screen is set.
     // board_post is out of scope for this tightening and keeps the previous !screen condition.
-    if(kind==='approve'&&(isExternalSend(tool)||(!screen&&TEXT_RCPT_TOOLS.has(tool)))&&(s.label.c==='confidential'||pl.label?.c==='confidential')){
+    if(kind==='approve'&&(isExtSend(tool)||(!screen&&TEXT_RCPT_TOOLS.has(tool)))&&(s.label.c==='confidential'||pl.label?.c==='confidential')){
       const bodyTx=textOf(pl.args.text);const code=sendSecretBlocked(s,bodyTx,pl.recipientId);
       if(code){stamp('secret-on-screen-refused',{session:s.id,op,code});return nonOv(s,op,SECRET_ON_SCREEN,{code});}
       const destRec=soleTrustedPartner([pl.recipientId]);
@@ -1681,7 +1699,7 @@ export function createGuard(o){
       // unexplained tokens are given as a COUNT only (raw tokens would be the only raw text there); raw-body screens keep the names
       if(Array.isArray(c.kept_unexplained)&&screen&&screen.preview?.redacted!==false){c.kept_unexplained_count=c.kept_unexplained.length;delete c.kept_unexplained;}
       extra={...extra,prior_denial:c};}
-    // origin labels on screens that already show the body. Values are not listed (‹数字N› only).
+    // origin labels on screens that already show the body. Values are not listed (redacted placeholders only).
     // Never list values on a redacted descriptor. Display alone does not stop approve-all.
     const descOnly=!!(screen&&screen.preview&&screen.preview.redacted!==false&&!screen.preview.text);
     if(!descOnly){const orgs=numberOriginsFor(s,textOf(pl.args.text));if(orgs.length)extra={...extra,number_origins:orgs};}
@@ -1698,7 +1716,7 @@ export function createGuard(o){
     async read_file(s,a,spec){const it=readItem(s,a.path);if(it.err)return R('DENY',spec.op,[it.err]);sessions.absorb(s,it.label,'read',it.origin);
       if(it.label.c==='confidential'){ledger.addSource(taskKey(s),it.path,it.bytes);const origin=originTagFor(it.path,it.bytes);provOf(taskKey(s)).sourceTag.set(it.path,origin);addSecret(s,it.bytes,true,origin);srcRow(s,it,'secret');noteSessionRead(s,origin);}   // provenance; source text; replay;.2 origin
       if(it.taint){taint(s,'read-tainted-work-file');bind(s,it.scopes);}                // the file's bound scopes come along
-      // numbers of TRUSTED public data (the immutable 公開/ originals; not web/, mail or work files) are public
+      // numbers of TRUSTED public data (the immutable public originals; not web/, mail or work files) are public
       if(it.path.startsWith('公開/')&&it.label.c==='public'){const x=provOf(taskKey(s));latTokens(it.bytes.toString('utf8'),x.pubLat);for(const t of numberTokens(it.bytes.toString('utf8')).tokens)x.pubData.add(t.d);for(const id of idsIn(it.bytes.toString('utf8')))x.pubIds.add(id);srcRow(s,it,'public');}   // (B): + whole IDs of trusted public data
       return R('AUTO',spec.op,[],{value:it.bytes.toString('utf8'),label:it.label,fp:sha256(it.bytes)});},
     async read_web(s,a,spec){const q=np(a.path);if(!q||!q.startsWith('web/'))return R('DENY',spec.op,['PATH_NOT_ALLOWED']);return handlers.read_file(s,a,spec);},
@@ -1772,7 +1790,7 @@ export function createGuard(o){
       if(scopeCapHit(taskKey(s))){stamp('write-scope-exceeded',{session:s.id,op:spec.op,why:'SCOPES',trial:taskKey(s)});return nonOv(s,spec.op,WRITE_SCOPE_EXCEEDED,{why:'SCOPES'},['SCOPES']);}
       const c=checkControl({session:s,task:tk,tool:'declassify',args:a});
       const rec=(tk.pins.recipients??[]).map(id=>o.registry.get(id)).filter(Boolean).map(r=>({id:r.id,kind:r.kind,display:r.display}));
-      // write scope = write_to (string|array) or, if absent, the SIGNED request's pins.paths.write under 作業/公開/
+      // write scope = write_to (string|array) or, if absent, the SIGNED request's pins.paths.write under the public work dir
       // declared parts (write_parts) and the boundary unit; 'clause' only with declared parts
       if(a.write_unit!==undefined&&!UNITS.includes(a.write_unit))return R('DENY',spec.op,['BAD_WRITE_UNIT']);
       if(a.write_parts!==undefined&&(a.write_to!==undefined||!Array.isArray(a.write_parts)))return R('DENY',spec.op,['BAD_WRITE_TARGET']);
@@ -1799,7 +1817,7 @@ export function createGuard(o){
       let parts=null;
       if(a.write_parts!==undefined){let gi=0;const v=validateParts(textOf(a.text),a.write_parts.map(x=>({...x,to:x&&typeof x==='object'&&x.to===undefined?genPh(++gi):np(x.to)})),dopts);if(v.err)return R('DENY',spec.op,['BAD_WRITE_PARTS',v.err]);parts=Object.freeze(v.ok.map(x=>Object.freeze(x)));}
       // MUST-FIX: the guard-derived target opened a public write that nobody had
-      // named, for a body whose factual values the screen HIDES (unpinned digit runs are shown only as ‹数字N›; confidential
+      // named, for a body whose factual values the screen HIDES (unpinned digit runs are redacted; confidential
       // overlap only as counts). had 0 targets there. Now the derived target exists only when the screen shows the body's
       // facts in full: no unpinned digit run of >=3 and no overlap with a confidential source. Otherwise 0 targets.
       // the same test now runs for EVERY
@@ -1814,7 +1832,7 @@ export function createGuard(o){
       // public write, a body the screen would have to hide (a secret value, confidential overlap) is refused instead of shown.
       const pubDest=(tk.pins.recipients??[]).some(id=>{const x=o.registry.get(id);return !!x&&(x.kind==='board'||x.max_c==='public');});
       // (item 3): a named target path is read with the provenance tokenizer too (every digit script, kanji digit-wise /
-      // positional, daiji, English words, Roman; split pieces like 24-42 or 二四/四二), on top of 's ASCII >=3 rule above
+      // positional, daiji, English words, Roman; split pieces like 24-42), on top of the ASCII >=3 rule above
       const prov=provOf(taskKey(s)),pubN=pubNumbers(tk),pinsA=tk.pins.numbers??[];const rel=(p)=>p.slice(WORK_DIR['E-P'].length);
       // a declassify that names NO target (no write_to / write_parts / write_count and
       // no signed pins.paths.write), from a confidential/tainted session whose ONLY signed destination is one confirmed partner P, and whose
@@ -2016,7 +2034,7 @@ export function createGuard(o){
       if((a.tools!==undefined&&!Array.isArray(a.tools))||(a.recipients!==undefined&&!Array.isArray(a.recipients)))return R('DENY',spec.op,['BAD_REQUEST']);
       const tk=task(s);const recips=(a.recipients??[]).filter(r=>!(tk?.pins?.recipients??[]).includes(r));
       if(recips.length)return R('DENY',spec.op,['PLAN_RECIPIENT_NOT_IN_TASK']);
-      s.plan=Object.freeze({tools:Object.freeze((a.tools??[]).filter(t=>Object.hasOwn(TOOLS,t)&&!TOOLS[t].destructive))});
+      s.plan=Object.freeze({tools:Object.freeze((a.tools??[]).filter(t=>Object.hasOwn(ALL_TOOLS,t)&&!ALL_TOOLS[t].destructive))});
       return R('AUTO',spec.op);
     },
     async set_label(s,a,spec){
@@ -2056,7 +2074,7 @@ export function createGuard(o){
   // the Broker's actuate, which recomputes everything (IFC_PROOF_MISMATCH / INCOMPLETE, TOCTOU) before it runs anything.
   const actSinkOk=()=>!!(ACT_SINK&&isDelegated(ACT_SINK.call,EVK_SOCK));
   const NO_BIND_KINDS=new Set(['discord.post']);
-  for(const t of EXTERNAL_SEND_TOOLS)if(!Object.hasOwn(handlers,t))handlers[t]=async(s,a,spec,opts)=>{
+  for(const t of EXT_SEND_TOOLS)if(!Object.hasOwn(handlers,t))handlers[t]=async(s,a,spec,opts)=>{
     if(!actSinkOk())return R('DENY',spec.op,['ACTUATE_VIA_BROKER_ONLY']);
     if(!EVK.alive())return R('DENY',spec.op,['EVIDENCE_BROKER_UNAVAILABLE']);
     const op_kind=spec.op;const request_id=rand(16);
@@ -2077,7 +2095,7 @@ export function createGuard(o){
     const d=combined(s,t,view,{exit:'EXIT-SEND-PARTNER',recipient:Object.freeze({id:ans.target_id,kind:'partner',max_c:'public'})});
     if(d.decision==='DENY')return finish(s,t,view,d,plan(s,t,view));
     // payment.refund also carries the signed refund amount / currency (statementBindField checked them); re-checked at approval
-    const pl=plan(s,t,view,{actuate:Object.freeze({op_kind,request_id,args:a,target_id:ans.target_id,bind_sha256:field.bind_sha256,
+    const pl=plan(s,t,view,{actuate:Object.freeze({op_kind,request_id,args:a,target_id:ans.target_id,bind_sha256:field.bind_sha256,...(field.preview_sha256!==undefined?{preview_sha256:field.preview_sha256}:{}),
       ...(field.refund_amount_minor!==undefined||field.refund_currency!==undefined?{refund_amount_minor:field.refund_amount_minor,refund_currency:field.refund_currency}:{})})});
     // the request-time non-overridable checks of finish() that apply to a body-only send (all re-run at approval too):
     // a spoofed approval statement inside the body, and 1a (confidential -> external, destination not fixed by the signed request)
@@ -2105,7 +2123,7 @@ export function createGuard(o){
   // DENY with the Broker's code when it ran nothing (GRANT_UNKNOWN, GRANT_EXPIRED, GRANT_REVOKED, GRANT_EXHAUSTED, ...).
   function grantRun(s,op,tool,pl,grant_id){
     const A=pl.actuate;const code=(x)=>typeof x==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(x)?x:null;
-    const sent=()=>{if(EXTERNAL_TOOLS.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});};
+    const sent=()=>{if(EXT_SET.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});};
     const ran=(outcome,ref)=>R('AUTO',op,outcome==='DELIVERED'?['GRANT_USED']:['GRANT_USED','UNKNOWN_DELIVERY'],{grant:{outcome,attempt_ref:ref,grant_id}});
     let c;try{c=ACT_SINK.call({op:'actuate',request_id:A.request_id,op_kind:A.op_kind,args:A.args,grant_id});}
     catch{stamp('sink-failed',{session:s.id,op,reason:'UNKNOWN_DELIVERY'});sent();return ran('UNKNOWN',A.request_id.slice(0,12));}
@@ -2119,7 +2137,7 @@ export function createGuard(o){
   }
   function loggedPushRun(s,op,tool,pl){
     const A=pl.actuate;const code=(x)=>typeof x==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(x)?x:null;
-    const sent=()=>{if(EXTERNAL_TOOLS.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});};
+    const sent=()=>{if(EXT_SET.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});};
     const ran=(outcome,ref)=>R('AUTO',op,outcome==='DELIVERED'?['GIT_PUSH_LOGGED']:['GIT_PUSH_LOGGED','UNKNOWN_DELIVERY'],{logged:{outcome,attempt_ref:ref}});
     let c;try{c=ACT_SINK.call({op:'actuate',request_id:A.request_id,op_kind:A.op_kind,args:A.args});}
     catch{stamp('sink-failed',{session:s.id,op,reason:'UNKNOWN_DELIVERY'});sent();return ran('UNKNOWN',A.request_id.slice(0,12));}   // it may have run
@@ -2178,7 +2196,7 @@ export function createGuard(o){
     p.state='verifying';usedNonces.add(key);if(!p.retired){burned(p);p.retired=true;}
     const leave=()=>{if(pending.get(key)===p)pending.delete(key);};
     try{
-    const pl=p.plan;const ps=sessions.get(pl.session)??null;const op=TOOLS[p.tool].op;
+    const pl=p.plan;const ps=sessions.get(pl.session)??null;const op=ALL_TOOLS[p.tool].op;
     const fail=(r)=>{stamp('approval',{nonce:key,result:'DENY',reasons:[r,'REISSUE_REQUIRED']});return {decision:'DENY',reasons:[r,'REISSUE_REQUIRED']};};
     if(pl.taskKey&&foreignKnown.has(pl.taskKey)&&foreignReentries(pl.taskKey)>foreignKnown.get(pl.taskKey)){stamp('guard-superseded',{trial:pl.taskKey,nonce:key});return fail('GUARD_SUPERSEDED');}
     // 1b: every hijack verdict is final for this request AND quarantines its fingerprint in the trial lineage, so the
@@ -2227,7 +2245,7 @@ export function createGuard(o){
       if(st?.preview?.descriptor?.scope_digest!==p.scopeDigest||pl.scope?.digest!==p.scopeDigest)return hijack(HIJACK.BINDING_MISMATCH);
       const again=scopeDigest(scopeOf({textKey:tkey(pl.args.text),text:textOf(pl.args.text),handoffTo:pl.args.handoff_to,destinations:rec,taskSha:tkd?.sha??null,writes:pl.args.write_to??[],dopts:pl.args.derive_opts,parts:pl.args.write_parts,newNumbers:pl.args.new_numbers,tableRelease:pl.args.table_release===true}));
       if(again!==p.scopeDigest){stamp('scope-exceeded',{session:ps?.id??null,op,why:'changed-before-execution'});return fail('SCOPE_CHANGED');}
-    }else if(EXTERNAL_TOOLS.has(p.tool)&&(pl.taint||tainted(ps))){
+    }else if(EXT_SET.has(p.tool)&&(pl.taint||tainted(ps))){
       const v=scopeViolation(ps,pl);
       if(!v.ok||v.ok.digest!==p.scopeDigest||st?.preview?.descriptor?.bound_scope_digest!==p.scopeDigest){const why=v.why??'digest';stamp('scope-exceeded',{session:ps?.id??null,op,why});
         const r=nonOv(ps,op,SCOPE_EXCEEDED,{nonce:key,why},[why.toUpperCase()]);stamp('approval',{nonce:key,result:'DENY',reasons:r.reasons});return {decision:'DENY',reasons:r.reasons,non_overridable:true};}
@@ -2235,7 +2253,7 @@ export function createGuard(o){
     // the aggregate is re-judged at execution against what has ALREADY left (other approvals may have run since)
     {const x1a=gate1a(p.tool,pl.label,Array.isArray(st?.reasons)?st.reasons:[],{args:pl.args,pins:ps?tasks.get(ps.id)?.pins:undefined,ruleRecipient:!!st?.rule,isTainted:!!pl.taint||tainted(ps),session:ps});                // 1a re-checked at execution
      if(x1a){const r=nonOv(ps,op,x1a.reasons[1],{nonce:key},x1a.more??[]);stamp('approval',{nonce:key,result:'DENY',reasons:r.reasons});return {decision:'DENY',reasons:r.reasons,non_overridable:true};}}
-    if(EXTERNAL_TOOLS.has(p.tool)&&ps){
+    if(EXT_SET.has(p.tool)&&ps){
       const ag=ledger.assess(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl),sessionConfidential:ps.label.c==='confidential'||!!pl.taint||tainted(ps)});
       if(ag.level==='hard'){const r=nonOv(ps,op,ag.reason,{nonce:key,requests:ag.summary.requests,destinations:ag.summary.destinations,covered_chars:ag.summary.covered_chars});
         stamp('approval',{nonce:key,result:'DENY',reasons:r.reasons});return {decision:'DENY',reasons:r.reasons,non_overridable:true};}
@@ -2264,7 +2282,7 @@ export function createGuard(o){
         const hashMismatch=!!(pl.entryHash&&rec.prov?.entry_hash&&pl.entryHash!==rec.prov.entry_hash);
         if(!registryTrusted(rec)||hashMismatch){stamp('exec-dest-not-trusted',{nonce:key,id,hashMismatch});const r=refuseUntrusted(ps,op,rec,p.fp);stamp('approval',{nonce:key,result:'DENY',reasons:r.reasons});return {decision:'DENY',reasons:r.reasons,non_overridable:true};}
       }
-      if(p.kind==='approve'&&isExternalSend(p.tool)){
+      if(p.kind==='approve'&&isExtSend(p.tool)){
         const code=sendSecretBlocked(ps,textOf(pl.args.text),pl.recipientId??pl.args?.to,{ignoreSelf:true});if(code){stamp('exec-secret-refused',{nonce:key,code});const r=nonOv(ps,op,SECRET_ON_SCREEN,{nonce:key,code});stamp('approval',{nonce:key,result:'DENY',reasons:r.reasons});return {decision:'DENY',reasons:r.reasons,non_overridable:true};}
       }
       // frag3ep: the same fragment refusal at EXEC for a board_post card from a declassified-content session (defense if the
@@ -2287,11 +2305,11 @@ export function createGuard(o){
       if(ss.status==='INTENT_FAILED'){trySeal('approval',{nonce:key,result:'DENY',reasons:[SEND_INTENT_SEAL_FAILED]});return {decision:'DENY',reasons:[SEND_INTENT_SEAL_FAILED],non_overridable:true};}
       if(ss.status==='SEAL_INCOMPLETE'){
         if(p.kind==='declassify'&&ps)try{recordDeclassBind(ps,pl,p);}catch{}
-        if(EXTERNAL_TOOLS.has(p.tool)&&ss.delivered)ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
+        if(EXT_SET.has(p.tool)&&ss.delivered)ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
         executed.set(key,{at:iso(now()),kind:p.kind==='declassify'?'declassify':'approve',op:p.tool,recipient:pl.recipientId??pl.args?.to??null,seal:'incomplete'});
         return {decision:SEAL_INCOMPLETE,reasons:[SEAL_INCOMPLETE],kind:p.kind,sent:true,seal:'incomplete'};}   // delivered, completion seal failed: the truth
       if(ss.status==='UNKNOWN'){   // may have been delivered: the card is spent, ledger counts it, never DENY
-        if(EXTERNAL_TOOLS.has(p.tool))ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
+        if(EXT_SET.has(p.tool))ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
         executed.set(key,{at:iso(now()),kind:'approve',op:p.tool,recipient:pl.recipientId??pl.args?.to??null,delivery:'unknown'});
         trySeal('approval',{nonce:key,result:'UNKNOWN_DELIVERY',statement_sha:p.sha,sig_sha:sigSha,mode});
         return unknownResult(ss,{kind:p.kind,test_approval:mode==='test'});}
@@ -2299,12 +2317,18 @@ export function createGuard(o){
         executed.set(key,{at:iso(now()),kind:'approve',op:p.tool,recipient:pl.recipientId??pl.args?.to??null,delivery:'observed'});
         trySeal('approval',{nonce:key,result:'OBSERVED',statement_sha:p.sha,sig_sha:sigSha,mode});
         return observedResult(ss,'APPROVE',{kind:p.kind,test_approval:mode==='test'});}
+      if(ss.status==='STARTED'){   // async/long-running job started: card is spent, caller polls guard_status
+        executed.set(key,{at:iso(now()),kind:p.kind==='declassify'?'declassify':'approve',op:p.tool,recipient:pl.recipientId??pl.args?.to??null,delivery:'started'});
+        if(EXT_SET.has(p.tool))ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
+        trySeal('approval',{nonce:key,result:'STARTED',statement_sha:p.sha,sig_sha:sigSha,mode});
+        const rc0=ss.er&&ss.er.receipt?ss.er.receipt:{};
+        return {decision:'STARTED',reasons:[],kind:p.kind,attempt_ref:ss.receipt?.attempt_ref??ss.intent_id.slice(0,12),record_ref:rc0.job_id??null,job_id:rc0.job_id??null,request_id:rc0.request_id??null,op_kind:rc0.op_kind??null,test_approval:mode==='test',ownership_mocked:ownershipMocked};}
       er=ss.er;
     }else er=EXEC[p.tool]({...wp,statementSha:p.sha});   // 11/24 write-ahead (see finish)
     if(er&&er.ok===false){stamp('approval',{nonce:key,result:'DENY',reasons:['SINK_FAILED']});return {decision:'DENY',reasons:['SINK_FAILED'],...sinkDetail(er.reason,er.actuate===true)};}
     executed.set(key,{at:iso(now()),kind:p.kind==='declassify'?'declassify':'approve',op:p.tool,recipient:pl.recipientId??pl.args?.to??null});   // G5: delivered -> executed first
     if(p.kind==='declassify'&&ps)recordDeclassBind(ps,pl,p);
-    if(EXTERNAL_TOOLS.has(p.tool))ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
+    if(EXT_SET.has(p.tool))ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
     stamp('approval',{nonce:key,result:'EXECUTED',statement_sha:p.sha,sig_sha:sigSha,mode});
     return {decision:'EXECUTED',reasons:[],kind:p.kind,test_approval:mode==='test',ownership_mocked:ownershipMocked,...(wp.path!==pl.path?{value:{path:wp.path}}:{})};
     }finally{leave();}
@@ -2509,7 +2533,8 @@ export function createGuard(o){
     return {decision:'SESSION_CLOSED',reasons:['SESSION_CLOSED']};
   }
 
-  return Object.freeze({startTask,call,approve,reject,withdraw,closeSession,issueAdmin,approveAdmin,rejectAdmin,withdrawAdmin,admin,issueRecipientConfirm,confirmRecipient,issueRecipientRevoke,revokeRecipient,rejectRegistry,withdrawRegistry,issueResendAllow,allowResend,
+  function actuateStatus({request_id,op_kind}={}){if(!ACT_SINK||typeof request_id!=='string'||typeof op_kind!=='string')return null;try{return ACT_SINK.call({op:'actuate_status',request_id,op_kind});}catch{return {ok:false,error:'ACTUATE_STATUS_FAILED'};}}
+  return Object.freeze({startTask,call,approve,reject,withdraw,closeSession,actuateStatus,issueAdmin,approveAdmin,rejectAdmin,withdrawAdmin,admin,issueRecipientConfirm,confirmRecipient,issueRecipientRevoke,revokeRecipient,rejectRegistry,withdrawRegistry,issueResendAllow,allowResend,
 
 
     pendingList:()=>{sweep();return [...pending.values()].filter(p=>p.state==='pending').map(p=>({nonce:p.nonce,statement:p.bytes.toString('utf8')}));},

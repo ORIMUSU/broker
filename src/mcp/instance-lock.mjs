@@ -9,12 +9,27 @@
 // env: {ownerUid (integer, or TEST-ONLY a function path->uid), now (ms), pid, proc (TEST-ONLY {readStat(pid), readBootId()}), fs (TEST-ONLY partial override of the fs calls)}.
 import {openSync,writeSync,readSync,fsyncSync,closeSync,fstatSync,lstatSync,unlinkSync,readFileSync,constants as C} from 'node:fs';
 import {dirname} from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {darwinProcStart} from '../platform.mjs';
 export const LOCK_CODES=Object.freeze({HELD:'STARTUP_LOCK_HELD',PARENT:'STARTUP_LOCK_PARENT',CREATE_FAILED:'STARTUP_LOCK_CREATE_FAILED',BAD:'STARTUP_LOCK_BAD',WRITE_FAILED:'STARTUP_LOCK_WRITE_FAILED',PROC:'STARTUP_LOCK_PROC_UNREADABLE'});
 const L=LOCK_CODES;
 const REAL_FS={openSync,writeSync,readSync,fsyncSync,closeSync,fstatSync,lstatSync,unlinkSync};
 export const BOOT_ID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,PROC_START_RE=/^[0-9]{1,20}$/;
-/** the real /proc reads; both throw when unreadable */
-export const REAL_PROC=Object.freeze({readStat:(pid)=>readFileSync('/proc/'+pid+'/stat','utf8'),readBootId:()=>readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim()});
+/** the real process-start and boot-id reads (Linux: /proc; macOS: ps + sysctl kern.bootsessionuuid); both throw when unreadable */
+export const REAL_PROC=Object.freeze(process.platform==='darwin'?{
+  readStat:(pid)=>{
+    const start=darwinProcStart(Number(pid));
+    if(start===null)throw Object.assign(new Error('ESRCH'),{code:'ESRCH'});
+    return pid+' (p) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 '+start;
+  },
+  readBootId:()=>{
+    const r=spawnSync('/usr/sbin/sysctl',['-n','kern.bootsessionuuid'],{encoding:'utf8',env:{PATH:'/usr/sbin:/usr/bin:/bin',LC_ALL:'C'}});
+    if(r.status!==0)throw new Error('sysctl kern.bootsessionuuid failed');
+    const id=String(r.stdout||'').trim().toLowerCase();
+    if(!BOOT_ID_RE.test(id))throw new Error('invalid kern.bootsessionuuid');
+    return id;
+  }
+}:{readStat:(pid)=>readFileSync('/proc/'+pid+'/stat','utf8'),readBootId:()=>readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim()});
 /** field 22 of a /proc/<pid>/stat text, or null. The comm field (2) may contain spaces and parentheses, so the fields are counted after the LAST ')'. */
 export function parseProcStart(text){
   if(typeof text!=='string')return null;

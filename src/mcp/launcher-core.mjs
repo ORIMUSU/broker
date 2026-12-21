@@ -33,6 +33,7 @@ import {openNonceStoreCore} from './nonce-store-core.mjs';
 import {crossCheckStores} from './owner-clear.mjs';
 import {recordApproveOutcome} from './outcome-map.mjs';
 import {createToolTable} from './tool-table.mjs';
+import {loadMcpManifestTools} from './manifest-tools.mjs';
 import {createGuardHost} from './guard-host.mjs';
 import {createMcpServer} from './server.mjs';
 import {validateArgs} from './validate.mjs';
@@ -41,7 +42,7 @@ import {attachStdio} from './transport.mjs';
 import {createApprovalReceiver,listenApprovalReceiver,openReceiverJournal} from './approval-receiver.mjs';
 export const LAUNCH_CODES=Object.freeze({USAGE:'LAUNCH_USAGE',NO_GUARD:'HOST_WIRING_NOT_IMPLEMENTED',GUARD:'STARTUP_GUARD_FAILED',INTERNAL:'STARTUP_LAUNCH_INTERNAL'});
 export const GATE_CODES=Object.freeze({BLOCKED:'REREQUEST_BLOCKED',FULL:'STORE_FULL',INTEGRITY:'M8_STORE_INTEGRITY',RECORD:'M8_RECORD_FAILED',UNKNOWN_NONCE:'M8_UNKNOWN_NONCE',
-  ARGS:'ARGS_INVALID',DEAD:'SHELL_STOPPED',DUPLICATE:'M8_OUTCOME_DUPLICATE'});
+  ARGS:'ARGS_INVALID',DEAD:'SHELL_STOPPED',DUPLICATE:'M8_OUTCOME_DUPLICATE',HUMAN_REJECTED:'REJECTED_RETRY_BLOCKED'});
 const LC=LAUNCH_CODES,G=GATE_CODES;
 const WRITE_ONCE_CODES=[RUNTIME_CODES.OUTCOME_CONFLICT,RUNTIME_CODES.BLOCK_AFTER_OUTCOME];
 const CODE_RE=/^[A-Z][A-Z0-9_]{0,63}$/;
@@ -65,7 +66,8 @@ export function createBlockGate({host,table,expose,blockStore,nonceStore,onFatal
       if(dead!==null)return deny(G.DEAD);
       if(integrityBad())return stop(G.INTEGRITY);   // re-read both stores before every gated call
       const k=keyOf(tool,args);if(k===null)return deny(G.ARGS);
-      if(blockStore.isBlocked(k.key)!==null)return deny(G.BLOCKED);   // REREQUEST_BLOCKED, durable
+      const blk=blockStore.isBlocked(k.key);
+      if(blk!==null)return deny(blk.cause==='HUMAN_REJECTED'?G.HUMAN_REJECTED:G.BLOCKED);   // durable fail-closed block
       if(blockStore.full())return deny(G.FULL);
       const res=opts===undefined?await host.request(tool,args):await host.request(tool,args,opts);
       if(res&&res.decision==='APPROVE'&&res.pending&&typeof res.pending.nonce==='string')cards.set(res.pending.nonce,k);
@@ -125,16 +127,23 @@ export async function startShellCore(argv,env){
     const w=startupUsageWarning(bs.usage());if(w!==null&&typeof env.warn==='function')env.warn(w);
     const n=openNonceStoreCore(cfg.nonce_store,{...senv,lock});if(!n.ok){undo();return refuse(codeOf(n.code,LC.INTERNAL));}ns=n.store;
     const x=crossCheckStores(bs,ns);if(x!==null){undo();return refuse(x);}
-    let gw;try{gw=await createGuard({config:cfg});}catch{gw=null;}
+    let extraGated=undefined,extraTools=undefined;
+    if(typeof cfg.actuator_manifest==='string'){
+      try{const mt=await loadMcpManifestTools(cfg.actuator_manifest);extraGated=mt.extraGated;extraTools=mt.extraTools;}
+      catch(e){undo();return refuse(codeOf(e?.code,LC.INTERNAL));}
+    }
+    let gw;try{gw=await createGuard({config:cfg,...(extraTools?{extraTools}:{})});}catch{gw=null;}
     if(gw&&typeof gw.close==='function')gwClose=gw.close;
     if(!gw||!gw.guard||typeof gw.guard.approve!=='function'||typeof gw.isExternalSend!=='function'){undo();return refuse(LC.GUARD);}
     let table,host,server;let fatal=null;let onStop=()=>{};
-    try{table=createToolTable({expose:[...cfg.expose],isExternalSend:gw.isExternalSend,pinnedListSha256:cfg.tool_table_pin});}   // pinned
+    try{table=createToolTable({expose:[...cfg.expose],isExternalSend:gw.isExternalSend,pinnedListSha256:cfg.tool_table_pin,...(extraGated?{extraGated}:{})});}   // pinned
     catch(e){undo();return refuse(codeOf(e?.code,LC.INTERNAL));}
     try{host=createGuardHost({guard:gw.guard,sessionId:gw.sessionId,isExternalSend:gw.isExternalSend});}catch(e){undo();return refuse(codeOf(e?.code,LC.INTERNAL));}
     const blockStore=bs,nonceStore=ns;
     const gate=createBlockGate({host,table,expose:cfg.expose,blockStore,nonceStore,onFatal:(code)=>{fatal=code;onStop(code);}});
-    try{server=createMcpServer({host:gate.host,table,now:env.now});}catch(e){undo();return refuse(codeOf(e?.code,LC.INTERNAL));}
+    let receiverJournal=null;
+    const pollJobStatus=(typeof gw.guard.actuateStatus==='function')?({request_id,op_kind})=>gw.guard.actuateStatus({request_id,op_kind}):null;
+    try{server=createMcpServer({host:gate.host,table,now:env.now,isRejectedPendingId:(pid)=>Boolean(receiverJournal&&receiverJournal.isRejectedPendingId(pid)),pollJobStatus});}catch(e){undo();return refuse(codeOf(e?.code,LC.INTERNAL));}
     const nonOverridable=typeof gw.nonOverridable==='string'?gw.nonOverridable:undefined;
     let closed=false;let receiverClose=null;
     const session=Object.freeze({
@@ -150,8 +159,29 @@ export async function startShellCore(argv,env){
         if(r&&r.ok===false&&WRITE_ONCE_CODES.includes(r.code))return {ok:false,code:G.DUPLICATE};   // the first outcome stays; nothing overwritten
         if(!r||r.ok!==true){gate.stop(G.RECORD);return {ok:false,code:G.RECORD};}   // write failed -> the shell stops
         if(r.recorded===false)return {ok:true,recorded:false};
-        try{server.trusted.recordOutcome(nonce,{status:r.status});}catch{}                                  // the in-memory display copy, AFTER the durable record 
-        return {ok:true,status:r.status};
+        const isStarted=Boolean(ret&&typeof ret==='object'&&ret.decision==='STARTED');
+        try{server.trusted.recordOutcome(nonce,isStarted?{status:'started',record_ref:ret.record_ref??ret.job_id??null,job_id:ret.job_id??ret.record_ref??null,request_id:ret.request_id??null,op_kind:ret.op_kind??null}:{status:r.status});}catch{}                                  // the in-memory display copy, AFTER the durable record 
+        return {ok:true,status:isStarted?'started':r.status,...(isStarted&&ret.job_id?{job_id:ret.job_id}:{})};
+      },
+      /** durable human-rejection recorder: blocks identical re-requests across restarts, records OWNER_DENIED outcome, withdraws card */
+      denyAndRecord:(nonce)=>{
+        if(closed||gate.dead()!==null)return false;
+        const k=typeof nonce==='string'?gate.cardOf(nonce):null;
+        if(k!==null){
+          const nh=approvalNonceHash(nonce);
+          try{
+            const ex=blockStore.isBlocked(k.key);
+            if(!(ex&&ex.cause==='HUMAN_REJECTED'&&ex.nh===nh)){
+              const b=blockStore.recordBlock({key:k.key,cause:'HUMAN_REJECTED',nh,tool:k.tool});
+              if(!b||!b.ok){gate.stop(G.RECORD);return false;}
+            }
+            if(blockStore.outcomeOf(nh)===null){
+              const o=blockStore.recordOutcome({nh,status:'refused',code:'OWNER_DENIED',attempt_ref:'none'});
+              if(!o||!o.ok){gate.stop(G.RECORD);return false;}
+            }
+          }catch{gate.stop(G.RECORD);return false;}
+        }
+        return gate.host.withdraw(nonce);
       },
       /** null, or the code that stopped the session */
       stopped:()=>fatal,
@@ -163,8 +193,8 @@ export async function startShellCore(argv,env){
       const live=()=>{let l;try{l=gw.guard.pendingList();}catch{return [];}if(!Array.isArray(l))return [];
         return l.filter((p)=>p&&typeof p.nonce==='string'&&gate.cardOf(p.nonce)!==null).map((p)=>({nonce:p.nonce,statement:typeof p.statement==='string'?p.statement:Buffer.from(p.statement??'').toString('utf8'),
           pending_id:server.trusted.pendingIdOf(p.nonce)})).filter((c)=>typeof c.pending_id==='string');};
-      let journal=null;if(cfg.approval_receiver.journal_path){try{journal=openReceiverJournal(cfg.approval_receiver.journal_path);}catch{session.close();return refuse('M8_RECEIVER_JOURNAL_FAILED');}}
-      const rcv=createApprovalReceiver({cards:live,journal,approve:(n,s,o)=>session.approveAndRecord(n,s,o),withdraw:(n)=>gate.host.withdraw(n),
+      if(cfg.approval_receiver.journal_path){try{receiverJournal=openReceiverJournal(cfg.approval_receiver.journal_path);}catch{session.close();return refuse('M8_RECEIVER_JOURNAL_FAILED');}}
+      const rcv=createApprovalReceiver({cards:live,journal:receiverJournal,approve:(n,s,o)=>session.approveAndRecord(n,s,o),withdraw:(n)=>gate.host.withdraw(n),deny:(n)=>session.denyAndRecord(n),
         refused:(n,code)=>server.trusted.recordOutcome(n,{status:'refused',code}),now:typeof env.receiverNow==='function'?env.receiverNow:env.now});   // receiverNow: TEST-ONLY clock seam
       const lr=await listenApprovalReceiver(rcv,cfg.approval_receiver.socket_path,{uid:typeof env.ownerUid==='number'?env.ownerUid:process.getuid()});
       if(!lr.ok){session.close();return refuse(lr.code,lr.detail);}

@@ -6,14 +6,15 @@
 import {createConnection} from 'node:net';
 import {lstatSync} from 'node:fs';
 import {SINK_CODES,bodyOk,bodySha256} from './sink.mjs';
+import {socketPathMax} from '../platform.mjs';
 const HEX64=/^[0-9a-f]{64}$/;
 const KEYS=['v','sink','witness_key_id','wseq','journal','seq','last_mac','body_sha256','ts','witness_mac'].sort().join(',');
 const fail=(code)=>Object.assign(Error(code),{code});
 /** @param {{socket:string, keyId:string, id?:string, timeoutMs?:number}} o */
 export function createWitnessSocketSink({socket,keyId,id='witness',timeoutMs=5000}){
   // a Unix socket path must fit sockaddr_un.sun_path (107 bytes plus the NUL on Linux); the refusal names the length and the limit
-  if(typeof socket==='string'&&Buffer.byteLength(socket)>107)throw Object.assign(fail(SINK_CODES.BAD),{detail:'the witness socket path is too long: '+Buffer.byteLength(socket)+' bytes (the Unix-socket limit is 107 bytes)'});
-  if(typeof socket!=='string'||!socket.startsWith('/')||Buffer.byteLength(socket)>107||typeof keyId!=='string'||!/^[0-9a-f]{32}$/.test(keyId)||
+  {const sm=socketPathMax();if(typeof socket==='string'&&Buffer.byteLength(socket)>sm)throw Object.assign(fail(SINK_CODES.BAD),{detail:'the witness socket path is too long: '+Buffer.byteLength(socket)+' bytes (the Unix-socket limit is '+sm+' bytes)'});}
+  if(typeof socket!=='string'||!socket.startsWith('/')||Buffer.byteLength(socket)>socketPathMax()||typeof keyId!=='string'||!/^[0-9a-f]{32}$/.test(keyId)||
     typeof id!=='string'||!/^[a-z][a-z0-9-]{0,31}$/.test(id)||!Number.isInteger(timeoutMs)||timeoutMs<100||timeoutMs>60000)throw fail(SINK_CODES.BAD);
   const seen=new Map();   // journal -> highest witness sequence number confirmed so far (this process)
   function call(q){return new Promise((resolve)=>{let buf='',done=false;

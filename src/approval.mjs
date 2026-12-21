@@ -14,11 +14,12 @@ export function buildStatement(f){
   if(f.aggregate)obj.aggregate=f.aggregate;   // only present when the aggregate rule fired
   if(f.send_binding!==undefined){obj.text_recipient=f.text_recipient;obj.send_binding=f.send_binding;}   // only on sends to a text-derived recipient
   if(f.prior_denial)obj.prior_denial=f.prior_denial;   // only on a re-ask after a human denial in the lineage (counts only)
-  if(Array.isArray(f.number_origins))obj.number_origins=f.number_origins;   // origin labels + ‹数字N› only; never raw values
+  if(Array.isArray(f.number_origins))obj.number_origins=f.number_origins;   // origin labels + redacted digit placeholders only; never raw values
   if(f.kind==='declassify'){obj.handoff_to=f.handoff_to;obj.covers=f.covers;obj.task_numbers=f.task_numbers;}
   // optional bind_sha256 (sha256 of the actuator's declared bind). The Guard's decision path does not set this today
   // (it would need the Broker's resolveTarget before the card is issued). When present, the Broker requires it to match.
   if(typeof f.bind_sha256==='string')obj.bind_sha256=f.bind_sha256;
+  if(typeof f.preview_sha256==='string')obj.preview_sha256=f.preview_sha256;
   // optional op_kind: the Broker operation kind a Broker card is for (set by the Guard for every Broker operation). When present, the
   // Broker and the receiver require it to equal the operation being run.
   if(typeof f.op_kind==='string')obj.op_kind=f.op_kind;

@@ -14,6 +14,7 @@ import {parseArgs} from 'node:util';
 import {isAbsolute,normalize} from 'node:path';
 import {lstatSync,readFileSync,writeFileSync,chmodSync} from 'node:fs';
 import {initWitness,openWitness,serveWitness} from '../src/anchor/witness-server.mjs';
+import {socketPathMax,darwinCoreZero} from '../src/platform.mjs';
 const say=(o)=>process.stdout.write(JSON.stringify(o)+'\n');
 const die=(rc,code)=>{say({ok:false,code});process.exit(rc);};
 let a;try{a=parseArgs({allowPositionals:true,options:{dir:{type:'string'},socket:{type:'string'},'allowed-uid':{type:'string'},'peercred-helper':{type:'string'},
@@ -26,13 +27,21 @@ if(cmd==='check'||cmd==='key-id'){const O=openWitness(V.dir,{readOnly:cmd==='key
 // serve
 if(!abs(V.socket))die(2,'WITNESS_USAGE');
 // a Unix socket path must fit sockaddr_un.sun_path (107 bytes plus the NUL on Linux): same code as before, now with the length and the limit
-{const n=Buffer.byteLength(V.socket);if(n>107){say({ok:false,code:'WITNESS_SOCKET_BAD',message:'--socket path too long: '+n+' bytes (the Unix-socket limit is 107 bytes)',next:'use a shorter --socket path'});process.exit(2);}}
+{const sm=socketPathMax(),n=Buffer.byteLength(V.socket);if(n>sm){say({ok:false,code:'WITNESS_SOCKET_BAD',message:'--socket path too long: '+n+' bytes (the Unix-socket limit is '+sm+' bytes)',next:'use a shorter --socket path'});process.exit(2);}}
 const REEXEC='IMMUNE_GUARD_WITNESS_NODUMP_REEXEC';
 const coreZero=()=>{try{const l=readFileSync('/proc/self/limits','utf8').split('\n').find((x)=>x.startsWith('Max core file size'));const f=l.slice(18).trim().split(/\s+/);return f[0]==='0'&&f[1]==='0';}catch{return false;}};
 const nonDumpable=()=>{try{return process.getuid()!==0&&lstatSync('/proc/self/environ').uid===0;}catch{return false;}};
 if(V.preload!==undefined){
   if(!abs(V.preload))die(2,'WITNESS_PRELOAD_BAD');
-  if(!(coreZero()&&nonDumpable())){
+  if(process.platform==='darwin'){
+    let st;try{st=lstatSync(V.preload);}catch{die(2,'WITNESS_PRELOAD_BAD');}
+    if(st.isSymbolicLink()||!st.isFile()||(st.uid!==process.getuid()&&st.uid!==0)||(st.mode&0o022))die(2,'WITNESS_PRELOAD_BAD');
+    if(!darwinCoreZero()){
+      if(process.env[REEXEC]==='1')die(2,'WITNESS_DUMPABLE');
+      if(typeof process.execve!=='function')die(2,'WITNESS_NODE_TOO_OLD');
+      try{process.execve('/bin/sh',['/bin/sh','-c','ulimit -c 0 && exec "$@"','--',process.execPath,...process.execArgv,...process.argv.slice(1)],{...process.env,[REEXEC]:'1'});}catch{die(2,'WITNESS_DUMPABLE');}
+    }
+  }else if(!(coreZero()&&nonDumpable())){
     if(process.env[REEXEC]==='1')die(2,'WITNESS_DUMPABLE');
     let st;try{st=lstatSync(V.preload);}catch{die(2,'WITNESS_PRELOAD_BAD');}
     if(st.isSymbolicLink()||!st.isFile()||(st.uid!==process.getuid()&&st.uid!==0)||(st.mode&0o022))die(2,'WITNESS_PRELOAD_BAD');

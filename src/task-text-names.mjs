@@ -1,12 +1,12 @@
 // File names a signed task text spells, found by a linear hand-written scanner.
 // Same matches, in the same order, as
-//   [...text.matchAll(/[^\s、。，,「」『』()（）:：]+?\.(?:md|txt|html?|csv|json)(?![\w.])/gu)].map(m=>m[0])
+//   matches file names separated by ASCII or CJK whitespace/punctuation ending in .md/.txt/.htm/.html/.csv/.json
 // (that lazy form retries every start position of a long run without a valid extension, quadratic on signer-controlled
 // text). Equivalence with that regex was checked on generated inputs.
 //
 // How the regex behaves, which the scanner reproduces:
 //  - a match starts at the leftmost position i >= the end of the previous match whose character is a name character (not
-//    whitespace / 、。，,「」『』()（）:：), and ends at the FIRST valid dot j > i reached without crossing a non-name character
+//    whitespace or ASCII/CJK punctuation), and ends at the FIRST valid dot j > i reached without crossing a non-name character
 //    (lazy +?), plus the extension;
 //  - a dot is valid when an extension follows (md, txt, html, htm, csv, json; html is tried before htm) and the character after
 //    it is not [A-Za-z0-9_.] (or the text ends). The dot and extension letters are themselves name characters;

@@ -1,25 +1,51 @@
-# Documentation index
+# Documentation index (`0.4.0-rc1`)
 
-Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.md).
+Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.md). Supported systems: Linux (`light` and `strict`), macOS (`light` only), Windows via WSL2 on the Linux filesystem.
+
+## Get started
+
+| Goal | Document |
+|---|---|
+| Understand what Guard protects and try it in 1 minute | [README](../README.md) |
+| Install from the release archive, create a workspace, connect a client | [Quickstart](../QUICKSTART.md) |
+| Connect Cursor / Claude Desktop to the Broker MCP server, pin tools, configure the generic MCP gate | [MCP Quickstart](MCP-QUICKSTART.md) |
+| Fix a first-run error | [Troubleshooting](TROUBLESHOOTING.md) |
+| Common questions | [FAQ](FAQ.md) |
+
+## Add and verify operations
+
+| Goal | Document |
+|---|---|
+| Enable one of the 13 built-in operations, or add a custom external operation | [Add-Operation Guide](ADD-OPERATION-GUIDE.md), `node bin/guard.mjs add --list` |
+| The Common Spec v2 contract (Manifest v2, Grant v2, Evidence Tiers, async jobs and read-back) | [Common Spec v2](COMMON-SPEC-V2.md) |
+| Reference archetypes: Money, State Change, Delete, Send | [Stripe Refund](../examples/ops/stripe-test-refund/README.md), [Issue Update](../examples/ops/ghstate-issue-update/README.md), [Object Delete](../examples/ops/objstore-delete/README.md), [Webhook Send](../examples/ops/webhook-send/README.md) |
+| Async staging deployment with independent artifact SHA read-back | [Staging Deploy](../examples/ops/staging-deploy/README.md) |
+| Broker actuator configuration examples | [Actuator config](../examples/actuator-config/README.md) |
+| Memory servers behind the generic MCP gate: ledger, grant_id rule, hand clean-up | [Memory operations](MEMORY-OPS.md) |
+
+## Security, limits and verification
+
+| Goal | Document |
+|---|---|
+| Security model and threat model | [Security Model](SECURITY-MODEL.md), [Threat Model](THREAT-MODEL.md) |
+| What Guard does not protect, and known limits | [Limitations](LIMITATIONS.md) |
+| What was verified, and how | [Verification](VERIFICATION.md), [Metrics](METRICS.md) |
+| Data handling | [Privacy](PRIVACY.md) |
+| Report a vulnerability | [Security policy](../SECURITY.md) |
+
+## Reference and background
 
 | Topic | Document |
 |---|---|
-| What this is / is not | [README](../README.md#what-this-is) |
-| Limits of this Technical Preview | [Limitations](LIMITATIONS.md) |
-| Security and threat model | [Security Model](SECURITY-MODEL.md), [Threat Model](THREAT-MODEL.md) |
-| Data handling | [Privacy](PRIVACY.md) |
-| Public API (preview, not a stability promise) | [API](API.md) |
 | Architecture | [Architecture](ARCHITECTURE.md) |
 | CLI output, `explain`, `status`, exit codes | [Explain](EXPLAIN.md) |
+| Public API (preview, not a stability promise) | [API](API.md) |
 | Concept demo | [Demo](DEMO.md) |
 | GitHub metadata mapping | [GitHub](GITHUB.md) |
-| Discord Webhook Broker pack (Linux preview): setup and limits | [Discord Quickstart](DISCORD-QUICKSTART.md) |
-| First-run errors and fixes (demo, CLI, Broker, Discord) | [Troubleshooting](TROUBLESHOOTING.md) |
-| What was verified, and how | [Verification](VERIFICATION.md), [Metrics](METRICS.md) |
-| Memory servers behind the generic MCP gate: ledger, grant_id rule, hand clean-up | [Memory operations](MEMORY-OPS.md) |
-| Versions | [Versioning](VERSIONING.md) |
+| Discord Webhook Broker pack: setup and limits | [Discord Quickstart](DISCORD-QUICKSTART.md) |
+| Generic Actuator v1 (historical v1 summary) | [Generic v1 Summary](GENERIC-V1-SUMMARY.md) |
+| Versions and release history | [Versioning](VERSIONING.md), [Changelog](../CHANGELOG.md) |
 | Advanced capabilities (not in this repository) | [Advanced](ADVANCED.md) |
 | Shadow Pilot | [Pilot](PILOT.md) |
-| FAQ | [FAQ](FAQ.md) |
 | Roadmap (no commitments) | [Roadmap](../ROADMAP.md) |
-| Contributing and security reporting | [CONTRIBUTING](../CONTRIBUTING.md), [SECURITY](../SECURITY.md), [Code of Conduct](../CODE_OF_CONDUCT.md) |
+| Contributing | [CONTRIBUTING](../CONTRIBUTING.md), [Code of Conduct](../CODE_OF_CONDUCT.md) |

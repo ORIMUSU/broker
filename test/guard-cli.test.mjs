@@ -28,7 +28,7 @@ test('first run: guard init (nothing to edit) -> guard try (card, owner signatur
   for(const f of ['guard.json','owner/owner_ed25519','owner/allowed_signers','broker/guard-broker.json','broker/evidence-hmac.key','charter/MANIFEST.sig','mcp/guard-mcp.json','client/cursor-mcp.json','sandbox/remote.git/HEAD'])
     assert.ok(existsSync(join(d,f)),f);
   assert.equal(statSync(d).mode&0o777,0o700);assert.equal(statSync(join(d,'broker','evidence-hmac.key')).mode&0o777,0o600);
-  const cj=JSON.parse(readFileSync(join(d,'client','cursor-mcp.json'),'utf8'));assert.deepEqual(cj.mcpServers['immune-guard'].args,[join(ROOT,'bin','guard-mcp.mjs'),join(d,'mcp','guard-mcp.json')]);
+  const cj=JSON.parse(readFileSync(join(d,'client','cursor-mcp.json'),'utf8'));assert.deepEqual(cj.mcpServers['orimusu-broker'].args,[join(ROOT,'bin','guard-mcp.mjs'),join(d,'mcp','guard-mcp.json')]);
   // no terminal and no --yes: nothing is signed or pushed
   const t0=guard('try','--dir',d);assert.equal(t0.rc,1,t0.out+t0.err);assert.ok(t0.out.includes('no terminal to ask on: nothing signed or pushed'),t0.out);assert.ok(t0.out.includes('--yes'));
   for(const s of ['owner signed the card','EXECUTED'])assert.ok(!t0.out.includes(s),s);
@@ -76,8 +76,8 @@ function mcpSession(command,args,env,msgs,ms=20000){return new Promise((res,rej)
   next();});}
 test('the client snippet from guard init starts guard-mcp as written (light profile): initialize and tools/list answer, the boundary warning is shown, clean exit',async()=>{
   const d=join(base,'ws6');assert.equal(guard('init','--dir',d,'--client','generic').rc,0);
-  const snip=JSON.parse(readFileSync(join(d,'client','mcp-client.json'),'utf8')).mcpServers['immune-guard'];
-  assert.equal(snip.command,'node');assert.deepEqual(snip.args,[join(ROOT,'bin','guard-mcp.mjs'),join(d,'mcp','guard-mcp.json')]);
+  const snip=JSON.parse(readFileSync(join(d,'client','mcp-client.json'),'utf8')).mcpServers['orimusu-broker'];
+  assert.equal(snip.command,process.execPath);assert.deepEqual(snip.args,[join(ROOT,'bin','guard-mcp.mjs'),join(d,'mcp','guard-mcp.json')]);
   const doc=JSON.parse(guard('doctor','--dir',d,'--json').out);assert.equal(doc.checks.find((c)=>c.name==='MCP shell config').st,'PASS');
   const u=guard('up','--dir',d);assert.equal(u.rc,0,u.err);const pid=Number(readFileSync(join(d,'run','broker.pid'),'utf8'));started.push(pid);
   try{
@@ -98,7 +98,7 @@ test('the client snippet from guard init starts guard-mcp as written (light prof
 });
 test('without the Broker running the snippet refuses with one code and a next step (nothing half-started)',async()=>{
   const d=join(base,'ws7');assert.equal(guard('init','--dir',d).rc,0);
-  const snip=JSON.parse(readFileSync(join(d,'client','mcp-client.json'),'utf8')).mcpServers['immune-guard'];
+  const snip=JSON.parse(readFileSync(join(d,'client','mcp-client.json'),'utf8')).mcpServers['orimusu-broker'];
   const s=await mcpSession(snip.command,snip.args,{...process.env,IMMUNE_MCP_HINTS:'1'},[]);
   assert.equal(s.code,2);assert.equal(s.got.length,0);assert.match(s.err,/^STARTUP_GUARD_FAILED|^PROD_HOST_SOCKET_BAD|\nSTARTUP_GUARD_FAILED|\nPROD_HOST_SOCKET_BAD/);
   assert.match(s.err,/GUARD_HINT: the Broker may not be running.*guard up --dir/,'the next step names guard up');

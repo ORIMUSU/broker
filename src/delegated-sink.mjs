@@ -95,7 +95,7 @@ export function createActuatorSink({brokerSocket=process.env[BROKER_SOCKET_ENV],
   let latched=false;
   function call(msg){
     if(latched)throw fail('ACTUATE_CHANNEL_DOWN');
-    const m=msg&&typeof msg==='object'?msg:{};if(m.op!=='actuate'&&m.op!=='actuate_prepare')throw fail('ACTUATE_OP_BAD');
+    const m=msg&&typeof msg==='object'?msg:{};if(m.op!=='actuate'&&m.op!=='actuate_prepare'&&m.op!=='actuate_status')throw fail('ACTUATE_OP_BAD');
     const ds=D.get(m.op_kind);if(!ds)return {ok:true,verdict:'DENIED',reason:'NO_DELEGATION',reasons:['NO_DELEGATION']};
     // a grant id goes only with actuate, never with an owner-signed statement (one or the other), and only in its fixed form
     if(m.grant_id!==undefined&&(m.op!=='actuate'||typeof m.grant_id!=='string'||!/^[0-9a-f]{16,64}$/.test(m.grant_id)))return {ok:true,verdict:'DENIED',reason:'GRANT_ID_BAD',reasons:['GRANT_ID_BAD']};

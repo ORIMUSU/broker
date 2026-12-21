@@ -1,0 +1,18 @@
+{
+  "v": 2,
+  "operations": {
+    "deploy.staging_release": {
+      "module": "staging-deploy.mjs",
+      "risk_class": "state_change",
+      "reversible": true,
+      "execution_mode": "async",
+      "precondition_mode": "broker_recheck",
+      "max_evidence_tier": "E3",
+      "settle_delay_s": 0,
+      "pending_max_s": 3600,
+      "reconcile": {
+        "lookup": "attempt_key"
+      }
+    }
+  }
+}

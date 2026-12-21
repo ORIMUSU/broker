@@ -4,8 +4,8 @@
 //   binding_sha256   = sha256(canon(binding))                                                   — known AFTER the card is issued
 // pre_state comes from the card the Guard issued through the Broker's actuate_prepare: target_id (statement.recipient.id) and the
 // Broker's bind_sha256 (sha256 of the actuator's declared bind: real paths, pre-execution sha / old ref SHA, content sha, ...).
-// 確定 (code): the Broker recomputes bind_sha256 at actuate time and refuses a missing / different value (IFC_PROOF_INCOMPLETE /
-// IFC_PROOF_MISMATCH), and re-resolves right before execution (TARGET_CHANGED). 推測: the shell binding adds NO security boundary
+// Confirmed (code): the Broker recomputes bind_sha256 at actuate time and refuses a missing / different value (IFC_PROOF_INCOMPLETE /
+// IFC_PROOF_MISMATCH), and re-resolves right before execution (TARGET_CHANGED). Note: the shell binding adds NO security boundary
 // (it lives in the agent's process); it is a consistency record so one pending_id names exactly one (tool, schema, args, pre-state).
 import {canon,sha256,HEX64} from './canon.mjs';
 export const BIND_V='immune-mcp-bind-v1';

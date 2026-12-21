@@ -12,12 +12,14 @@
 import {canon,sha256} from './canon.mjs';
 import {openJournal,journalWrite,anchorBodyOf,canonLine} from './actuator-journal.mjs';
 import {basename} from 'node:path';
-import {checkDelegation,checkTarget,checkTargetScope} from './delegation.mjs';
+import {checkDelegation,checkTarget,checkTargetScope,buildE1OptInStatement,E1_OPTIN_NS} from './delegation.mjs';
 import {buildActuateStatement,nsForMode,principalForMode,preCheckGuardProof,matchGuardProof,declaredBind,bindSha256,refundOfBind,buildBatchStatement,BATCH_MAX} from './actuate-approval.mjs';
 import {parseGrantStatement,grantCovers,grantTargetProblem,grantTargetProtected,grantOpProblem,grantBudgetProblem,grantSummary,GRANT_LIMITS,GRANT_HIGH_RISK_OPS} from './grant.mjs';
 import {notifyMeta} from './notify-hook.mjs';
 import {targetOf,contentOf,boundLineOf,resolvesOverNetwork} from './actuate-target.mjs';
 import {AXES,TARGET_NS} from './actuators/index.mjs';
+import {OP_KINDS,EVIDENCE_RANK} from './actuator-types.mjs';
+import {deriveCoreBudget,buildCorePreview} from './actuate-preview.mjs';
 import {ownerApprovalRequired} from './flow.mjs';
 import {randomBytes} from 'node:crypto';
 import {readFileSync} from 'node:fs';
@@ -74,24 +76,45 @@ function spec(){
       else if(r.type==='burn'){const c=st.cards.get(r.request_id);if(c)c.state='burned';}
       else if(r.type==='reject'){const c=st.cards.get(r.request_id);if(c)c.state='rejected';if(r.deny_k)st.rejected.add(r.deny_k);}
       // grants: registered once, every use counted from its own line (so a restart rebuilds the spent budget), revocation is final
-      else if(r.type==='grant'){if(!st.grants.has(r.grant_id))st.grants.set(r.grant_id,{grant_id:r.grant_id,agent:r.agent,op_kind:r.op_kind,target_kind:r.target_kind,
-        target_pattern:r.target_pattern,max_uses:r.max_uses,per_window:r.per_window??null,max_bytes:r.max_bytes??undefined,issued_at:r.issued_at,expires_at:r.expires_at,
-        issued_ms:Date.parse(r.issued_at),expires_ms:Date.parse(r.expires_at),uses:0,times:[],revoked:false});}
-      else if(r.type==='grant-use'){const g=st.grants.get(r.grant_id);if(g){g.uses++;g.times.push(Number.isFinite(r.t)?r.t:Date.parse(r.at));if(g.times.length>GRANT_LIMITS.max_uses)g.times.shift();}}
+      else if(r.type==='grant'){if(!st.grants.has(r.grant_id))st.grants.set(r.grant_id,{v:r.v??1,grant_id:r.grant_id,agent:r.agent,op_kind:r.op_kind,target_kind:r.target_kind,
+        target_pattern:r.target_pattern,max_uses:r.max_uses,budget:r.budget??null,...(r.v===2&&r.allow_high_risk===true?{allow_high_risk:true}:{}),per_window:r.per_window??null,max_bytes:r.max_bytes??undefined,issued_at:r.issued_at,expires_at:r.expires_at,
+        issued_ms:Date.parse(r.issued_at),expires_ms:Date.parse(r.expires_at),uses:0,times:[],reserved:new Map(),committed_total:0,reserved_total:0,window_entries:[],last_t:0,revoked:false});}
+      else if(r.type==='grant-use'){const g=st.grants.get(r.grant_id);if(g){const ts=Math.max(Number.isFinite(r.t)?r.t:Date.parse(r.at),g.last_t??0);g.last_t=ts;g.uses++;g.times.push(ts);if(g.times.length>GRANT_LIMITS.max_uses)g.times.shift();}}
+      else if(r.type==='grant-reserve'){const g=st.grants.get(r.grant_id);if(g&&typeof r.attempt_id==='string'&&!g.reserved.has(r.attempt_id)){
+        const ts=Math.max(Number.isFinite(r.t)?r.t:Date.parse(r.at),g.last_t??0);g.last_t=ts;
+        g.uses++;g.times.push(ts);if(g.times.length>GRANT_LIMITS.max_uses)g.times.shift();
+        const amt=Number.isSafeInteger(r.amount)?r.amount:0;
+        g.reserved.set(r.attempt_id,{amount:amt,unit:r.unit??null,t:ts,state:'reserved'});
+        g.reserved_total=(g.reserved_total??0)+amt;
+        g.window_entries.push({attempt_id:r.attempt_id,t:ts,amount:amt});}}
+      else if(r.type==='grant-commit'){const g=st.grants.get(r.grant_id);const rv=g&&g.reserved.get(r.attempt_id);if(rv&&rv.state==='reserved'){
+        rv.state='committed';g.reserved_total=Math.max(0,(g.reserved_total??0)-rv.amount);g.committed_total=(g.committed_total??0)+rv.amount;}}
+      else if(r.type==='grant-release'){const g=st.grants.get(r.grant_id);const rv=g&&g.reserved.get(r.attempt_id);if(rv&&rv.state==='reserved'){
+        rv.state='released';g.reserved_total=Math.max(0,(g.reserved_total??0)-rv.amount);g.uses=Math.max(0,g.uses-1);
+        g.window_entries=g.window_entries.filter((e)=>e.attempt_id!==r.attempt_id);}}
       else if(r.type==='grant-revoke'){const g=st.grants.get(r.grant_id);if(g)g.revoked=true;}
       // policy changes (delegations file, Broker settings): the journal keeps the last journaled state, so the next change is a diff against it
       else if(r.type==='policy-change'){if(r.what==='delegations'){const m=new Map(st.policy.dels??[]);for(const x of r.removed??[])m.delete(x.delegation_sha);
           for(const x of r.added??[])m.set(x.delegation_sha,x.record);st.policy.dels=[...m];st.policy.dels_sha=r.after_sha256??null;}
         else if(r.what==='broker-settings')st.policy.config=r.after??null;}
       else if(r.type==='batch-approve')st.batches.add(r.batch_k);
-      else if(r.type==='begin'){st.nBegin++;st.attempts.set(r.attempt_id,{outcome:'PENDING',op_kind:r.op_kind,ref:r.ref,body_k:r.body_k,plan_k:r.plan_k,req_k:r.req_k??null,target_id:typeof r.target_id==='string'?r.target_id:null});}
+      else if(r.type==='begin'){st.nBegin++;st.attempts.set(r.attempt_id,{outcome:'PENDING',op_kind:r.op_kind,ref:r.ref,body_k:r.body_k,plan_k:r.plan_k,req_k:r.req_k??null,delegation_k:typeof r.delegation_k==='string'?r.delegation_k:null,target_id:typeof r.target_id==='string'?r.target_id:null,lookup_k:typeof r.lookup_k==='string'?r.lookup_k:null,claims_k:typeof r.claims_k==='string'?r.claims_k:null,claim_keys:Array.isArray(r.claim_keys)?r.claim_keys:[],grant_id:typeof r.grant_id==='string'?r.grant_id:null,begin_ms:Number.isFinite(r.begin_ms)?r.begin_ms:Date.parse(r.at),preview_sha256:typeof r.preview_sha256==='string'?r.preview_sha256:null});}
       else if(r.type==='proof_conflict')st.conflicts.set(r.request_id,{attempt_id:r.attempt_id,request_id:r.request_id,at:r.at});
-      else if(r.type==='end'){const a=st.attempts.get(r.attempt_id)??{};Object.assign(a,{outcome:r.outcome,record_ref:r.record_ref??null,claims_k:r.claims_k??null,claim_keys:r.claim_keys??[],code:r.code??null,resp:r.resp??null});
-        st.attempts.set(r.attempt_id,a);if(r.outcome==='UNKNOWN'&&a.body_k)st.unknownByBody.set(a.body_k,r.attempt_id);}
-      else if(r.type==='verify'){const a=st.attempts.get(r.attempt_id);if(a)a.verify=r.result;}
+      else if(r.type==='end'){const a=st.attempts.get(r.attempt_id)??{};Object.assign(a,{outcome:r.outcome,record_ref:r.record_ref??null,claims_k:r.claims_k??a.claims_k??null,claim_keys:(Array.isArray(r.claim_keys)&&r.claim_keys.length)?r.claim_keys:(a.claim_keys??[]),code:r.code??null,resp:r.resp??null,...(r.outcome==='PENDING'?{job_status:typeof r.job_status==='string'?r.job_status:'started'}:{})});
+        if(r.outcome==='PENDING'&&!a.pending_since)a.pending_since=Date.parse(r.at);
+        st.attempts.set(r.attempt_id,a);if((r.outcome==='UNKNOWN'||r.outcome==='PENDING')&&a.body_k)st.unknownByBody.set(a.body_k,r.attempt_id);}
+      else if(r.type==='verify'){const a=st.attempts.get(r.attempt_id);if(a){a.verify=r.result;if(typeof r.evidence_tier==='string')a.evidence_tier=r.evidence_tier;if(typeof r.job_status==='string')a.job_status=r.job_status;if(typeof r.error_code==='string')a.error_code=r.error_code;if(typeof r.mismatch_code==='string')a.mismatch_code=r.mismatch_code;if(typeof r.expected_env==='string')a.expected_env=r.expected_env;if(typeof r.observed_env==='string')a.observed_env=r.observed_env;if(typeof r.expected_artifact_sha==='string')a.expected_artifact_sha=r.expected_artifact_sha;if(typeof r.observed_artifact_sha==='string')a.observed_artifact_sha=r.observed_artifact_sha;if(typeof r.readback_at==='string')a.readback_at=r.readback_at;}}
       else if(r.type==='resolve'){const a=st.attempts.get(r.attempt_id);if(a)a.resolved=r.resolution;for(const [b,id] of st.unknownByBody)if(id===r.attempt_id)st.unknownByBody.delete(b);}
     },
-    afterLoad(st){for(const [id,a] of st.attempts)if(a.outcome==='PENDING'){a.outcome='UNKNOWN';a.why='BROKER_RESTART_MID_SEND';if(a.body_k)st.unknownByBody.set(a.body_k,id);}}};
+    afterLoad(st){
+      for(const [id,a] of st.attempts)if(a.outcome==='PENDING'){a.midSend=true;a.outcome='UNKNOWN';a.why='BROKER_RESTART_MID_SEND';if(a.body_k)st.unknownByBody.set(a.body_k,id);}
+      st.orphanReservations=[];
+      for(const [gid,g] of st.grants){
+        for(const [aid,rv] of g.reserved){
+          if(rv.state==='reserved'&&!st.attempts.has(aid))st.orphanReservations.push({grant_id:gid,attempt_id:aid});
+        }
+      }
+    }};
 }
 
 /**
@@ -100,6 +123,12 @@ function spec(){
  */
 // The fields an actuate / actuate_prepare request may carry, and the argument names each built-in operation kind takes. Anything else
 // is refused before the target is resolved (an unknown field is never silently ignored). Kinds not listed here keep their own checks.
+export const RESOLVE_MAGIC='IMMUNE-GUARD-RESOLVE-v1\n';
+export function buildResolveStatement({attempt_id,resolution}={}){
+  if(typeof attempt_id!=='string'||!ID_RE.test(attempt_id))throw fail('ATTEMPT_ID_BAD');
+  if(resolution!=='delivered'&&resolution!=='not_delivered')throw fail('RESOLUTION_BAD');
+  return Buffer.from(RESOLVE_MAGIC+canon({v:1,attempt_id,resolution})+'\n','utf8');
+}
 export const REQUEST_FIELDS=Object.freeze(['op','id','request_id','agent','op_kind','delegation_sha','args','proof','grant_id']);
 export const ARG_KEYS=Object.freeze({
   'git.push':['ref','path','content','force'],'git.push_commits':['ref','new_sha','bundle','create','force'],
@@ -125,11 +154,25 @@ export function requestShapeBad(r,op,act){
   return Object.keys(a).some((k)=>!keys.includes(k))?'ARGS_UNKNOWN_FIELD':null;
 }
 export function createActuatorEngine(o){
-  const now=o.now??Date.now,hmac=o.hmac,cardTtlMs=o.cardTtlMs??600000,execTimeoutMs=o.execTimeoutMs;   // undefined: each actuator's meta.exec_timeout_ms (src/actuate-limits.mjs execWindowOf)
+  const now=o.now??Date.now,hmac=o.hmac,cardTtlMs=o.cardTtlMs??600000,execTimeoutMs=o.execTimeoutMs;
+  const allowedOps=new Set([...OP_KINDS,...(o.actuators?o.actuators.keys():[])]);   // undefined: each actuator's meta.exec_timeout_ms (src/actuate-limits.mjs execWindowOf)
   // the whole-request budget (src/actuate-limits.mjs): a smaller value only for tests
   const budgetMs=Number.isInteger(o.requestBudgetMs)&&o.requestBudgetMs>=100&&o.requestBudgetMs<=REQUEST_BUDGET_MS?o.requestBudgetMs:REQUEST_BUDGET_MS;
   const reserveMs=Number.isInteger(o.verifyReserveMs)&&o.verifyReserveMs>=0&&o.verifyReserveMs<=VERIFY_RESERVE_MS?o.verifyReserveMs:VERIFY_RESERVE_MS;
   const J=openJournal(o.journalFile,hmac,spec());
+  // Phase 2: an async job that the counterparty accepted (end line PENDING with a job id) is not a send interrupted mid-flight.
+  // Journal replay marked it UNKNOWN like any PENDING attempt; restore it to PENDING here, where the actuator registry is known,
+  // so guard_status keeps polling it after a Broker restart. Everything else keeps the existing UNKNOWN recovery.
+  if(J.ok&&J.attempts){for(const [,a] of J.attempts){if(a.midSend!==true)continue;delete a.midSend;
+    const act=o.actuators?o.actuators.get(a.op_kind):null;
+    if(a.outcome==='UNKNOWN'&&a.why==='BROKER_RESTART_MID_SEND'&&a.pending_since&&typeof a.record_ref==='string'&&a.record_ref&&act&&act.ownerSpec&&act.ownerSpec.execution_mode==='async'){
+      a.outcome='PENDING';delete a.why;}}}
+  if(J.ok&&Array.isArray(J.orphanReservations)&&J.orphanReservations.length){
+    for(const orph of J.orphanReservations){
+      try{journalWrite(J,hmac,{type:'grant-release',grant_id:orph.grant_id,attempt_id:orph.attempt_id,reason:'NO_BEGIN',t:now()});}catch{}
+    }
+    J.orphanReservations=[];
+  }
   // Tier 2 anchor (optional; src/anchor/policy.mjs). Checked once against the chain as read at open, before the first request is
   // answered: a witness record the local chain does not cover (shorter, or another mac at its seq) refuses every request.
   const AP=o.anchorPolicy??null;
@@ -175,17 +218,61 @@ export function createActuatorEngine(o){
   const notify=(m)=>{if(typeof o.notify!=='function')return;const meta=notifyMeta(m);queueMicrotask(()=>{try{const p=o.notify(meta);if(p&&typeof p.catch==='function')p.catch(()=>{});}catch{}});};
   const cfgOf=(op)=>{try{const c=o.ctxFor(op);return c&&typeof c==='object'?c.config:undefined;}catch{return undefined;}};
   // high risk = may widen authority (or unknown axes), money / external deletion kinds, or a protected git ref: never in a batch, never granted
-  const riskOf=(act,op,target_id)=>{const ax=axesFor(act&&act.meta,op);return !ax||ax.widens_authority!==false||GRANT_HIGH_RISK_OPS.has(op)||grantTargetProtected(op,target_id,cfgOf(op))?'high':'normal';};
+  const riskOf=(act,op,target_id)=>{const ax=axesFor(act&&act.meta,op);const os=act&&act.ownerSpec;
+    if(os&&(os.reversible!==true||os.risk_class==='money'||os.risk_class==='delete'))return 'high';
+    return !ax||ax.widens_authority!==false||GRANT_HIGH_RISK_OPS.has(op)||grantTargetProtected(op,target_id,cfgOf(op))?'high':'normal';};
   const nsOf=(act,op)=>act&&act.meta&&Array.isArray(act.meta.target_ns)?act.meta.target_ns:(Object.hasOwn(TARGET_NS,op)?TARGET_NS[op]:[]);
   // the grant checks that need no target: registered, not revoked / expired / spent, this agent, this operation kind, a grantable kind
   const grantGate=(id,agent,op,act)=>{const g=typeof id==='string'&&ID_RE.test(id)?J.grants.get(id):null;
     const bp=grantBudgetProblem(g??null,now());if(bp)return bp;
     if(g.agent!==agent)return 'GRANT_AGENT_MISMATCH';if(g.op_kind!==op)return 'GRANT_OP_MISMATCH';
-    return grantOpProblem(op,axesFor(act.meta,op));};
+    return grantOpProblem(op,axesFor(act.meta,op),act.ownerSpec??null,g);};
   const grantTargetCheck=(g,op,kind,id)=>!grantCovers(g,kind,id)?'GRANT_TARGET_OUT_OF_SCOPE':grantTargetProtected(op,id,cfgOf(op))?'GRANT_PROTECTED_TARGET':null;
   const K=(dom,v)=>hmac(typeof v==='string'?v:canon(v),dom);
   const res=(verdict,outcome,reasons,extra={})=>({verdict,outcome,reason:reasons[0]??(verdict==='ADMITTED'?'AUTHORIZED':'DENIED'),reasons,...extra});
   const write=(rec)=>journalWrite(J,hmac,rec);
+  const settleGrantCommit=(grantId,attemptId)=>{
+    if(!grantId||!attemptId)return;
+    const g=J.grants.get(grantId);const rv=g&&g.reserved&&g.reserved.get(attemptId);
+    if(rv&&rv.state==='reserved'){try{write({type:'grant-commit',grant_id:grantId,attempt_id:attemptId,t:now()});}catch{}}
+  };
+  const settleGrantRelease=(grantId,attemptId,reason)=>{
+    if(!grantId||!attemptId)return;
+    const g=J.grants.get(grantId);const rv=g&&g.reserved&&g.reserved.get(attemptId);
+    if(rv&&rv.state==='reserved'){try{write({type:'grant-release',grant_id:grantId,attempt_id:attemptId,reason,t:now()});}catch{}}
+  };
+  const checkPrecondition=(ownerSpec,plan)=>{
+    if(!ownerSpec)return {ok:true,precondition:null};
+    const mode=ownerSpec.precondition_mode;
+    if(mode==='none')return {ok:true,precondition:null};
+    const pc=plan&&plan.precondition;
+    if(!pc||typeof pc!=='object'||Array.isArray(pc)||typeof pc.enforced_by!=='string'||typeof pc.kind!=='string'||!pc.kind||(typeof pc.expected!=='string'&&typeof pc.expected!=='number'))return {ok:false,code:'PRECONDITION_MISSING'};
+    if(pc.enforced_by!==mode)return {ok:false,code:'PRECONDITION_MODE_MISMATCH'};
+    return {ok:true,precondition:{enforced_by:pc.enforced_by,kind:pc.kind,expected:pc.expected}};
+  };
+  const checkMinEvidenceTier=async(ownerSpec,d)=>{
+    if(!ownerSpec)return {ok:true};
+    const defaultMin=(ownerSpec.risk_class==='money'||ownerSpec.risk_class==='delete')?'E3':'E2';
+    let want=defaultMin;
+    if(d&&d.v===2&&typeof d.min_evidence_tier==='string'){
+      if(d.min_evidence_tier==='E1'){
+        if(ownerSpec.risk_class==='money'||ownerSpec.risk_class==='delete')return {ok:false,code:'EVIDENCE_TIER_BELOW_MIN'};
+        if(typeof d.allow_e1_sig!=='string')return {ok:false,code:'E1_OWNER_SIG_REQUIRED'};
+        const vf=o.grantVerifier??o.verifier;
+        if(typeof vf!=='function')return {ok:false,code:'E1_OWNER_SIG_REQUIRED'};
+        let sigOk=false;
+        try{sigOk=await vf(buildE1OptInStatement(d),d.allow_e1_sig,{namespace:E1_OPTIN_NS,principal:principalForMode(o.approvalMode,vf)})===true;}catch{sigOk=false;}
+        if(!sigOk)return {ok:false,code:'E1_OWNER_SIG_BAD'};
+        want='E1';
+      }else if((EVIDENCE_RANK[d.min_evidence_tier]??0)>=(EVIDENCE_RANK[defaultMin]??2)){
+        want=d.min_evidence_tier;
+      }else{
+        return {ok:false,code:'EVIDENCE_TIER_BELOW_MIN'};
+      }
+    }
+    if((EVIDENCE_RANK[ownerSpec.max_evidence_tier]??0)<(EVIDENCE_RANK[want]??2))return {ok:false,code:'EVIDENCE_TIER_BELOW_MIN'};
+    return {ok:true};
+  };
   // who changed a policy, as far as this machine can tell: an OS uid and user name and the program that made the change (never a person)
   const userOf=(uid)=>{if(!Number.isInteger(uid))return null;try{if(uid===process.getuid())return userInfo().username;}catch{}
     try{for(const l of readFileSync('/etc/passwd','utf8').split('\n')){const f=l.split(':');if(f.length>3&&Number(f[2])===uid)return f[0].slice(0,64);}}catch{}return null;};
@@ -232,13 +319,63 @@ export function createActuatorEngine(o){
   const loggedResult=(logged,rid,op,digest,commit,outcome)=>GIT_LOGGED.has(op)?{type:'git-push-logged',phase:'result',request_id:rid,op_kind:op,ref:logged.ref,commit,base_commit:logged.commit,path:logged.path,digest,outcome,...loggedExtra(logged)}
     :{type:'op-logged',phase:'result',request_id:rid,op_kind:op,target:logged.ref,digest,outcome,record_ref:commit};
   const pickK=(obj,keys)=>K('aclaims',keys.map((k)=>[k,obj&&obj[k]!==undefined?obj[k]:null]));
+  const SAFE_ENV=(v)=>typeof v==='string'&&/^[a-z][a-z0-9._-]{0,31}$/.test(v)?v:null;
+  const SAFE_SHA=(v)=>typeof v==='string'&&/^(?:[0-9a-f]{40,64}|sha256:[0-9a-f]{64})$/.test(v)?v:null;
+  const SAFE_ISO=(v)=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(v)?v:null;
+  const NORM_JOB_STATUS=(v)=>v==='in_progress'?'running':(['started','running','succeeded','failed','timed_out'].includes(v)?v:null);
   async function verifyAttempt(id,a,act,receipt){
-    let rec;try{rec=await withTimeout(act.verify(receipt,o.ctxFor(a.op_kind)),VERIFY_TIMEOUT_MS,'VERIFY_TIMEOUT');}catch{rec={reachable:false,found:false,observed:{}};}
+    const os=act&&act.ownerSpec?act.ownerSpec:null;
+    const lookupMode=act&&act.meta&&act.meta.reconcile&&act.meta.reconcile.lookup==='attempt_key'?'attempt_key':'none';
+    const lookupKey=typeof a.lookup_k==='string'?a.lookup_k:(lookupMode==='attempt_key'?id:null);
+    const rcIn={...receipt,attempt_id:id,...(lookupKey!==null?{lookup_k:lookupKey,lookup_key:lookupKey}:{}),claim_keys:a.claim_keys??[]};
+    let rec;try{rec=await withTimeout(act.verify(rcIn,o.ctxFor(a.op_kind)),VERIFY_TIMEOUT_MS,'VERIFY_TIMEOUT');}catch{rec={reachable:false,found:false,observed:{}};}
     const keys=a.claim_keys??[];
-    const result=!rec||rec.reachable!==true?'UNREACHABLE':rec.found!==true?'NOT_FOUND':(a.claims_k&&keys.length&&pickK(rec.observed,keys)===a.claims_k)?'MATCH':'MISMATCH';
-    // every counterparty read is journaled: when (the journal's own 'at'), what was looked up (op_kind + record_ref), and the result. Never the body or a URL.
-    try{write({type:'verify',attempt_id:id,op_kind:a.op_kind,record_ref:REF(receipt&&receipt.record_ref),result,observed_k:rec&&rec.found?pickK(rec.observed,keys):null});}catch{}
-    if(result==='MATCH'&&a.outcome==='UNKNOWN'&&!a.resolved){try{write({type:'resolve',attempt_id:id,resolution:'delivered',by:'verify'});}catch{}}
+    const complete=!!(rec&&rec.reachable===true&&(rec.lookup_complete===true||rec.complete===true));
+    const isPending=!!(rec&&rec.reachable===true&&rec.pending===true);
+    const isFailed=!!(rec&&rec.reachable===true&&rec.failed===true);
+    const result=!rec||rec.reachable!==true?'UNREACHABLE':isPending?'PENDING':isFailed?'FAILED':rec.found!==true?'NOT_FOUND':(a.claims_k&&keys.length&&pickK(rec.observed,keys)===a.claims_k)?'MATCH':'MISMATCH';
+    const ownerMaxRank=os?(EVIDENCE_RANK[os.max_evidence_tier]??0):3;
+    const claimed=rec&&typeof rec.evidence_tier==='string'&&Object.hasOwn(EVIDENCE_RANK,rec.evidence_tier)?rec.evidence_tier:null;
+    let inferredRank=result==='UNREACHABLE'?0:(result==='MATCH'||result==='NOT_FOUND'||result==='FAILED')?(lookupMode==='attempt_key'?3:2):result==='PENDING'?2:1;
+    let adapterRank=claimed!==null?Math.min(EVIDENCE_RANK[claimed],3):inferredRank;
+    if(adapterRank>=3&&(lookupMode!=='attempt_key'||rec.attempt_id_matched===false))adapterRank=2;
+    if(result==='UNREACHABLE')adapterRank=0;
+    const effRank=Math.min(adapterRank,ownerMaxRank);
+    const effTier=['E0','E1','E2','E3'][effRank];
+    const beginMs=Number.isFinite(a.begin_ms)?a.begin_ms:0;
+    const settleDelayMs=os?(os.settle_delay_s*1000):0;
+    const settleOk=!os||(now()-beginMs>=settleDelayMs);
+    const jobStatus=NORM_JOB_STATUS(rec&&rec.job_status);
+    const expectedEnv=SAFE_ENV(rec&&rec.expected&&rec.expected.env);
+    const observedEnv=SAFE_ENV(rec&&rec.observed&&rec.observed.env);
+    const expectedSha=SAFE_SHA(rec&&rec.expected&&rec.expected.artifact_sha);
+    const observedSha=SAFE_SHA(rec&&rec.observed&&rec.observed.artifact_sha);
+    const readbackAt=SAFE_ISO(rec&&rec.readback_at);
+    const errorCode=result==='FAILED'?(CODE(rec&&rec.error_code)??(jobStatus==='timed_out'?'JOB_TIMED_OUT':'JOB_FAILED')):null;
+    const mismatchCode=result==='MISMATCH'?(expectedSha&&observedSha&&expectedSha!==observedSha?'ARTIFACT_SHA_MISMATCH':expectedEnv&&observedEnv&&expectedEnv!==observedEnv?'ENVIRONMENT_MISMATCH':'READBACK_MISMATCH'):null;
+    const sideEffectFree=!!(result==='FAILED'&&jobStatus!=='timed_out'&&rec&&rec.side_effect_free===true&&rec.not_executed===true);
+    const canAutoFailedRelease=sideEffectFree&&lookupMode==='attempt_key'&&complete&&(!os||(os.max_evidence_tier==='E3'&&effTier==='E3'&&settleOk&&(os.risk_class!=='delete'||rec.tombstone_verified===true)));
+    try{write({type:'verify',attempt_id:id,op_kind:a.op_kind,record_ref:REF(receipt&&receipt.record_ref),...(lookupKey!==null?{lookup_k:REF(lookupKey)}:{}),result,...(result==='NOT_FOUND'&&complete?{lookup_complete:true}:{}),observed_k:rec&&rec.found?pickK(rec.observed,keys):null,...(jobStatus?{job_status:jobStatus}:{}),...(errorCode?{error_code:errorCode}:{}),...(mismatchCode?{mismatch_code:mismatchCode}:{}),...(result==='FAILED'?{side_effect_free:sideEffectFree}:{}),...(expectedEnv?{expected_env:expectedEnv}:{}),...(observedEnv?{observed_env:observedEnv}:{}),...(expectedSha?{expected_artifact_sha:expectedSha}:{}),...(observedSha?{observed_artifact_sha:observedSha}:{}),...(readbackAt?{readback_at:readbackAt}:{}),...(os?{evidence_tier:effTier,owner_max_tier:os.max_evidence_tier,lookup_mode:lookupMode,settle_ok:settleOk}:{})});}catch{}
+    if(a.outcome==='PENDING'&&os&&Number.isFinite(a.pending_since)&&(now()-a.pending_since>=os.pending_max_s*1000)){
+      a.outcome='UNKNOWN';a.why='PENDING_MAX_EXCEEDED';
+    }
+    if((a.outcome==='UNKNOWN'||a.outcome==='PENDING')&&!a.resolved){
+      if(result==='MATCH'){
+        try{write({type:'resolve',attempt_id:id,resolution:'delivered',by:'verify'});}catch{}
+        settleGrantCommit(a.grant_id,id);
+      }else if(result==='FAILED'&&a.outcome==='PENDING'){
+        if(canAutoFailedRelease){
+          try{write({type:'resolve',attempt_id:id,resolution:'failed',by:'verify',side_effect_free:true});}catch{}
+          settleGrantRelease(a.grant_id,id,errorCode??'JOB_FAILED');
+        }
+      }else if(result==='NOT_FOUND'&&lookupMode==='attempt_key'&&complete){
+        const canAutoNotExec=!os||(os.max_evidence_tier==='E3'&&effTier==='E3'&&settleOk&&(os.risk_class!=='delete'||rec.tombstone_verified===true));
+        if(canAutoNotExec){
+          try{write({type:'resolve',attempt_id:id,resolution:'not_executed',by:'reconcile'});}catch{}
+          settleGrantRelease(a.grant_id,id,'NOT_EXECUTED');
+        }
+      }
+    }
     return result;
   }
   /** an agent request. peer = {uid} of the connecting process (SO_PEERCRED) */
@@ -256,7 +393,7 @@ export function createActuatorEngine(o){
     const uids=typeof r.agent==='string'?o.agents.get(r.agent):null;
     const hostPeer=guardUidEnabled&&peer&&Number.isInteger(peer.uid)&&guardUids.has(peer.uid);
     const agent=uids&&peer&&Number.isInteger(peer.uid)&&(uids.has(peer.uid)||hostPeer)?r.agent:'\u0000unbound';
-    const dc=checkDelegation(d,{agent,op_kind:op,now:now()});if(!dc.ok)return res('DENIED','NOT_EXECUTED',[dc.reason],base);
+    const dc=checkDelegation(d,{agent,op_kind:op,now:now()},allowedOps);if(!dc.ok)return res('DENIED','NOT_EXECUTED',[dc.reason],base);
     if(!rid)return res('DENIED','NOT_EXECUTED',['REQUEST_ID_BAD'],base);
     // once per request_id: a repeat runs nothing and answers what the journal holds
     if(!J.ok)return res('DENIED','NOT_EXECUTED',[J.code],base);
@@ -265,7 +402,7 @@ export function createActuatorEngine(o){
     let req_k=null;try{req_k=K('areq',[op,String(r.delegation_sha??''),String(r.agent??''),r.args??null]);}catch{return res('DENIED','NOT_EXECUTED',['ARGS_NOT_OBJECT'],base);}
     const prior=J.attempts.get(rid);
     if(prior&&((prior.req_k&&prior.req_k!==req_k)||(prior.op_kind&&prior.op_kind!==op)))return res('DENIED','NOT_EXECUTED',['REQUEST_ID_REUSED'],base);
-    if(prior){const out=prior.outcome==='PENDING'?'UNKNOWN':prior.outcome;return res('ADMITTED',out,out==='UNKNOWN'?['UNKNOWN_DELIVERY']:[],{...base,duplicate:true,record_ref:prior.record_ref??null,...(prior.resolved?{resolved:prior.resolved}:{})});}
+    if(prior){const priorAct=o.actuators.get(op);const isAsyncPending=prior.outcome==='PENDING'&&priorAct&&priorAct.ownerSpec&&priorAct.ownerSpec.execution_mode==='async'&&typeof prior.record_ref==='string'&&prior.record_ref.length>0;const out=isAsyncPending?'PENDING':(prior.outcome==='PENDING'?'UNKNOWN':prior.outcome);return res('ADMITTED',out,out==='UNKNOWN'?['UNKNOWN_DELIVERY']:[],{...base,duplicate:true,record_ref:prior.record_ref??null,...(isAsyncPending&&prior.code?{code:prior.code}:{}),...(prior.resolved?{resolved:prior.resolved}:{})});}
     // a repeat of a request_id that is still being handled (resolving can take seconds now that it does not block the Broker) runs
     // nothing: it may be sent by the first call, so the answer is UNKNOWN, exactly as for a repeat after its begin line
     if(active.has(rid)&&activeReq.get(rid)!==req_k)return res('DENIED','NOT_EXECUTED',['REQUEST_ID_REUSED'],base);
@@ -345,15 +482,39 @@ export function createActuatorEngine(o){
     if(!inNs(act.meta,plan.target_id))return res('DENIED','NOT_EXECUTED',['TARGET_NAMESPACE_MISMATCH'],base);
     // 6-7 target scope and conditions
     const tc=checkTarget(d,plan);if(!tc.ok)return res('DENIED','NOT_EXECUTED',[tc.reason],base);
-    // the grant again on the resolved plan: covered, unprotected, and within its byte bound (an unknown size is over it)
-    if(grant){const gt=grantTargetCheck(grant,op,plan.target_kind,plan.target_id);if(gt)return res('DENIED','NOT_EXECUTED',[gt],base);
-      if(grant.max_bytes!==undefined){const b=plan.facts&&typeof plan.facts==='object'?plan.facts.bytes:undefined;if(!Number.isInteger(b)||b>grant.max_bytes)return res('DENIED','NOT_EXECUTED',['GRANT_BOUND_EXCEEDED'],base);}}
+    const ownerSpec=act.ownerSpec??null;
     const digest=typeof plan.body_digest==='string'?plan.body_digest:sha256(canon(plan.body??null));
-    const plan_k=K('aplan',[op,plan.target_id,digest]);
-    // hash binding (all operations): what the actuator declares in plan.bind (resolved real paths, pre-execution sha256 of the
-    // target, content sha256 / bytes / mode, ref + old SHA, ...) is signed on the card and re-checked right before execution.
     const bind=plan.bind&&typeof plan.bind==='object'&&!Array.isArray(plan.bind)?plan.bind:{};
-    const bind_k=K('abind',[op,plan.target_id,digest,bind]);
+    // Pillar 3 (D3=B): check minimum evidence tier for external v2 ops
+    if(ownerSpec){
+      const et=await checkMinEvidenceTier(ownerSpec,d);if(!et.ok)return res('DENIED','NOT_EXECUTED',[et.code],base);
+      if(d.v===2&&d.require_remote_cas===true&&ownerSpec.precondition_mode!=='remote_cas')return res('DENIED','NOT_EXECUTED',['PRECONDITION_CAS_REQUIRED'],base);
+    }
+    // Pillar 2 (M-3): precondition validation
+    const pcChk=checkPrecondition(ownerSpec,plan);if(!pcChk.ok)return res('DENIED','NOT_EXECUTED',[pcChk.code],base);
+    const precond=pcChk.precondition;
+    // Pillar 1 (H-1): core derives budget amount & unit directly from bind/args (never trusts plan.facts)
+    let coreBudget=null;
+    if(ownerSpec&&ownerSpec.budget_source){
+      const bd=deriveCoreBudget({ownerSpec,bind,args:r.args,facts:plan.facts});
+      if(!bd.ok)return res('DENIED','NOT_EXECUTED',[bd.code],base);
+      coreBudget=bd.budget;
+    }
+    // Pillar 4 (D4=C, H-4, M-4): deterministic core-rendered hybrid preview bound by preview_sha256
+    let pv2=null;
+    if(ownerSpec){
+      pv2=buildCorePreview({op_kind:op,target_kind:plan.target_kind,target_id:plan.target_id,ownerSpec,budget:coreBudget,precondition:precond,body_content:plan.body?.content,body_sha256:digest,adapter_note:plan.preview_note});
+      if(!pv2.ok)return res('DENIED','NOT_EXECUTED',[pv2.code],base);
+    }
+    // the grant again on the resolved plan: covered, unprotected, within v1 byte bound or v2 cumulative budget
+    if(grant){const gt=grantTargetCheck(grant,op,plan.target_kind,plan.target_id);if(gt)return res('DENIED','NOT_EXECUTED',[gt],base);
+      if(grant.max_bytes!==undefined){const b=plan.facts&&typeof plan.facts==='object'?plan.facts.bytes:undefined;if(!Number.isInteger(b)||b>grant.max_bytes)return res('DENIED','NOT_EXECUTED',['GRANT_BOUND_EXCEEDED'],base);}
+      if(grant.v===2){
+        if(!coreBudget)return res('DENIED','NOT_EXECUTED',['GRANT_BUDGET_METRIC_BAD'],base);
+        const gb2=grantBudgetProblem(J.grants.get(grant.grant_id),now(),coreBudget);if(gb2)return res('DENIED','NOT_EXECUTED',[gb2],base);
+      }}
+    const plan_k=pv2?K('aplan',[op,plan.target_id,digest,pv2.preview_sha256]):K('aplan',[op,plan.target_id,digest]);
+    const bind_k=precond?K('abind',[op,plan.target_id,digest,bind,precond]):K('abind',[op,plan.target_id,digest,bind]);
     const deny_k=K('adeny',[op,plan.target_id,typeof plan.deny_key==='string'?plan.deny_key:digest]);
     // 8 human denials (journal, survive a restart: same or reworded body, any request_id)
     if(J.cards.get(rid)?.state==='rejected')return res('DENIED','NOT_EXECUTED',['APPROVAL_REJECTED'],base);
@@ -362,7 +523,7 @@ export function createActuatorEngine(o){
     // actuate directly without one is refused. guard_host_uids (a Guard host uid that needs none) exists but is OFF unless enabled explicitly.
     // the plan part of the signed statement (target, body, bind); synchronous, so the single-use check above and this mark are
     // not separated by an await
-    if(pre){const pc=matchGuardProof(pre.st,plan,op);if(!pc.ok)return res('DENIED','NOT_EXECUTED',[pc.reason],base);
+    if(pre){const pc=matchGuardProof(pre.st,plan,op,pv2?pv2.preview_sha256:undefined);if(!pc.ok)return res('DENIED','NOT_EXECUTED',[pc.reason],base);
       proofRid.set(proof_k,rid);
       const c=consume();if(c)return c;}   // no-op when consumed above (resolve_network); else the write-ahead point
     // 8a the logged exception (git.push and git.push_commits ONLY; see LOGGED_OPS): no owner card when ALL of these hold: no owner-signed statement was
@@ -376,11 +537,17 @@ export function createActuatorEngine(o){
     // 8 owner card. Decision floor (src/flow.mjs actionFloor): an operation that is not reversible or that widens authority is never
     // run on a pre-approving delegation alone; without an owner-signed Guard statement it takes the owner card path.
     // a valid grant stands in for the owner card (it is the owner's own signature, given once, with a budget)
-    if(!logged&&!grant&&(d.approval==='card'||(!pre&&ownerApprovalRequired(axesFor(act.meta,op))))){
+    // H11-M1: an owner-signed Guard card for a Broker operation (the Guard puts the reason BROKER_OPERATION and the operation's op_kind on
+    // every such card, src/guard.mjs; the MCP shell refuses to hold a card without them, src/mcp/card.mjs) IS the owner's per-request
+    // approval of exactly this target, body and bind: the Broker verified its signature, expiry, single use and plan match above. For an
+    // approval:'card' delegation it therefore stands in for the Broker's own card, so one owner approval (e.g. via guard-approve-mcp)
+    // executes once, with no second Broker card. A statement without both marks keeps the Broker card path unchanged.
+    const guardCardApproved=!!pre&&Array.isArray(pre.st?.reasons)&&pre.st.reasons.includes('BROKER_OPERATION')&&pre.st.op_kind===op;
+    if(!logged&&!grant&&!guardCardApproved&&(d.approval==='card'||(!pre&&ownerApprovalRequired(axesFor(act.meta,op))))){
       const c=J.cards.get(rid);
-      const show=(card)=>{if(!previews.has(rid)){const preview=typeof plan.body?.content==='string'?plan.body.content.slice(0,PREVIEW_CHARS):null;   // shown, NOT signed
-        const statement=buildActuateStatement({nonce:card.nonce,op_kind:op,target_id:plan.target_id,body_sha256:digest,bind,delegation_sha:String(r.delegation_sha),agent,deadline:card.deadline});
-        previews.set(rid,{op_kind:op,target_id:plan.target_id,facts:plan.facts??{},preview,body_sha256:digest,bind,nonce:card.nonce,statement:statement.toString('utf8'),statement_bytes:statement});}};
+      const show=(card)=>{if(!previews.has(rid)){const preview=pv2?pv2.rendered:(typeof plan.body?.content==='string'?plan.body.content.slice(0,PREVIEW_CHARS):null);
+        const statement=buildActuateStatement({nonce:card.nonce,op_kind:op,target_id:plan.target_id,body_sha256:digest,bind,delegation_sha:String(r.delegation_sha),agent,deadline:card.deadline,...(pv2?{preview_sha256:pv2.preview_sha256}:{})});
+        previews.set(rid,{op_kind:op,target_id:plan.target_id,facts:plan.facts??{},preview,...(pv2?{preview_obj:pv2.preview_obj,preview_sha256:pv2.preview_sha256}:{}),body_sha256:digest,bind,nonce:card.nonce,statement:statement.toString('utf8'),statement_bytes:statement});}};
       if(!c){const deadline=now()+cardTtlMs;const nonce=randomBytes(16).toString('hex');
         try{write({type:'card',request_id:rid,op_kind:op,plan_k,deny_k,bind_k,deadline,nonce});}catch(e){return res('DENIED','NOT_EXECUTED',[e.code],base);}
         show(J.cards.get(rid));
@@ -405,38 +572,55 @@ export function createActuatorEngine(o){
      if(!again||again.ok!==true||!again.plan||typeof again.plan!=='object'){const code=(again&&CODE(again.code))??thrown??'TARGET_RESOLVE_FAILED';
        return res('UNRESOLVED','NOT_EXECUTED',[code,'TARGET_UNRESOLVED'],{...base,code});}
      const ap=again.plan;const ad=ap?(typeof ap.body_digest==='string'?ap.body_digest:sha256(canon(ap.body??null))):null;
-     if(!ap||ap.target_id!==plan.target_id||ad!==digest||K('abind',[op,ap.target_id,ad,ap.bind&&typeof ap.bind==='object'&&!Array.isArray(ap.bind)?ap.bind:{}])!==bind_k)return res('DENIED','NOT_EXECUTED',['TARGET_CHANGED'],base);
+     const pc2=checkPrecondition(ownerSpec,ap);
+     if(!pc2.ok)return res('DENIED','NOT_EXECUTED',[pc2.code],base);
+     if(precond&&canon(pc2.precondition)!==canon(precond))return res('DENIED','NOT_EXECUTED',['PRECONDITION_DRIFT'],base);
+     const abind2=ap&&ap.bind&&typeof ap.bind==='object'&&!Array.isArray(ap.bind)?ap.bind:{};
+     const abindK2=pc2.precondition?K('abind',[op,ap.target_id,ad,abind2,pc2.precondition]):K('abind',[op,ap.target_id,ad,abind2]);
+     if(!ap||ap.target_id!==plan.target_id||ad!==digest||abindK2!==bind_k)return res('DENIED','NOT_EXECUTED',['TARGET_CHANGED'],base);
      // the logged path is decided again on the re-resolved plan (the policy file may have changed): no longer logged -> no send
      if(logged){const l2=loggedOf(act,op,ap);if(!l2||l2.ref!==logged.ref||l2.commit!==logged.commit||l2.path!==logged.path||l2.new_sha!==logged.new_sha)return res('DENIED','NOT_EXECUTED',['GIT_PUSH_LOGGED_CHANGED'],base);}}
     // execute gets its whole window or does not start: the answer always reaches the Guard before its call times out
     if(budgetLeft()<execMs+reserveMs)return res('ADMITTED','NOT_SENT',[],{...base,code:'REQUEST_BUDGET_EXCEEDED'});
     // the grant's budget is spent HERE, durably, before the begin line: checked and written with no await in between (two requests
     // cannot both take the last use), and a restart counts this line again (the budget never comes back)
-    if(grant){const gb=grantBudgetProblem(J.grants.get(grant.grant_id),now());if(gb)return res('DENIED','NOT_EXECUTED',[gb],base);
-      try{write({type:'grant-use',grant_id:grant.grant_id,request_id:rid,op_kind:op,t:now()});}catch(e){return res('DENIED','NOT_EXECUTED',[CODE(e&&e.code)??'ACTUATOR_JOURNAL_WRITE_FAILED'],base);}
-      notify({event:'grant_use',grant_id:grant.grant_id,op,target:plan.target_id,risk:riskOf(act,op,plan.target_id),uses:grant.uses,max_uses:grant.max_uses});}
+    if(grant){
+      const curG=J.grants.get(grant.grant_id);
+      const gb=grantBudgetProblem(curG,now(),curG&&curG.v===2?coreBudget:null);if(gb)return res('DENIED','NOT_EXECUTED',[gb],base);
+      try{
+        if(curG&&curG.v===2){
+          write({type:'grant-reserve',grant_id:grant.grant_id,attempt_id:rid,request_id:rid,op_kind:op,amount:coreBudget.amount,unit:coreBudget.unit,t:now()});
+        }else{
+          write({type:'grant-use',grant_id:grant.grant_id,request_id:rid,op_kind:op,t:now()});
+        }
+      }catch(e){return res('DENIED','NOT_EXECUTED',[CODE(e&&e.code)??'ACTUATOR_JOURNAL_WRITE_FAILED'],base);}
+      notify({event:'grant_use',grant_id:grant.grant_id,op,target:plan.target_id,risk:riskOf(act,op,plan.target_id),uses:curG.uses,max_uses:curG.max_uses});}
     if(logged){try{write(GIT_LOGGED.has(op)?{type:'git-push-logged',phase:'intent',request_id:rid,op_kind:op,ref:logged.ref,commit:logged.commit,path:logged.path,digest,
         content_sha256:logged.content_sha256,pattern:logged.pattern,...loggedExtra(logged),delegation_k:K('adeleg',String(r.delegation_sha)),agent_k:K('aagent',String(agent))}
         :{type:'op-logged',phase:'intent',request_id:rid,op_kind:op,target:logged.ref,digest,pattern:typeof logged.pattern==='string'?logged.pattern.slice(0,200):null,delegation_k:K('adeleg',String(r.delegation_sha)),agent_k:K('aagent',String(agent))});}
       catch(e){return res('DENIED','NOT_EXECUTED',[CODE(e&&e.code)??'ACTUATOR_JOURNAL_WRITE_FAILED','GIT_PUSH_LOG_FAILED'],base);}}
-    try{write({type:'begin',attempt_id:rid,op_kind:op,ref:rid.slice(0,12),body_k,plan_k,req_k,delegation_k:K('adeleg',String(r.delegation_sha)),target_id:plan.target_id,...(proof_k?{proof_k}:{}),...(grant?{grant_id:grant.grant_id}:{})});}   // rc10.3: the approved target, so a later actuate_verify checks that ref only
-    catch(e){return res('ADMITTED','NOT_SENT',[],{...base,code:e.code})}
+    const lookupMode=act&&act.meta&&act.meta.reconcile&&act.meta.reconcile.lookup==='attempt_key'?'attempt_key':'none';
+    const lookup_k=typeof plan.lookup_key==='string'&&REF(plan.lookup_key)?plan.lookup_key:(lookupMode==='attempt_key'?rid:null);
+    const expClaims=plan.expected_claims&&typeof plan.expected_claims==='object'&&!Array.isArray(plan.expected_claims)?plan.expected_claims:null;
+    const expKeys=expClaims?Object.keys(expClaims).sort():[];
+    try{write({type:'begin',attempt_id:rid,op_kind:op,ref:rid.slice(0,12),body_k,plan_k,req_k,delegation_k:K('adeleg',String(r.delegation_sha)),target_id:plan.target_id,begin_ms:now(),...(pv2?{preview_sha256:pv2.preview_sha256}:{}),...(lookup_k?{lookup_k}:{}),...(expKeys.length?{claims_k:pickK(expClaims,expKeys),claim_keys:expKeys}:{}),...(proof_k?{proof_k}:{}),...(grant?{grant_id:grant.grant_id}:{})});}
+    catch(e){if(grant)settleGrantRelease(grant.grant_id,rid,'NO_BEGIN');return res('ADMITTED','NOT_SENT',[],{...base,code:e.code})}
     previews.delete(rid);
     // Tier 2 anchor gate (src/anchor/policy.mjs): for an operation of a class the policy names, the journal state up to and including
     // this begin line is confirmed by every external sink BEFORE execute; a failure ends the attempt as NOT_SENT (nothing was sent).
     if(AP){const ax=axesFor(act.meta,op)??{reversible:false,widens_authority:true};const cls=AP.classify({...ax,logged:!!logged});
       if(AP.needsPublish(cls)){const body=anchorBodyOf(J);let pb;try{pb=await AP.publish({...body,mac:hmac(canonLine(body),ANCHOR_DOMAIN)});}catch{pb={ok:false,code:'ANCHOR_EXTERNAL_UNAVAILABLE'};}
-        const stop=(code)=>{try{write({type:'end',attempt_id:rid,outcome:'NOT_SENT',record_ref:null,claims_k:null,claim_keys:[],code});}catch{}return res('DENIED','NOT_SENT',[code],{...base,code});};
+        const stop=(code)=>{try{write({type:'end',attempt_id:rid,outcome:'NOT_SENT',record_ref:null,claims_k:null,claim_keys:[],code});}catch{}if(grant)settleGrantRelease(grant.grant_id,rid,'NOT_SENT');return res('DENIED','NOT_SENT',[code],{...base,code});};
         if(!pb||pb.ok!==true)return stop(CODE(pb&&pb.code)??'ANCHOR_EXTERNAL_UNAVAILABLE');
         try{write({type:'anchor-receipt',attempt_id:rid,anchored_seq:body.seq,sinks:pb.receipts.map((x)=>String(x.sink)),receipts_k:K('areceipt',pb.receipts)});}catch(e){return stop(CODE(e&&e.code)??'ACTUATOR_JOURNAL_WRITE_FAILED');}}
       else if(cls==='logged')AP.noteLogged();}
     // the anchor step may have used time: the same rule again, now with the begin line written (so the attempt ends NOT_SENT)
-    if(budgetLeft()<execMs+reserveMs){try{write({type:'end',attempt_id:rid,outcome:'NOT_SENT',record_ref:null,claims_k:null,claim_keys:[],code:'REQUEST_BUDGET_EXCEEDED'});}catch{}
+    if(budgetLeft()<execMs+reserveMs){try{write({type:'end',attempt_id:rid,outcome:'NOT_SENT',record_ref:null,claims_k:null,claim_keys:[],code:'REQUEST_BUDGET_EXCEEDED'});}catch{}if(grant)settleGrantRelease(grant.grant_id,rid,'NOT_SENT');
       if(logged){try{write(loggedResult(logged,rid,op,digest,null,'NOT_SENT'));}catch{}}
       return res('ADMITTED','NOT_SENT',[],{...base,code:'REQUEST_BUDGET_EXCEEDED'});}
     let rc;try{rc=await withTimeout(act.execute(plan,rid,o.ctxFor(op)),execMs,'ACTUATOR_TIMEOUT');}
     catch(e){rc={outcome:'UNKNOWN',record_ref:null,claims:{},code:e.code==='ACTUATOR_TIMEOUT'?'ACTUATOR_TIMEOUT':'ACTUATOR_EXECUTE_THREW'};}   // it may have acted: never NOT_SENT
-    const outcome=['DELIVERED','NOT_SENT','OBSERVED','UNKNOWN'].includes(rc&&rc.outcome)?rc.outcome:'UNKNOWN';
+    const outcome=['DELIVERED','PENDING','NOT_SENT','OBSERVED','UNKNOWN'].includes(rc&&rc.outcome)?rc.outcome:'UNKNOWN';
     const claims=rc&&rc.claims&&typeof rc.claims==='object'?rc.claims:{};const keys=Object.keys(claims).sort();
     const det=rc&&rc.detail&&typeof rc.detail==='object'?rc.detail:{};
     const end={type:'end',attempt_id:rid,outcome,record_ref:REF(rc&&rc.record_ref),claims_k:keys.length?pickK(claims,keys):null,claim_keys:keys,code:CODE(rc&&rc.code),
@@ -444,9 +628,14 @@ export function createActuatorEngine(o){
       // 0.3.0-rc7: a failure's secret-free answer summary (message class, errors[] resource / field / code); re-checked here, never raw text
       ...(outcome!=='DELIVERED'&&cleanSummary(det.resp)?{resp:cleanSummary(det.resp)}:{})};
     try{write(end);}catch{}   // the begin line already makes this attempt UNKNOWN after a restart if the end line is lost
+    if(grant){
+      if(outcome==='DELIVERED')settleGrantCommit(grant.grant_id,rid);
+      else if(outcome==='NOT_SENT')settleGrantRelease(grant.grant_id,rid,'NOT_SENT');
+      // UNKNOWN and PENDING: HOLD reservation (D1=A)
+    }
     if(logged){try{write(loggedResult(logged,rid,op,digest,end.record_ref,outcome));}catch{}}
     const out=res('ADMITTED',outcome,outcome==='UNKNOWN'?['UNKNOWN_DELIVERY']:[],{...base,record_ref:end.record_ref,code:end.code,http_status:end.http_status,...(end.resp?{resp:end.resp}:{})});
-    if(end.record_ref&&(outcome==='DELIVERED'||outcome==='UNKNOWN'))out.verify=await verifyAttempt(rid,J.attempts.get(rid),act,{outcome,record_ref:end.record_ref,target_id:plan.target_id});   // rc10.3: the approved target, so a git verify checks that ref only
+    if((end.record_ref&&(outcome==='DELIVERED'||outcome==='UNKNOWN'))||(outcome==='DELIVERED'&&lookupMode==='attempt_key'))out.verify=await verifyAttempt(rid,J.attempts.get(rid),act,{outcome,record_ref:end.record_ref,target_id:plan.target_id});   // rc10.3: the approved target, so a git verify checks that ref only
     return out;
     })();}finally{active.delete(rid);activeReq.delete(rid);}
   }
@@ -469,7 +658,7 @@ export function createActuatorEngine(o){
     const uids=typeof r.agent==='string'?o.agents.get(r.agent):null;
     const hostPeer=guardUidEnabled&&peer&&Number.isInteger(peer.uid)&&guardUids.has(peer.uid);
     const agent=uids&&peer&&Number.isInteger(peer.uid)&&(uids.has(peer.uid)||hostPeer)?r.agent:'\u0000unbound';
-    const dc=checkDelegation(d,{agent,op_kind:op,now:now()});if(!dc.ok)return no('DENIED',[dc.reason]);
+    const dc=checkDelegation(d,{agent,op_kind:op,now:now()},allowedOps);if(!dc.ok)return no('DENIED',[dc.reason]);
     if(!rid)return no('DENIED',['REQUEST_ID_BAD']);
     if(!J.ok)return no('DENIED',[J.code]);
     if(J.attempts.has(rid)||J.cards.has(rid))return no('DENIED',['REQUEST_ID_REUSED']);
@@ -491,6 +680,24 @@ export function createActuatorEngine(o){
     const tc=checkTarget(d,plan);if(!tc.ok)return no('DENIED',[tc.reason]);
     const digest=typeof plan.body_digest==='string'?plan.body_digest:sha256(canon(plan.body??null));
     if(J.rejected.has(K('adeny',[op,plan.target_id,typeof plan.deny_key==='string'?plan.deny_key:digest])))return no('DENIED',['DENY_NON_OVERRIDABLE','DENIED_CONTENT_RESUBMITTED']);
+    const ownerSpec=act.ownerSpec??null;
+    const bindObj=plan.bind&&typeof plan.bind==='object'&&!Array.isArray(plan.bind)?plan.bind:{};
+    if(ownerSpec){
+      const et=await checkMinEvidenceTier(ownerSpec,d);if(!et.ok)return no('DENIED',[et.code]);
+      if(d.v===2&&d.require_remote_cas===true&&ownerSpec.precondition_mode!=='remote_cas')return no('DENIED',['PRECONDITION_CAS_REQUIRED']);
+    }
+    const pcChk=checkPrecondition(ownerSpec,plan);if(!pcChk.ok)return no('DENIED',[pcChk.code]);
+    let coreBudget=null;
+    if(ownerSpec&&ownerSpec.budget_source){
+      const bd=deriveCoreBudget({ownerSpec,bind:bindObj,args:r.args,facts:plan.facts});
+      if(!bd.ok)return no('DENIED',[bd.code]);
+      coreBudget=bd.budget;
+    }
+    let pv2=null;
+    if(ownerSpec){
+      pv2=buildCorePreview({op_kind:op,target_kind:plan.target_kind,target_id:plan.target_id,ownerSpec,budget:coreBudget,precondition:pcChk.precondition,body_content:plan.body?.content,body_sha256:digest,adapter_note:plan.preview_note});
+      if(!pv2.ok)return no('DENIED',[pv2.code]);
+    }
     const bind=declaredBind(plan);
     // the one exception to "hashes only": for payment.refund ONLY, the two values the owner must see and
     // sign, refund:{amount_minor,currency} (currency upper-cased), nothing else of the bind. A bind that is not a valid refund (or a
@@ -501,7 +708,7 @@ export function createActuatorEngine(o){
     // (Guard-host or logged-push caller, pre-approving delegation, the actuator's branch policy on this plan). actuate decides again.
     const loggedHint=!!peer&&Number.isInteger(peer.uid)&&(hostPeer||loggedUids.has(peer.uid))&&d.approval==='pre'&&!!loggedOf(act,op,plan);
     // content: the body the owner is shown and that checkGuardProof compares with the statement's preview.text (not the bind)
-    return {verdict:'PREPARED',reason:'PREPARED',reasons:[],request_id:rid,op_kind:op,target_id:plan.target_id,body_sha256:digest,bind_sha256:bind?bindSha256(bind):null,content:typeof plan.body?.content==='string'?plan.body.content:null,statement:'guard-approval-v1',...(refund?{refund}:{}),...(loggedHint?{logged:true}:{})};
+    return {verdict:'PREPARED',reason:'PREPARED',reasons:[],request_id:rid,op_kind:op,target_id:plan.target_id,body_sha256:digest,bind_sha256:bind?bindSha256(bind):null,content:typeof plan.body?.content==='string'?plan.body.content:null,statement:'guard-approval-v1',...(pv2?{preview_sha256:pv2.preview_sha256,preview_obj:pv2.preview_obj}:{}),...(refund?{refund}:{}),...(loggedHint?{logged:true}:{})};
   }
   // ---- owner only (the Broker checks the peer uid before calling these) ----
   function pending(){
@@ -510,7 +717,17 @@ export function createActuatorEngine(o){
     const cards=[...J.cards].filter(([,c])=>c.state==='pending').map(([id,c])=>{const {statement_bytes,...pv}=previews.get(id)??{};return {request_id:id,op_kind:c.op_kind,expired:now()>=c.deadline,...pv};});
     // approvals used by another request than the Guard's own (Guard evidence "not sent" vs Broker journal "sent")
     const warnings=[...J.conflicts.values()].map((w)=>({kind:'APPROVAL_USED_BY_OTHER_REQUEST',sent_attempt_id:w.attempt_id,sent_state:J.attempts.get(w.attempt_id)?.outcome??null,refused_request_id:w.request_id,at:w.at??null}));
-    return {attempts,cards,warnings};
+    const held_reservations=[];
+    const curT=now();
+    for(const [gid,g] of J.grants){
+      if(!g.reserved)continue;
+      const actM=o.actuators.get(g.op_kind);
+      const revAfterMs=((actM&&actM.ownerSpec&&actM.ownerSpec.reservation_review_after_s)||3600)*1000;
+      for(const [aid,rv] of g.reserved){
+        if(rv.state==='reserved')held_reservations.push({grant_id:gid,attempt_id:aid,amount:rv.amount,unit:rv.unit,t:rv.t,review_needed:(curT-rv.t)>=revAfterMs});
+      }
+    }
+    return {attempts,cards,warnings,...(held_reservations.length?{held_reservations}:{})};
   }
   /** An owner card needs a SIGNATURE over the card's statement bytes (nonce, op, target, body hash, delegation, expiry), checked by the
    *  same verifier the Guard's card uses. No signature / a bad one burns the card (the agent must ask again with a new request_id). */
@@ -572,7 +789,8 @@ export function createActuatorEngine(o){
     if(o.grantVerifier.fingerprints instanceof Set&&!o.grantVerifier.fingerprints.has(g.issuer_fingerprint))throw fail('GRANT_ISSUER_MISMATCH');
     const t=now();if(!(t<g.expires_ms))throw fail('GRANT_EXPIRED');if(g.issued_ms>t+GRANT_LIMITS.skew_ms)throw fail('GRANT_TIME_BAD');
     const act=o.actuators.get(g.op_kind);if(!act)throw fail('ACTUATOR_NOT_REGISTERED');
-    const fo=grantOpProblem(g.op_kind,axesFor(act.meta,g.op_kind));if(fo)throw fail(fo);
+    const fo=grantOpProblem(g.op_kind,axesFor(act.meta,g.op_kind),act.ownerSpec??null,g);if(fo)throw fail(fo);
+    if(g.v===2&&act.ownerSpec&&!act.ownerSpec.budget_source)throw fail('GRANT_BUDGET_METRIC_BAD');
     const tp=grantTargetProblem(g.op_kind,g.target_pattern,{target_ns:nsOf(act,g.op_kind),config:cfgOf(g.op_kind)});if(tp)throw fail(tp);
     if(!(o.agents instanceof Map)||!o.agents.has(g.agent))throw fail('GRANT_AGENT_UNKNOWN');
     if(J.grants.has(g.grant_id))throw fail('GRANT_REUSED');
@@ -580,8 +798,8 @@ export function createActuatorEngine(o){
     if(!ok)throw fail('GRANT_BAD_SIGNATURE');
     if(J.grants.has(g.grant_id))throw fail('GRANT_REUSED');   // again after the await: one registration per grant id
     if(!(now()<g.expires_ms))throw fail('GRANT_EXPIRED');
-    write({type:'grant',grant_id:g.grant_id,agent:g.agent,op_kind:g.op_kind,target_kind:g.target_kind,target_pattern:g.target_pattern,max_uses:g.max_uses,
-      per_window:g.per_window??null,max_bytes:g.max_bytes??null,issued_at:g.issued_at,expires_at:g.expires_at,issuer_fingerprint:g.issuer_fingerprint,statement_k:K('agrant',statement),actor:actorOf(peer,cli)});
+    write({type:'grant',v:g.v??1,grant_id:g.grant_id,agent:g.agent,op_kind:g.op_kind,target_kind:g.target_kind,target_pattern:g.target_pattern,max_uses:g.max_uses,
+      ...(g.v===2?{budget:g.budget,...(g.allow_high_risk===true?{allow_high_risk:true}:{})}:{}),per_window:g.per_window??null,max_bytes:g.max_bytes??null,issued_at:g.issued_at,expires_at:g.expires_at,issuer_fingerprint:g.issuer_fingerprint,statement_k:K('agrant',statement),actor:actorOf(peer,cli)});
     return {registered:true,grant:grantSummary(J.grants.get(g.grant_id),now())};
   }
   function grantList(){return {grants:[...J.grants.values()].map((g)=>grantSummary(g,now()))};}
@@ -589,18 +807,70 @@ export function createActuatorEngine(o){
     if(g.revoked)throw fail('GRANT_REVOKED');write({type:'grant-revoke',grant_id,actor:actorOf(peer,cli)});return {revoked:true};}
   function reject({request_id}){const c=J.cards.get(request_id);if(!c||c.state!=='pending')throw fail('CARD_NOT_PENDING');
     write({type:'reject',request_id,deny_k:c.deny_k});previews.delete(request_id);return {rejected:true};}
-  function resolve({attempt_id,resolution}){
+  function resolve({attempt_id,resolution,sig}={}){
     if(typeof attempt_id!=='string'||!ID_RE.test(attempt_id))throw fail('ATTEMPT_ID_BAD');
     if(resolution!=='delivered'&&resolution!=='not_delivered')throw fail('RESOLUTION_BAD');
-    const a=J.attempts.get(attempt_id);if(!a||a.outcome!=='UNKNOWN'||a.resolved)throw fail('NOT_UNKNOWN');
-    write({type:'resolve',attempt_id,resolution,by:'owner'});return {resolved:resolution};
+    const a=J.attempts.get(attempt_id);if(!a||(a.outcome!=='UNKNOWN'&&a.outcome!=='PENDING')||a.resolved)throw fail('NOT_UNKNOWN');
+    const commit=(signed)=>{
+      write({type:'resolve',attempt_id,resolution,by:'owner',...(signed?{signed:true}:{})});
+      if(resolution==='delivered')settleGrantCommit(a.grant_id,attempt_id);
+      else if(resolution==='not_delivered')settleGrantRelease(a.grant_id,attempt_id,'OWNER_NOT_DELIVERED');
+      return {resolved:resolution,...(signed?{signed:true}:{})};
+    };
+    if(sig===undefined)return commit(false);
+    if(typeof o.verifier!=='function')throw fail('APPROVAL_VERIFIER_MISSING');
+    if(typeof sig!=='string'||sig.length>8192)throw fail('RESOLVE_BAD_SIGNATURE');
+    const bytes=buildResolveStatement({attempt_id,resolution});
+    return (async()=>{
+      let ok=false;try{ok=await o.verifier(bytes,sig,{namespace:nsForMode(o.approvalMode),principal:principalForMode(o.approvalMode,o.verifier)})===true;}catch{ok=false;}
+      if(!ok)throw fail('RESOLVE_BAD_SIGNATURE');
+      const a2=J.attempts.get(attempt_id);if(!a2||(a2.outcome!=='UNKNOWN'&&a2.outcome!=='PENDING')||a2.resolved)throw fail('NOT_UNKNOWN');
+      return commit(true);
+    })();
   }
   async function verify({attempt_id}){
     const a=J.attempts.get(attempt_id);if(!a)throw fail('ATTEMPT_UNKNOWN');const act=o.actuators.get(a.op_kind);if(!act)throw fail('ACTUATOR_NOT_REGISTERED');
-    if(a.outcome==='PENDING')throw fail('ATTEMPT_IN_FLIGHT');
+    if(a.outcome==='PENDING'&&!a.pending_since)throw fail('ATTEMPT_IN_FLIGHT');
     return {result:await verifyAttempt(attempt_id,a,act,{outcome:a.outcome,record_ref:a.record_ref??null,...(typeof a.target_id==='string'?{target_id:a.target_id}:{})}),resolved:J.attempts.get(attempt_id).resolved??null};   // rc10.3
   }
-  return {request,prepare,pending,approve,approveBatch,grantAdd,grantList,grantRevoke,reject,resolve,verify,ok:()=>J.ok&&!hostFail&&!anchorFail,code:()=>hostFail??anchorFail??J.code,
+  /** Read-only agent-callable status poll for an async/long-running attempt initiated by this agent+delegation. */
+  async function status(req,peer){
+    const r=req&&typeof req==='object'?req:{};
+    const op=typeof r.op_kind==='string'?r.op_kind:'';
+    const rid=typeof r.request_id==='string'&&ID_RE.test(r.request_id)?r.request_id:null;
+    if(hostFail)throw fail(hostFail);
+    const d=o.delegations.get(r.delegation_sha);
+    const uids=typeof r.agent==='string'?o.agents.get(r.agent):null;
+    const hostPeer=guardUidEnabled&&peer&&Number.isInteger(peer.uid)&&guardUids.has(peer.uid);
+    const agent=uids&&peer&&Number.isInteger(peer.uid)&&(uids.has(peer.uid)||hostPeer)?r.agent:'\u0000unbound';
+    const dc=checkDelegation(d,{agent,op_kind:op,now:now()},allowedOps);if(!dc.ok)throw fail(dc.reason);
+    if(!rid)throw fail('REQUEST_ID_BAD');
+    if(!J.ok)throw fail(J.code);
+    const a=J.attempts.get(rid);
+    const callerDelK=K('adeleg',String(r.delegation_sha));
+    if(!a||a.op_kind!==op||a.delegation_k!==callerDelK)throw fail('ATTEMPT_UNKNOWN');
+    const act=o.actuators.get(a.op_kind);if(!act)throw fail('ACTUATOR_NOT_REGISTERED');
+    if(a.outcome==='PENDING'&&!a.resolved&&a.verify!=='MATCH'&&a.verify!=='MISMATCH'&&a.verify!=='FAILED'){
+      if(a.pending_since){
+        await verifyAttempt(rid,a,act,{outcome:a.outcome,record_ref:a.record_ref??null,...(typeof a.target_id==='string'?{target_id:a.target_id}:{})});
+      }
+    }
+    const cur=J.attempts.get(rid);
+    const v=cur.verify??(cur.outcome==='PENDING'?'PENDING':null);
+    const js=cur.job_status??(v==='MATCH'||cur.outcome==='DELIVERED'?'succeeded':v==='FAILED'?'failed':cur.outcome==='PENDING'?'started':null);
+    const code=v==='MISMATCH'?(cur.mismatch_code??'ARTIFACT_SHA_MISMATCH'):v==='FAILED'?(cur.error_code??'JOB_FAILED'):cur.why??cur.code??null;
+    return {
+      request_id:rid,attempt_ref:cur.ref,op_kind:cur.op_kind,outcome:cur.outcome,
+      job_id:cur.record_ref??null,job_status:js,verification:v,evidence_tier:cur.evidence_tier??null,code,
+      ...(cur.resolved?{resolved:cur.resolved}:{}),
+      ...(cur.expected_env?{expected_env:cur.expected_env}:{}),
+      ...(cur.observed_env?{observed_env:cur.observed_env}:{}),
+      ...(cur.expected_artifact_sha?{expected_artifact_sha:cur.expected_artifact_sha}:{}),
+      ...(cur.observed_artifact_sha?{observed_artifact_sha:cur.observed_artifact_sha}:{}),
+      ...(cur.readback_at?{readback_at:cur.readback_at}:{}),
+    };
+  }
+  return {request,prepare,status,pending,approve,approveBatch,grantAdd,grantList,grantRevoke,reject,resolve,verify,ok:()=>J.ok&&!hostFail&&!anchorFail,code:()=>hostFail??anchorFail??J.code,
     anchorCheck:anchorGate,   // resolves to null, or the code every request is refused with (the Tier 2 start-up check or a bad policy)
     anchor:()=>AP&&typeof AP.describe==='function'?AP.describe():{require:'off',sinks:[]}};
 }

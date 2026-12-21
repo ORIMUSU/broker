@@ -13,19 +13,20 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomBytes,createHash} from 'node:crypto';
 import {safeMkdirSync} from '../src/safe-mkdir.mjs';
+import {socketPathMax,helperSpec,checkSupportedOs} from '../src/platform.mjs';
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const T0=Date.now();const sha=(b)=>createHash('sha256').update(b).digest('hex');
 const die=(cause,next)=>{console.error('mcp demo cannot run: '+cause+'\nNext step: '+next);process.exit(2);};
 // ---- preflight: cause + next step, before anything is created
 {const [a,b]=process.versions.node.split('.').map(Number);if(a<22||(a===22&&b<15)||typeof process.execve!=='function')die('Node '+process.version+' is too old (the Broker and the MCP shell need Node >= 22.15).','install Node 22.15 or newer (node --version), then run  node examples/mcp-loopback-demo.mjs  again.');}
-if(process.platform!=='linux')die('the Broker is Linux-only (SO_PEERCRED, /proc); this is '+process.platform+'.','run the demo on Linux (a VM or container works), or try the CLI quickstart in README.md.');
+{const os=checkSupportedOs();if(!os.ok)die(os.next,'see the OS support table in README.md.');}
 if(!existsSync('/usr/bin/ssh-keygen'))die('/usr/bin/ssh-keygen was not found (it makes the throwaway owner key and checks signatures).','install OpenSSH client tools (e.g. apt-get install openssh-client), then run again.');
-if(spawnSync('cc',['--version']).error)die('no C compiler named "cc" on PATH (the Broker uses two tiny helpers built from src/*.c).','install gcc or clang (e.g. apt-get install gcc), then run again.');
+if(spawnSync('cc',['--version']).error)die('no C compiler named "cc" on PATH (the Broker uses two tiny helpers built from src/*.c).',(process.platform==='darwin'?'install the Xcode Command Line Tools (xcode-select --install)':'install gcc or clang (e.g. apt-get install gcc)')+', then run again.');
 const {computeListSha256}=await import('../src/mcp/tool-table.mjs');
 const {s4SrcPin}=await import('../src/mcp/guard-wiring.mjs');
 const {delegationSha}=await import('../src/delegation.mjs');
 // ---- a short working directory (never a shared temp dir)
-const SOCK_MAX=107;const fits=(d)=>Buffer.byteLength(join(d,'r','b.sock'))<=SOCK_MAX-8;
+const SOCK_MAX=socketPathMax();const fits=(d)=>Buffer.byteLength(join(d,'r','b.sock'))<=SOCK_MAX-8;
 const shared=(d)=>{let r;try{r=realpathSync(d);}catch{return true;}return ['/tmp','/var/tmp','/dev/shm'].some((t)=>r===t||r.startsWith(t+'/'));};
 let D=null;const MADE=[];   // directories this run created (removed again at the end if they are empty)
 for(const c of [join(ROOT,'.tmp-run'),process.env.XDG_RUNTIME_DIR,process.env.HOME&&join(process.env.HOME,'.cache')]){
@@ -33,7 +34,7 @@ for(const c of [join(ROOT,'.tmp-run'),process.env.XDG_RUNTIME_DIR,process.env.HO
   try{if(!existsSync(c)){safeMkdirSync(c,{mode:0o700});MADE.push(c);}if(shared(c))continue;accessSync(c,FS.W_OK|FS.X_OK);const p=mkdtempSync(join(c,'mcp-demo-'));chmodSync(p,0o700);
     if(!fits(p)){rmSync(p,{recursive:true,force:true});continue;}D=p;break;}catch{}
 }
-if(!D)dropMade(),die('no short writable directory for the Broker socket (Unix socket paths are limited to 107 bytes).','clone the repository to a shorter path, or set XDG_RUNTIME_DIR to a short private directory you own, then run again.');
+if(!D)dropMade(),die('no short writable directory for the Broker socket (Unix socket paths are limited to '+SOCK_MAX+' bytes on '+process.platform+').','clone the repository to a shorter path, or set XDG_RUNTIME_DIR to a short private directory you own, then run again.');
 const kids=[];let rc=1;let cleaned=false;
 const alive=(k)=>k.exitCode===null&&k.signalCode===null;
 const cleanup=async()=>{if(cleaned)return;cleaned=true;for(const k of kids)if(alive(k))try{k.kill('SIGTERM');}catch{}
@@ -49,8 +50,9 @@ try{
   const put=(p,t,mode)=>{writeFileSync(p,t,{mode});chmodSync(p,mode);return p;};
   const B=dir('b'),BIN=dir('b','bin'),RUN=dir('r'),AP=dir('ap'),SIG=dir('b','sig'),FROOT=dir('files'),OUT=dir('files','out');
   // Broker helpers + throwaway keys (fake keys, removed at the end)
-  for(const [o,args,src] of [['libset-nondumpable.so',['-shared','-fPIC'],'set-nondumpable.c'],['broker-peercred',['-O2'],'broker-peercred.c']]){
-    const r=spawnSync('cc',[...args,'-o',join(BIN,o),join(ROOT,'src',src)],{encoding:'utf8',env:{...process.env,TMPDIR:D}});if(r.status!==0)throw Object.assign(Error('cc could not build '+o),{next:'check that gcc/clang works (cc --version) and can write to '+D});chmodSync(join(BIN,o),0o755);}
+  const HS=helperSpec(BIN);
+  for(const [o,args,src] of [[HS.libPath,HS.libFlags,'set-nondumpable.c'],[HS.pcPath,HS.pcFlags,'broker-peercred.c']]){
+    const r=spawnSync('cc',[...args,'-o',o,join(ROOT,'src',src)],{encoding:'utf8',env:{...process.env,TMPDIR:D}});if(r.status!==0)throw Object.assign(Error('cc could not build '+o),{next:'check that '+(process.platform==='darwin'?'the Xcode Command Line Tools cc':'gcc/clang')+' works (cc --version) and can write to '+D});chmodSync(o,0o755);}
   const kg=(f)=>{if(spawnSync('/usr/bin/ssh-keygen',['-q','-t','ed25519','-N','','-C','demo-throwaway','-f',f]).status!==0)throw Error('ssh-keygen failed');const [kt,blob]=readFileSync(f+'.pub','utf8').trim().split(' ');return {f,kt,blob,fp:'SHA256:'+createHash('sha256').update(Buffer.from(blob,'base64')).digest('base64').replace(/=+$/,'')};};
   const sign=(k,ns,bytes)=>{const r=spawnSync('/usr/bin/ssh-keygen',['-Y','sign','-f',k.f,'-n',ns,'-q'],{input:Buffer.from(bytes)});if(r.status!==0)throw Error('ssh-keygen sign failed');return r.stdout.toString();};
   const APK=kg(join(AP,'approver'));const day=(n)=>new Date(Date.now()+n*86400000).toISOString().slice(0,10).replace(/-/g,'');
@@ -67,7 +69,7 @@ try{
     delegations_path:join(B,'delegations.json'),agents:{'agent:demo':[process.getuid()]},actuators:{'file.delete':{}},guard_uids:[],
     approval:{mode:'test',allowed_signers:join(AP,'allowed_signers'),krl:join(AP,'krl'),sig_dir:SIG}}),0o600);
   const sock=join(RUN,'b.sock'),ready=join(RUN,'b.ready');let berr='';
-  const br=spawn(process.execPath,[join(ROOT,'tools/guard-broker.mjs'),'--socket',sock,'--serve-guard','--preload',join(BIN,'libset-nondumpable.so'),'--peercred-helper',join(BIN,'broker-peercred'),'--ready-file',ready],
+  const br=spawn(process.execPath,[join(ROOT,'tools/guard-broker.mjs'),'--socket',sock,'--serve-guard','--preload',HS.libPath,'--peercred-helper',HS.pcPath,'--ready-file',ready],
     {cwd:B,stdio:['ignore','ignore','pipe'],env:{...process.env,TMPDIR:D}});kids.push(br);br.stderr.on('data',(d)=>{berr+=d;});
   {const t=Date.now();while(!existsSync(ready)){if(!alive(br)||Date.now()-t>8000)throw Object.assign(Error('the Broker did not start'+(berr.trim()?' ('+berr.trim().split('\n')[0].slice(0,200)+')':'')),{next:'run again; if it repeats, check that Node >= 22.15 and cc work, and look at the Broker code above'});await new Promise((r)=>setTimeout(r,20));}}
   step(0,'Broker ready on a local Unix socket (no network)');

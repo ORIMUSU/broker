@@ -20,7 +20,12 @@ export function statementBindField(answer,{request_id,op_kind,target_id}){
     if(typeof a.bind_sha256!=='string'||!HEX64.test(a.bind_sha256))throw fail('PREPARE_ANSWER_BAD');
     return {bind_sha256:a.bind_sha256,refund_amount_minor:f.amount_minor,refund_currency:f.currency};}
   if(a.refund!==undefined)throw fail('PREPARE_ANSWER_BAD');
-  if(a.bind_sha256===null)return {};
+  const extra={};
+  if(a.preview_sha256!==undefined){
+    if(typeof a.preview_sha256!=='string'||!HEX64.test(a.preview_sha256))throw fail('PREPARE_ANSWER_BAD');
+    extra.preview_sha256=a.preview_sha256;
+  }
+  if(a.bind_sha256===null)return extra;
   if(typeof a.bind_sha256!=='string'||!HEX64.test(a.bind_sha256))throw fail('PREPARE_ANSWER_BAD');
-  return {bind_sha256:a.bind_sha256};
+  return {bind_sha256:a.bind_sha256,...extra};
 }

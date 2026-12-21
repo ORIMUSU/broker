@@ -127,10 +127,10 @@ export async function loadGuardWiring(w,{rootUid,requireProdGuard=true}={}){
     const load=(name)=>{if(typeof name!=='string'||!name.endsWith('.mjs')||!NAME_RE.test(name.slice(0,-4)))return Promise.reject(fail(W.LOAD));
       const f=byRel.get('src/'+name);if(!f)return Promise.reject(fail(W.LOAD));return imp(f.abs);};
     const s4=Object.freeze({guard:guardNs,load,pin:c.s4_src_sha256});
-    const isExternalSend=(t)=>{try{return s4ExtSend(t)===true;}catch{return false;}};
-    const createGuard=async({config}={})=>{
+    const createGuard=async({config,extraTools}={})=>{
       const expose=Object.freeze([...(config&&Array.isArray(config.expose)?config.expose:[])]);
-      const h=await createShellGuard(Object.freeze({s4,options:c.host_options,expose}));
+      const isExternalSend=(t)=>{try{if(s4ExtSend(t)===true)return true;return !!(extraTools&&Object.hasOwn(extraTools,t)&&extraTools[t]?.exit==='EXIT-SEND-PARTNER');}catch{return false;}};
+      const h=await createShellGuard(Object.freeze({s4,options:c.host_options,expose,...(extraTools?{extraTools}:{})}));
       const close=()=>{try{h.guard.closeSession(h.sessionId,'mcp-shell-close');}catch{}try{if(typeof h.close==='function')h.close();}catch{}};
       const bad=()=>{try{if(h&&h.guard&&typeof h.guard.closeSession==='function')close();else if(h&&typeof h.close==='function')h.close();}catch{}throw fail('STARTUP_GUARD_FAILED');};
       if(!h||typeof h!=='object'||!h.guard||typeof h.guard!=='object')bad();

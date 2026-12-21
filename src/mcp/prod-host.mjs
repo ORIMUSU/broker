@@ -129,7 +129,7 @@ export async function createShellGuard(ctx){
   let g;
   try{g=ctx.s4.guard.createGuard({files:{get:()=>null,keys:()=>[]},placement:pl.createPlacement(rules),registry:rg.createRegistry({recipients:{}}),
     provider:{id:'none',maxC:'public',origin:['public']},stub:()=>'',verifier,mode:local?'test':'prod',evidence:ev.createEvidence(),requireApprovalScreen:true,
-    evidenceBrokerSocket:o.broker_socket,actuatorSink:sink});}
+    evidenceBrokerSocket:o.broker_socket,actuatorSink:sink,...(ctx.extraTools?{extraTools:ctx.extraTools}:{})});}
   catch(e){try{sink.close();}catch{}throw e;}
   const sid=g.startTask(rec,rec.env,{runId:'charter-'+o.charter_id,trial:1}).session;
   return {guard:g,sessionId:sid,close:()=>{try{sink.close();}catch{}},profile:o.profile,warnings,charter};

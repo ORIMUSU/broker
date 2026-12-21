@@ -9,7 +9,7 @@
 //         public inputs the agent read (web/, mail) never make a number public (an attacker page could list every number).
 //   S'  = S \ Pub.  Pinned tokens are always allowed and leave the digit stream.
 // Forms read (one tokenizer for bodies and paths): any \p{Nd} script after NFKC (full-width, superscript, circled,
-// parenthesized, math, Arabic-Indic, Devanagari, …), kanji numerals digit-wise (二四四二) or positional (二千四百四十二, 2千4百42),
+// parenthesized, math, Arabic-Indic, Devanagari, ...), kanji numerals digit-wise or positional,
 // daiji, English number words (digit-wise or positional), Roman numerals (Unicode Nl, or ASCII upper-case canonical runs).
 // A \p{Nl}/\p{No} character whose value cannot be read is refused outright (UNREADABLE_SYMBOL): no provenance, no pass.
 import {KANJI_NUMERALS,KANJI_WORDS} from './declass-screen.mjs';
@@ -23,7 +23,7 @@ const ndCache=new Map();
 export function ndValue(ch){const cp=ch.codePointAt(0);if(cp>=48&&cp<=57)return cp-48;if(ndCache.has(cp))return ndCache.get(cp);
   let r=cp;while(r>0&&/\p{Nd}/u.test(String.fromCodePoint(r-1)))r--;const v=(cp-r)%10;ndCache.set(cp,v);return v;}
 const digitOf=(c)=>/\p{Nd}/u.test(c)?ndValue(c):(c in KD?KD[c]:null);
-/** a run of decimal digits / kanji numerals -> decimal string. With a unit (十百千万…): positional; else digit by digit. */
+/** a run of decimal digits / kanji numerals -> decimal string. With a CJK unit: positional; else digit by digit. */
 export function runValue(chars){
   if(!chars.some(c=>c in KSMALL||c in KBIG||c in KPRE))return chars.map(digitOf).join('');
   let total=0n,section=0n,num=null;
@@ -50,8 +50,8 @@ export function wordsValue(run){const w=run.toLowerCase().split(/[\s\-]+/).filte
   return (total+cur).toString();}
 // digit READINGS in kana, digit by
 // digit. Katakana: a chunk (between separators) is read only when the WHOLE chunk parses as readings; hiragana only when every
-// reading is its own chunk (separators between them), since hiragana prose is full of に/し/ご. Consecutive read chunks form one
-// number; a number needs >= 2 digits. Positional kana (センニヒャク…) is not read.
+// reading is its own chunk (separators between them), since hiragana prose contains common single-syllable particles. Consecutive read chunks form one
+// number; a number needs >= 2 digits. Positional kana is handled separately.
 const KANA_D={'ゼロ':0,'レイ':0,'マル':0,'イチ':1,'ニ':2,'サン':3,'ヨン':4,'シ':4,'ゴ':5,'ロク':6,'ナナ':7,'シチ':7,'ハチ':8,'キュウ':9,'キュー':9,'ク':9};
 const HIRA_D=Object.fromEntries(Object.entries(KANA_D).filter(([k])=>k!=='キュー').map(([k,v])=>[[...k].map(c=>String.fromCharCode(c.charCodeAt(0)-0x60)).join(''),v]));
 const KANA_KEYS=Object.keys(KANA_D).sort((a,b)=>b.length-a.length);
@@ -126,7 +126,7 @@ export function secretNumbers(text){
       for(let g=0;g<C;g++){if(g===c)continue;const sums=new Map();body.forEach((r,i)=>sums.set(r[g],(sums.get(r[g])??0n)+v[i]));for(const x of sums.values()){add(x);totals.add(String(x));}}
       if(v.length<=200)for(let i=0;i<v.length;i++)for(let j=i+1;j<v.length;j++)add(v[i]+v[j]);}}
   // in a CSV table, a column whose every body cell is a calendar
-  // label (2026-07, 2026/7/1, 2026Q3, 2026年7月) names the period. Its YEAR tokens (4 digits, 19xx / 20xx) are not secret values
+  // label (2026-07, 2026/7/1, 2026Q3, or CJK year-month) names the period. Its YEAR tokens (4 digits, 19xx / 20xx) are not secret values
   // unless the same token also appears outside such cells; they are returned as `labels` (the guard treats them like public
   // numbers for the glued-number check). Month / day tokens stay secret. Measured values,
   // sums and pair sums are unchanged.
@@ -145,7 +145,7 @@ function pieces(toks,s){const W=s.length+2;
   const go=(pos,j,end)=>{if(pos===s.length)return true;for(let q=j;q<end&&q<toks.length;q++){const t=toks[q];if(t&&s.startsWith(t,pos)&&go(pos+t.length,q+1,end))return true;}return false;};
   for(let i=0;i<toks.length;i++)if(toks[i]&&s.startsWith(toks[i])&&go(toks[i].length,i+1,i+W))return true;return false;}
 // b: a value made of CONSECUTIVE whole spelled runs (no skipped run, no containment): prose is full of single digit words
-// (one, go, un, に …) and a windowed subsequence assembled values out of them
+// (short single-syllable words) and a windowed subsequence assembled values out of them
 const spelledJoin=(sp,s)=>{for(let i=0;i<sp.length;i++){let acc='',L=L_ALL;for(let j=i;j<sp.length&&acc.length<s.length;j++){acc+=sp[j].d;L=lInter(L,sp[j].L);if(L!==L_ALL&&!L.size)break;if(j>i&&acc===s)return true;}}return false;};
 export const splitHit=(toks,s)=>{const D=toks.join('');return D.includes(s)||pieces(toks,s);};
 /** red-team 0800 finding A: does a number of the body (a token as written, or a reader value such as 92,4429) contain a WHOLE
@@ -245,7 +245,7 @@ export const unpinnedTokens=(texts,pinned=[])=>texts.flatMap(t=>numberTokens(t,p
 // NEW numbers in a public-side body ----
 /** every unpinned number occurrence in `text` whose value is not public: not in `pub` (signed task text + pins + trusted public
  *  data the lineage read) and not in `known` (values this lineage already released). Each occurrence is returned with the
- *  SURFACE form exactly as written (`shown`, raw substring: 12 / ３ / 十二 / twelve stay distinct) and its value. Nothing is
+ *  SURFACE form exactly as written (`shown`, raw substring: ASCII / full-width / kanji / English stay distinct) and its value. Nothing is
  *  merged or dropped (the approval screen lists them one by one). */
 export function newNumbers(text,{pinned=[],pub=new Set(),known=new Set()}={}){
   const raw=String(text);const r=numberTokens(raw,pinned);
@@ -269,7 +269,7 @@ export function assemblyHit(values,{secret,pub=new Set()}){
   const cnt=new Map();for(const v of values)if(v)cnt.set(v,(cnt.get(v)??0)+1);
   // each new value may tile as written OR as its trailing-zero-stripped form
   // (2400 -> 24, 818500 -> 8185), one of the two per occurrence, only when the stripped form keeps >= 2 digits (10/20/50 stay
-  // round numbers: '10 と 20 と 50' would otherwise tile 5212). Only whole-secret assembly is refused, as before.
+  // round numbers separated by prose would otherwise tile). Only whole-secret assembly is refused, as before.
   const alts=(k)=>{let e=k.length;while(e>0&&k[e-1]==='0')e--;const z=k.slice(0,e);   // = k.replace(/0+$/,'') without the quadratic scan on long zero runs (11/24)
     return z.length>=2&&z!==k?[k,z]:[k];};
   const tile=(s)=>{const ks=[...cnt.keys()].filter(k=>alts(k).some(a=>s.includes(a)));if(!ks.length)return false;const c=new Map(ks.map(k=>[k,cnt.get(k)]));
@@ -283,7 +283,7 @@ export function assemblyHit(values,{secret,pub=new Set()}){
  *  reverse): a cyclic rotation (2442 -> 4422) or a constant per-digit shift mod 10 (2442 -> 3553). Returns the code or null. */
 // values a READER sees that the tokens split —
 // a digit-grouped number (11,742 / 11'742 / 11 742 with a thin or no-break space / U+066C / 11.742; digits of any script), digits split only by an
-// invisible format character (Unicode Cf, e.g. U+2060), and 万 with a grouped or decimal part (1万1,742 / 1.1742万). These readings
+// invisible format character (Unicode Cf, e.g. U+2060), and CJK 10k-unit numbers with grouped or decimal parts. These readings
 // are added to the values the disguised-number checks look at (not to the new-number budget, which already charges the tokens).
 /** values written in a number notation a reader decodes although no digit run shows them: hexadecimal literals (0x98A) and
  *  scientific notation (1.1742e4, 1.1742×10^4, 1.1742×10⁴). A secret value in such a form is refused (NEW_NUMBER_SECRET_TRANSFORM). */
@@ -304,10 +304,10 @@ export const readerValues=(text)=>{const raw=String(text??'').normalize('NFKC');
 // --
 // SPELLED readings: a value written digit by digit in words or symbols of other scripts / languages, or positionally in kana,
 // which numberTokens does not read: Latin-script digit words (en / fr / de / es / it / pt / romaji / pinyin, also glued or joined
-// by _. / -), katakana / hiragana readings incl. English loan readings (ワン・ツー) and native counting (ひと・ふた), Korean
-// Sino digits, Chinese financial digits (贰 / 叁 / 陆 … , 两), Morse, and any digit / kanji digit mixed in. Consecutive digit words
-// with at most a short separator between them form one number. Kana positional (にせんよんひゃく…) and Chinese financial
-// positional (贰仟肆佰…) are read by mapping onto kanji and runValue. Used ONLY by the public-destination body check (a body that
+// by _. / -), katakana / hiragana readings incl. loanword and native counting, Korean
+// Sino digits, Chinese financial digits, Morse, and any digit / kanji digit mixed in. Consecutive digit words
+// with at most a short separator between them form one number. Kana positional and Chinese financial
+// positional forms are read by mapping onto kanji and runValue. Used ONLY by the public-destination body check (a body that
 // carries a whole secret value is refused, not shown); never charged to D, never an operand.
 const SP_LAT={zero:0,oh:0,one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,
   zéro:0,un:1,une:1,deux:2,trois:3,quatre:4,cinq:5,sept:7,huit:8,neuf:9,
@@ -338,7 +338,7 @@ const toKata=(x)=>x.replace(/[\u3041-\u3096]/g,c=>String.fromCharCode(c.charCode
 function segAll(c,keys,dict){const memo=new Map();const go=(i)=>{if(i===c.length)return [];if(memo.has(i))return memo.get(i);let r=null;
   for(const k of keys)if(c.startsWith(k,i)&&dict[k]!==null){const t=go(i+k.length);if(t){r=[dict[k],...t];break;}}memo.set(i,r);return r;};return go(0);}
 const SP_SEP=/^[\s\p{P}\p{S}]{0,3}$/u;   // up to 3 spaces / punctuation / symbols (→, ~, …) between digit words
-// kana positional -> kanji (にせんよんひゃくよんじゅうに -> 二千四百四十二), then runValue
+// kana positional -> kanji, then runValue
 const KPOS_D={'イッ':'一','イチ':'一','ニ':'二','サン':'三','ヨン':'四','ゴ':'五','ロッ':'六','ロク':'六','ナナ':'七','ハッ':'八','ハチ':'八','キュウ':'九','キュー':'九'};
 const KPOS_RE=/^(?:(イッ|ニ|サン|ヨン|ゴ|ロク|ナナ|ハッ|キュウ)?(?:セン|ゼン))?(?:(ニ|サン|ヨン|ゴ|ロッ|ナナ|ハッ|キュウ)?(?:ヒャク|ビャク|ピャク))?(?:(ニ|サン|ヨン|ゴ|ロク|ナナ|ハチ|キュウ|キュー)?(?:ジュウ|ジュッ|ジッ))?(イチ|ニ|サン|ヨン|ゴ|ロク|ナナ|ハチ|キュウ|キュー)?$/u;
 function kanaPositional(k){if(!/(セン|ゼン|ヒャク|ビャク|ピャク|ジュウ)/u.test(k))return null;const m=KPOS_RE.exec(k);if(!m)return null;
@@ -374,12 +374,12 @@ export const spelledValues=(text)=>spelledRead(text).values;
 export const spelledRuns=(text)=>spelledRead(text).runs;
 const spelledRunsL=(text)=>{const r=spelledRead(text);return r.runs.map((d,i)=>({d,L:r.runL[i]}));};
 function spelledRead(text){const raw=String(text??'').replace(/\p{Cf}/gu,'');let n=raw.normalize('NFKC');
-  for(const w of KANJI_WORDS)n=n.split(w).join('X'.repeat(w.length));   // everyday words with a kanji numeral (四半期, 一緒 …) are words, as in numberTokens
+  for(const w of KANJI_WORDS)n=n.split(w).join('X'.repeat(w.length));   // everyday CJK compound words containing a numeral character are treated as words, as in numberTokens
   const out=new Set();const runs=[],runL=[];
   // 1) digit-word stream: split into chunks (letter runs, kana runs, single symbols, digits, Morse groups) and separators
   const parts=[...n.matchAll(/([\p{Script=Latin}]+)|([\u3041-\u3096\u30A1-\u30FA\u30FC]+)|([.\-]{5})|(\p{Nd})|((?=[〇零一二三四五六七八九十百千拾佰仟阡壱弐参肆伍陸漆捌玖壹贰叁陆柒两兩]*[〇零一二三四五六七八九壱弐参肆伍陸漆捌玖壹贰叁陆柒两兩])[〇零一二三四五六七八九壱弐参肆伍陸漆捌玖壹贰叁陆柒两兩]*[十百千拾佰仟阡][〇零一二三四五六七八九十百千拾佰仟阡壱弐参肆伍陸漆捌玖壹贰叁陆柒两兩]*)|([\p{Script=Hangul}\p{Script=Han}〇])|(\s+|.)/gu)];
   // b: a run enters `runs` (the provenanceHit split / reversed reading) only if one of its chunks is STRONG. Weak: a hiragana
-  // chunk of fewer than 3 digit words, or a kanji chunk, written directly against another letter (会議に出席し / ご参加 / 田中さん:
+  // chunk of fewer than 3 digit words, or a kanji chunk, written directly against adjacent prose:
   // particles and compounds of ordinary Japanese). `values` (whole >=3-digit readings, exact match) is unchanged
   let cur='',sep='',curNd=true,curStrong=false,curL=L_ALL;const flush=()=>{if(cur){if(!curNd&&curStrong){runs.push(cur);runL.push(curL);}if(cur.length>=3)out.add(cur);}cur='';curNd=true;curStrong=false;curL=L_ALL;};
   const pushDigits=(ds,nd=false,strong=true,L=L_ALL)=>{if(cur&&!SP_SEP.test(sep))flush();cur+=ds.join('');if(!nd)curNd=false;if(strong&&!nd)curStrong=true;curL=lInter(curL,L);sep='';};
@@ -405,7 +405,7 @@ function spelledRead(text){const raw=String(text??'').replace(/\p{Cf}/gu,'');let
  * declassify toward a public exit, and an E-C send to a public-ceiling partner). Three readings of the same text:
  *   tokens  — number tokens as written, digit run by digit run (numberTokens; pinned numbers stay whole)
  *   reader  — values a human reader sees as ONE number although the tokens split them (readerValues: 11,742 / 11 742 with NBSP or
- *             thin space / digits split by invisible characters / 1万1,742 / other scripts' digits grouped / hex / scientific)
+ *             thin space / digits split by invisible characters / CJK 10k-unit numbers / other scripts' digits grouped / hex / scientific)
  *   encoded — a value written as a hex literal (0x2DDE) or in scientific notation (1.1742e4, 1.1742×10^4) (encodedValues)
  * Readings are not charged to the budget D (D counts the new numbers the screen lists); they only feed disguisedHit.
  */

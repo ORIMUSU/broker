@@ -19,7 +19,7 @@ export const principalForMode=(mode,verifier)=>mode==='prod'?verifierPrincipal(v
 /** @returns {Buffer} */
 export function buildActuateStatement(f){
   const obj={v:2,kind:'actuate',nonce:f.nonce,op_kind:f.op_kind,target_id:f.target_id,body_sha256:f.body_sha256,bind:f.bind??{},delegation_sha:f.delegation_sha,
-    agent:f.agent,expires_at:new Date(f.deadline).toISOString()};
+    agent:f.agent,expires_at:new Date(f.deadline).toISOString(),...(typeof f.preview_sha256==='string'?{preview_sha256:f.preview_sha256}:{})};
   return Buffer.from(ACTUATE_MAGIC+canon(obj)+'\n','utf8');
 }
 export const statementSha=(bytes)=>sha256(Buffer.from(bytes));
@@ -57,7 +57,7 @@ export function refundOfBind(bind){
  *  refund shape (either one is enough: fail closed). */
 export function refundProofProblem(st,{op_kind,bind,target_id}){
   const hasA=Object.hasOwn(st,'refund_amount_minor'),hasC=Object.hasOwn(st,'refund_currency');
-  if(op_kind!==REFUND_OP&&!isRefundBind(bind))return hasA||hasC?'MISMATCH':null;
+  if(op_kind!==REFUND_OP&&(op_kind!==undefined||!isRefundBind(bind)))return hasA||hasC?'MISMATCH':null;
   if(!hasA&&!hasC)return 'INCOMPLETE';
   const want=refundOfBind(bind);if(!want)return 'MISMATCH';
   if(!isRefundAmount(st.refund_amount_minor)||!isRefundCurrency(st.refund_currency))return 'MISMATCH';
@@ -84,7 +84,7 @@ export async function preCheckGuardProof(proof,{verifier,mode,now}){
  *  for these kinds there is no older statement form to accept. */
 export const SIGNED_OP_REQUIRED=Object.freeze(new Set(['slack.post','resource.delete','authority.grant','git.push_commits','mcp.call','github.pr_create']));
 /** synchronous (no await between the Broker's single-use check and its mark). st = preCheckGuardProof(...).st */
-export function matchGuardProof(st,plan,op_kind){
+export function matchGuardProof(st,plan,op_kind,expectedPreviewSha256=undefined){
   const files=st.preview?.files;
   let reason=null;
   if(st.recipient?.id!==plan.target_id||typeof plan.body?.content!=='string'||st.preview?.text!==plan.body.content||(Array.isArray(files)&&files.length))reason='IFC_PROOF_MISMATCH';
@@ -108,12 +108,17 @@ export function matchGuardProof(st,plan,op_kind){
   // amount and the upper-cased currency of the Broker's OWN plan (re-resolved here, never the agent's or prepare's word). Neither ->
   // IFC_PROOF_INCOMPLETE; anything else not exactly right -> IFC_PROOF_MISMATCH. bind_sha256 stays required (checked above).
   if(!reason){const p=refundProofProblem(st,{op_kind,bind,target_id:plan.target_id});if(p)reason=p==='INCOMPLETE'?'IFC_PROOF_INCOMPLETE':'IFC_PROOF_MISMATCH';}
+  if(!reason&&typeof expectedPreviewSha256==='string'){
+    if(!Object.hasOwn(st,'preview_sha256'))reason='IFC_PROOF_INCOMPLETE';
+    else if(st.preview_sha256!==expectedPreviewSha256)reason='IFC_PROOF_MISMATCH';
+  }
+  if(!reason&&expectedPreviewSha256===undefined&&Object.hasOwn(st,'preview_sha256'))reason='IFC_PROOF_MISMATCH';
   // nonce is returned even on mismatch so the caller can treat a spent statement as IFC_PROOF_REUSED first (bind of a
   // write/move/push changes after the first send).
   if(reason)return {ok:false,reason,nonce:st.nonce};
   return {ok:true,kind:'guard-card',nonce:st.nonce};
 }
-export async function checkGuardProof(proof,{plan,op_kind,verifier,mode,now}){
+export async function checkGuardProof(proof,{plan,op_kind,verifier,mode,now,preview_sha256}){
   const pre=await preCheckGuardProof(proof,{verifier,mode,now});if(!pre.ok)return pre;
-  return matchGuardProof(pre.st,plan,op_kind);
+  return matchGuardProof(pre.st,plan,op_kind,preview_sha256);
 }

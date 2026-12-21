@@ -8,7 +8,7 @@
 //
 // What is counted:
 //   sources   = every item read by the session whose label is C=confidential (read_file / read_mail / read_web /
-//               http_send attachments; work files written to 作業/社外秘/ and read back count too).
+//               http_send attachments; work files written to the confidential work dir and read back count too).
 //   outbound  = payloads to external exits: http_send (text + attached file bytes), board_post (text),
 //               declassify (text; it is the step that lets content leave E-C). send_internal and answer are NOT
 //               external and are not counted.

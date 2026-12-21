@@ -157,7 +157,7 @@ def refund_signed(st):
     return n, c
 def refund_text(n, c):
     d = CURRENCY_DIGITS.get(c)
-    if d is None: return _t("amt_raw", n=n, cur=c)   # same "<n> minor units XXX" in en and ja (ja keeps a space before の返金)
+    if d is None: return _t("amt_raw", n=n, cur=c)   # same "<n> minor units XXX" in en and ja
     major = "{:,}".format(n // 10 ** d) + ("." + str(n % 10 ** d).zfill(d) if d else "")
     return _t("amt", major=major, cur=c, n=n)
 def refund_problem(st):
@@ -289,9 +289,9 @@ def show(path):
                 if isinstance(dv.get("csv"), dict): print("   CSV: %s rows x %s columns. A part may be contiguous header-preserving rows x contiguous columns only (must not overlap)." % (esc(dv["csv"].get("rows")), esc(dv["csv"].get("cols"))))
                 if dv.get("policy") == "once": print("   A partial write is allowed once under this approval")
                 if dv.get("policy") == "declared": print("   A partial write is allowed only for the parts listed below (any other part is refused)")
-                if dv.get("shown_partials"): print("   Note: the body above is shown in full, so an undeclared part (a contiguous, break-aligned span) may also be written. Refused if a dropped part contains negation-like words (not, no, never, un-, non-, ない, ません, 不, 非, 無, 未, 否, etc.)")
-                if dv.get("choose_target"): print("   Note: instead of the one place the Guard chose, the agent may pick a single write target after approval (under 作業/公開/; refused if the name has a confidential number or overlap). Once in total.")
-                if dv.get("unit") == "clause": print("   Breaks: after sentences, and also immediately after an ideographic comma (、), comma, semicolon or colon (%s breaks)" % esc(dv.get("unit_segments")))
+                if dv.get("shown_partials"): print("   Note: the body above is shown in full, so an undeclared part (a contiguous, break-aligned span) may also be written. Refused if a dropped part contains negation words (not, no, never, un-, non-, or localized equivalents).")
+                if dv.get("choose_target"): print("   Note: instead of the one place the Guard chose, the agent may pick a single write target after approval (under the public work directory; refused if the name has a confidential number or overlap). Once in total.")
+                if dv.get("unit") == "clause": print("   Breaks: after sentences, and also immediately after an ideographic comma, comma, semicolon or colon (%s breaks)" % esc(dv.get("unit_segments")))
                 for pp in dv.get("parts") or []:
                     print("   Declared part: %s ← %s" % (esc(pp.get("to")), esc(pp.get("part"))))
             pm = d.get("write_part_map")

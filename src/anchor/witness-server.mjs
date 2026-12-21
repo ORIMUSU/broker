@@ -18,6 +18,7 @@ import {createServer,createConnection} from 'node:net';
 import {spawn} from 'node:child_process';
 import {canonLine} from '../actuator-journal.mjs';
 import {createWitnessAnchorSink,readWitnessLog} from './witness.mjs';
+import {socketPathMax} from '../platform.mjs';
 import {SINK_CODES,bodyOk} from './sink.mjs';
 export const WITNESS_FILES=Object.freeze({key:'witness.key',log:'witness.jsonl',state:'witness.state',init:'witness.init'});
 export const WCODES=Object.freeze({NOT_INIT:'WITNESS_NOT_INITIALIZED',STATE_MISSING:'WITNESS_STATE_MISSING',LOG_MISSING:'WITNESS_LOG_MISSING',
@@ -144,7 +145,7 @@ const MAX_REQ=256*1024;
  */
 export async function serveWitness({dir,socket,id='witness',allowedUids=null,peercredHelper=null,socketMode=0o660}){
   const svc=createWitnessService({dir,id});
-  if(typeof socket!=='string'||!socket.startsWith('/')||Buffer.byteLength(socket)>107)throw fail(WCODES.SOCKET);
+  if(typeof socket!=='string'||!socket.startsWith('/')||Buffer.byteLength(socket)>socketPathMax())throw fail(WCODES.SOCKET);
   if(existsSync(socket)){const l=lstatSync(socket);if(!l.isSocket())throw fail(WCODES.SOCKET);
     const live=await new Promise((r)=>{const c=createConnection(socket);c.on('connect',()=>{c.destroy();r(true);});c.on('error',()=>r(false));});
     if(live)throw fail(WCODES.SOCKET);unlinkSync(socket);}
