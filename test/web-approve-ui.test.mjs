@@ -2385,7 +2385,7 @@ test('Phase 4 brand: package name orimusu-broker, primary bin entries plus guard
   assert.doesNotMatch(JSON.stringify(pkg), /GROUND IMMUNE Guard|IMMUNE Guard|ground-immune-guard-broker-mcp/);
   for (const b of ['bin/guard.mjs', 'bin/guard-mcp.mjs']) assert.ok(lstatSync(join(ROOT, b)).mode & 0o111, b + ' executable');
   const help = spawnSync(process.execPath, [join(ROOT, 'bin', 'guard.mjs'), '--help'], { encoding: 'utf8' });
-  assert.match(help.stdout.split('\n')[0], /\(ORIMUSU Broker 0\.4\.0-rc1\)/);
+  assert.match(help.stdout.split('\n')[0], new RegExp(`\\(ORIMUSU Broker ${pkg.version.replace(/[.]/g, '\\.')}\\)`));
   assert.doesNotMatch(help.stdout, /IMMUNE Guard/);
 });
 

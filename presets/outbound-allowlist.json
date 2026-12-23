@@ -1,0 +1,88 @@
+{
+  "outbound/send_email": {
+    "required_keys": [
+      "to",
+      "subject",
+      "body"
+    ],
+    "forbidden_keys": [
+      "bcc",
+      "cc"
+    ],
+    "allow_unknown_keys": false,
+    "allowed_keys": [
+      "to",
+      "subject",
+      "body"
+    ],
+    "rules": [
+      {
+        "id": "allow-internal-domain",
+        "action": "LOGGED",
+        "risk": "normal",
+        "reason": "ALLOWLISTED_INTERNAL_DOMAIN",
+        "when": {
+          "to": {
+            "glob": "*@example.com"
+          }
+        }
+      },
+      {
+        "id": "approve-partner-domain",
+        "action": "APPROVE",
+        "risk": "HIGH",
+        "reason": "PARTNER_DOMAIN_REQUIRES_APPROVAL",
+        "when": {
+          "to": {
+            "glob": "*@partner.example.org"
+          }
+        }
+      }
+    ],
+    "default_action": "DENY"
+  },
+  "outbound/post_message": {
+    "required_keys": [
+      "channel",
+      "text"
+    ],
+    "allow_unknown_keys": false,
+    "allowed_keys": [
+      "channel",
+      "text",
+      "thread_ts"
+    ],
+    "rules": [
+      {
+        "id": "allow-approved-channels",
+        "action": "LOGGED",
+        "risk": "normal",
+        "reason": "ALLOWLISTED_CHANNEL",
+        "when": {
+          "channel": {
+            "in": [
+              "#eng-alerts",
+              "#ci-status",
+              "#release-notes"
+            ]
+          }
+        }
+      },
+      {
+        "id": "approve-announcement-channel",
+        "action": "APPROVE",
+        "risk": "HIGH",
+        "reason": "ANNOUNCEMENT_CHANNEL_REQUIRES_APPROVAL",
+        "when": {
+          "channel": {
+            "in": [
+              "#general",
+              "#announcements"
+            ]
+          }
+        }
+      }
+    ],
+    "default_action": "DENY"
+  }
+}

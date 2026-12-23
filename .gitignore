@@ -13,3 +13,5 @@ guard-try/
 .env
 *.pem
 .tmp-run/
+__pycache__/
+*.pyc

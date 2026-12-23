@@ -29,12 +29,16 @@ import {canon,sha256,callContent,checkUpstream,checkClasses,classify,policySha25
 import {connectUpstream,listTools,callTool,PROTOCOLS,DEFAULT_PROTOCOL,STATELESS_PROTOCOL} from './upstream-client.mjs';
 import {safeMkdirSync} from '../safe-mkdir.mjs';
 import {checkMemory,scanWrite,flagged,newRunId,clientOf,ledgerAppend,noticeText,SCAN_LIMITS,readLedger} from './memory-ops.mjs';
+import {checkArgRules,evaluateArgPolicy} from './arg-policy.mjs';
+import {tryConsumeGateGrant} from './gate-grant.mjs';
+import {appendGateHmacJournal,summarizeArgsSafe} from './gate-hmac-journal.mjs';
 export const GATE_FORMAT='immune-guard-mcp-gate-v1';
 const META_VERSION='io.modelcontextprotocol/protocolVersion';
 const META_GUARD='io.immune-guard/gate';
 export const gatePaths=(dir)=>{const g=join(dir,'mcp-gate');return {g,config:join(g,'gate.json'),pin:join(g,'pin.json'),pinSig:join(g,'pin.json.sig'),cards:join(g,'cards'),spent:join(g,'spent'),
   audit:join(g,'audit.jsonl'),scratch:join(g,'scratch'),signers:join(g,'owner_signers'),secrets:join(g,'secrets'),wrap:join(g,'wrap'),
-  defs:join(g,'defs'),denied:join(g,'denied'),policyJournal:join(g,'policy-journal.jsonl'),memoryLedger:join(g,'memory-ledger.jsonl')};};
+  defs:join(g,'defs'),denied:join(g,'denied'),deniedTargets:join(g,'denied','targets'),grants:join(g,'grants'),grantUsage:join(g,'grant-usage'),
+  policyJournal:join(g,'policy-journal.jsonl'),hmacJournal:join(g,'hmac-journal.jsonl'),hmacKey:join(g,'journal.hmac.key'),memoryLedger:join(g,'memory-ledger.jsonl')};};
 /** keep one tool definition as DIR/mcp-gate/defs/<sha>.json (0600, never overwritten), so a later card can show what changed */
 export function saveDef(P,t){let sha;try{sha=toolDefSha256(t);}catch{return null;}
   try{safeMkdirSync(P.defs,{mode:0o700});writeFileSync(join(P.defs,sha+'.json'),canon(defOf(t))+'\n',{mode:0o600,flag:'wx'});}catch{}return sha;}
@@ -43,6 +47,20 @@ export function loadDef(P,sha){if(typeof sha!=='string'||!/^[0-9a-f]{64}$/.test(
   try{const t=JSON.parse(readGateFile(join(P.defs,sha+'.json'),{max:4*REVIEW_MAX}).toString('utf8'));return toolDefSha256(t)===sha?t:null;}catch{return null;}}
 /** the denial of a card, when the owner refused it (guard mcp deny) */
 export function readDenial(P,id){if(!/^[0-9a-f]{32}$/.test(id))return null;try{return JSON.parse(readFileSync(join(P.denied,id),'utf8'));}catch{return existsSync(join(P.denied,id))?{}:null;}}
+/** canonical hash for persistent OWNER_DENIED across restarts for a (server, tool, args_sha256) tuple */
+export const deniedTargetHash=(server,tool,args_sha256)=>sha256(canon({server:String(server??''),tool:String(tool??''),args_sha256:String(args_sha256??'')}));
+export function readDeniedTarget(P,server,tool,args_sha256){
+  const h=deniedTargetHash(server,tool,args_sha256);const f=join(P.deniedTargets,h+'.json');
+  try{const bytes=readGateFile(f,{max:16384});return JSON.parse(bytes.toString('utf8'));}catch{return null;}
+}
+export function recordDeniedTarget(P,card,reason,actorObj){
+  if(!card||typeof card.server!=='string'||typeof card.tool!=='string'||typeof card.args_sha256!=='string')return null;
+  safeMkdirSync(P.denied,{mode:0o700});safeMkdirSync(P.deniedTargets,{mode:0o700});
+  const h=deniedTargetHash(card.server,card.tool,card.args_sha256);const f=join(P.deniedTargets,h+'.json');
+  const rec={v:1,code:'OWNER_DENIED',do_not_retry:true,target_hash:h,card_id:card.card_id??null,server:card.server,tool:card.tool,args_sha256:card.args_sha256,at:new Date().toISOString(),reason:typeof reason==='string'?reason.slice(0,500):null,actor:actorObj??null};
+  try{writeFileSync(f,JSON.stringify(rec)+'\n',{mode:0o600,flag:'wx'});}catch(e){if(!e||e.code!=='EEXIST')throw e;}
+  return rec;
+}
 const fail=(code,detail)=>Object.assign(Error(code),{code,detail});
 /** the gate config: {format, principal, owner_signers, owner_key?, card_ttl_s?, call_timeout_ms?, upstreams:{...}, classes:{...}} */
 export function loadGateConfig(dir){const P=gatePaths(dir);let c;
@@ -50,12 +68,12 @@ export function loadGateConfig(dir){const P=gatePaths(dir);let c;
   let bytes;try{bytes=readGateFile(P.config);}catch(e){if(e&&e.code&&e.code!=='MCP_CONFIG_MISSING')throw e;throw fail('MCP_GATE_CONFIG_BAD','cannot read '+P.config);}
   try{c=JSON.parse(bytes.toString('utf8'));}catch{throw fail('MCP_GATE_CONFIG_BAD','cannot read '+P.config);}
   if(!c||c.format!==GATE_FORMAT)throw fail('MCP_GATE_CONFIG_BAD','format');
-  const ups={};for(const [id,s] of Object.entries(c.upstreams??{}))ups[id]=checkUpstream(id,s);checkClasses(c.classes);const memory=checkMemory(c.memory,ups);
+  const ups={};for(const [id,s] of Object.entries(c.upstreams??{}))ups[id]=checkUpstream(id,s);checkClasses(c.classes);const memory=checkMemory(c.memory,ups);const arg_rules=checkArgRules(c.arg_rules);
   if(typeof c.owner_signers!=='string'||typeof c.principal!=='string')throw fail('MCP_GATE_CONFIG_BAD','owner_signers / principal');
   const owner_signers_bytes=readGateFile(c.owner_signers,{max:65536});
   if(!owner_signers_bytes.length)throw fail('MCP_GATE_CONFIG_BAD','owner_signers is empty');
   const ttl=Number(c.card_ttl_s??900),tmo=Number(c.call_timeout_ms??30000);
-  return {...c,owner_signers_bytes,upstreams:ups,memory,card_ttl_s:Number.isInteger(ttl)&&ttl>=30&&ttl<=86400?ttl:900,call_timeout_ms:Number.isInteger(tmo)&&tmo>=100&&tmo<=600000?tmo:30000};}
+  return {...c,owner_signers_bytes,upstreams:ups,memory,arg_rules,card_ttl_s:Number.isInteger(ttl)&&ttl>=30&&ttl<=86400?ttl:900,call_timeout_ms:Number.isInteger(tmo)&&tmo>=100&&tmo<=600000?tmo:30000};}
 /** the signed pin for one server: {ok:true, tools:{name:sha}} or {ok:false, code} (never throws) */
 export function loadPin(dir,cfg,server){const P=gatePaths(dir);
   let bytes,sig;
@@ -65,7 +83,7 @@ export function loadPin(dir,cfg,server){const P=gatePaths(dir);
   let m;try{m=JSON.parse(bytes.toString('utf8'));}catch{return {ok:false,code:'MCP_PIN_SIGNATURE_INVALID'};}
   if(m&&m.format===PIN_FORMAT_V1)return {ok:false,code:'MCP_PIN_OUTDATED'};
   const e=m&&m.format===PIN_FORMAT&&m.servers&&m.servers[server];if(!e)return {ok:false,code:'MCP_TOOL_NOT_PINNED'};
-  if(e.upstream_sha256!==upstreamSha256(cfg.upstreams[server])||e.policy_sha256!==policySha256(cfg.classes,server,cfg.memory))return {ok:false,code:'MCP_PIN_STALE'};
+  if(e.upstream_sha256!==upstreamSha256(cfg.upstreams[server])||e.policy_sha256!==policySha256(cfg.classes,server,cfg.memory,cfg.arg_rules))return {ok:false,code:'MCP_PIN_STALE'};
   const tools=e.tools??{},dec={};for(const n of Object.keys(tools)){const x=e.decisions?.[n];dec[n]=DECISIONS.includes(x)?x:'UNDECIDED';}
   const previous={};for(const [n,x] of Object.entries(e.previous??{}))if(x&&typeof x.sha256==='string')previous[n]={sha256:x.sha256,decision:DECISIONS.includes(x.decision)?x.decision:null};
   return {ok:true,tools,decisions:dec,previous};}
@@ -120,6 +138,7 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
     let pending=null,denied=null;
     for(const n of names){const id=n.slice(0,32);const c=readCard(P,id);if(!c||c.format!==CARD_FORMAT||c.card_id!==id)continue;
       if(c.server!==b.server||c.tool!==b.tool||c.args_sha256!==b.args_sha256||c.tool_def_sha256!==b.tool_def_sha256||c.upstream_sha256!==b.upstream_sha256)continue;
+      if(typeof c.preview!=='string'||sha256(c.preview)!==c.args_sha256)continue;
       if(!cardRecorded(P,cfg,c))continue;   // rc10.2 (L-26): a memory-write card without its ledger "card" row is not used, signed or not
       if((c.review?'UNDECIDED':'APPROVE')!==b.level)continue;
       if(existsSync(join(P.spent,id))||!(Date.parse(c.expires_at)>Date.now()))continue;
@@ -147,6 +166,31 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
     const lv=levelOf(name);if(lv.tier==='DENY')return no(lv.code,'the owner\'s decision for this tool definition refuses it (nothing was sent)');
     cl.tier=lv.tier;
     const args_sha256=sha256(callContent(args));
+    const hlog=(rec)=>{try{appendGateHmacJournal(P,{run_id:run.run_id,server,tool:name,args_sha256,args_summary:summarizeArgsSafe(args,secrets),...rec});}catch{}};
+    // Phase 5A: persistent OWNER_DENIED check across restarts (before auto-exec, grants, or new cards)
+    const persistedDenial=readDeniedTarget(P,server,name,args_sha256);
+    if(persistedDenial){
+      hlog({decision:'OWNER_DENIED',rule_id:'_owner_denied',reason:'persisted owner denial (do_not_retry)',risk:'HIGH',card_id:persistedDenial.card_id??null,outcome:'REFUSED'});
+      audit(P,{event:'refused',server,tool:name,tier:cl.tier,code:'MCP_APPROVAL_DENIED',reason_code:'OWNER_DENIED',do_not_retry:true,args_sha256,card_id:persistedDenial.card_id??null});
+      return {result:refuse('MCP_APPROVAL_DENIED','OWNER_DENIED (do_not_retry): the owner denied this call (card '+(persistedDenial.card_id??'unknown')+'); it remains permanently refused across restarts (nothing was sent)',{reason_code:'OWNER_DENIED',owner_denied:true,do_not_retry:true,card_id:persistedDenial.card_id??null})};
+    }
+    // Phase 5A: deterministic argument-level policy evaluation (when configured for server/tool)
+    const toolPolicy=cfg.arg_rules?.[server+'/'+name]??null;
+    let argEval=null,grantReceipt=null,grantFallback=null;
+    if(toolPolicy){
+      argEval=evaluateArgPolicy(toolPolicy,args,lv.tier);
+      if(argEval.action==='DENY'){
+        hlog({decision:'DENY',rule_id:argEval.rule_id,reason:argEval.reason,risk:argEval.risk,outcome:'REFUSED'});
+        audit(P,{event:'refused',server,tool:name,tier:'DENY',code:argEval.code,rule_id:argEval.rule_id,args_sha256});
+        return {result:refuse(argEval.code,argEval.reason+' (nothing was sent)',{rule_id:argEval.rule_id,risk:argEval.risk})};
+      }
+      cl.tier=lv.tier==='UNDECIDED'?'UNDECIDED':argEval.action;
+      if(cl.tier==='APPROVE'&&toolPolicy.grant){
+        const gr=tryConsumeGateGrant({P,cfg,server,tool:name,toolPolicy,args,args_sha256,risk:argEval.risk});
+        if(gr.matched){grantReceipt=gr;cl.tier='LOGGED';}
+        else if(gr.fallback_reason){grantFallback=gr.fallback_reason;}
+      }
+    }
     // rc7 memory servers: a write is scanned and written to the memory ledger before anything is sent; a read gets the notice block
     const isWrite=!!mem&&mem.write_tools.includes(name),isRead=!!mem&&mem.read_tools.includes(name)&&mem.banner;
     let flags=null;const led=(decision,extra={})=>ledgerAppend(P.memoryLedger,{run,server,tool:name,tier:cl.tier,decision,args,args_sha256,flags,...extra});
@@ -159,14 +203,14 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
     const ledgerOr=(decision,extra)=>{if(!isWrite)return null;try{led(decision,extra);return null;}catch{return no('MCP_MEMORY_LEDGER_FAILED','the memory ledger '+P.memoryLedger+' could not record this write, so nothing was sent');}};
     const relayR=async(tier,extra)=>{const r=await relay(name,args,tier,{...extra,...(isRead?{notice:true}:{}),...(isWrite&&flagged(flags)?{memory_flagged:true}:{})});
       if(isRead&&r.result&&typeof r.result==='object')r.result={...r.result,content:[{type:'text',text:noticeText(server)},...(Array.isArray(r.result.content)?r.result.content:[])]};return r;};
-    if(cl.tier==='ALLOW'){const lf=ledgerOr('relayed');if(lf)return lf;audit(P,{event:'call',server,tool:name,tier:'ALLOW',args_sha256});return relayR('ALLOW',{args_sha256});}
-    if(cl.tier==='LOGGED'){const lf=ledgerOr('relayed');if(lf)return lf;audit(P,{event:'intent',server,tool:name,tier:'LOGGED',args_sha256});return relayR('LOGGED',{args_sha256});}
+    if(cl.tier==='ALLOW'){const lf=ledgerOr('relayed');if(lf)return lf;audit(P,{event:'call',server,tool:name,tier:'ALLOW',args_sha256,...(argEval?{rule_id:argEval.rule_id}:{})});const rr=await relayR('ALLOW',{args_sha256});hlog({decision:'ALLOW',rule_id:argEval?.rule_id??null,reason:argEval?.reason??'tool class ALLOW',risk:argEval?.risk??'normal',outcome:rr.error?'ERROR':'DONE'});return rr;}
+    if(cl.tier==='LOGGED'){const lf=ledgerOr('relayed');if(lf)return lf;audit(P,{event:'intent',server,tool:name,tier:'LOGGED',args_sha256,...(argEval?{rule_id:argEval.rule_id}:{}),...(grantReceipt?{grant_id:grantReceipt.grant_id}:{})});const rr=await relayR('LOGGED',{args_sha256,...(grantReceipt?{grant_id:grantReceipt.grant_id}:{})});hlog({decision:grantReceipt?'GRANT_V2':'LOGGED',rule_id:argEval?.rule_id??null,reason:grantReceipt?('authorized by Grant v2 '+grantReceipt.grant_id):(argEval?.reason??'tool class LOGGED'),risk:argEval?.risk??'normal',...(grantReceipt?{grant_id:grantReceipt.grant_id}:{}),outcome:rr.error?'ERROR':'DONE'});return rr;}
     // APPROVE, or UNDECIDED (a review card that also shows the definition before and after)
     const level=cl.tier;const b={server,tool:name,args_sha256,tool_def_sha256:t.sha,upstream_sha256:upSha,level};const f=findSigned(b);
     if(f.signed){if(readDenial(P,f.signed.card_id))return no('MCP_APPROVAL_DENIED','the owner denied this card (nothing was sent)');
       if(!spend(f.signed.card_id))return no('MCP_CARD_ALREADY_USED','this card was used already; ask again for a new card');
       {const lf=ledgerOr('approved',{card_id:f.signed.card_id});if(lf)return lf;}
-      audit(P,{event:'approved',server,tool:name,tier:level,args_sha256,card_id:f.signed.card_id});return relayR(level,{args_sha256,card_id:f.signed.card_id});}
+      audit(P,{event:'approved',server,tool:name,tier:level,args_sha256,card_id:f.signed.card_id,...(argEval?{rule_id:argEval.rule_id}:{})});const rr=await relayR(level,{args_sha256,card_id:f.signed.card_id});hlog({decision:'APPROVED',rule_id:argEval?.rule_id??null,reason:argEval?.reason??'owner approved card',risk:argEval?.risk??'normal',card_id:f.signed.card_id,outcome:rr.error?'ERROR':'DONE'});return rr;}
     if(f.denied&&!f.pending)return no('MCP_APPROVAL_DENIED','the owner denied card '+f.denied.card_id+' for this same call; it is refused until that card expires at '+f.denied.expires_at+' (nothing was sent)');
     let card=f.pending;
     let review;if(level==='UNDECIDED'){
@@ -180,8 +224,9 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
     // the card holds the whole argument text the owner signs; a text too long to review in full gets no card at all
     const content=callContent(args);
     if(content.length>REVIEW_MAX)return no('MCP_ARGS_TOO_LARGE_FOR_REVIEW','the arguments are '+content.length+' characters; at most '+REVIEW_MAX+' can be shown to the owner in full, so no card is issued (nothing was sent)');
-    if(!card){const now=Date.now();card={format:CARD_FORMAT,card_id:randomBytes(16).toString('hex'),nonce:randomBytes(16).toString('hex'),...b,
-        issued_at:new Date(now).toISOString(),expires_at:new Date(now+cfg.card_ttl_s*1000).toISOString(),preview:content,...(review?{review}:{})};
+    if(!card){const now=Date.now();const policyMeta=argEval?{rule_id:argEval.rule_id,reason:argEval.reason,action:argEval.action,risk:argEval.risk,...(grantFallback?{grant_fallback:grantFallback}:{})}:null;
+      card={format:CARD_FORMAT,card_id:randomBytes(16).toString('hex'),nonce:randomBytes(16).toString('hex'),...b,
+        issued_at:new Date(now).toISOString(),expires_at:new Date(now+cfg.card_ttl_s*1000).toISOString(),preview:content,...(policyMeta?{policy:policyMeta,risk:argEval.risk}:{}),...(review?{review}:{})};
       delete card.level;
       // rc10.2 (L-26): the card is written under a temporary name first (a name no reader of the cards directory accepts), then renamed
       // to its final name, and only then is the memory ledger's "card" row appended (with the card_id, so readers can match it). A card
@@ -192,7 +237,8 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
       writeFileSync(tmp,JSON.stringify(card,null,2)+'\n',{mode:0o600,flag:'wx'});
       try{renameSync(tmp,fin);}catch(e){try{unlinkSync(tmp);}catch{}throw e;}
       if(isWrite){try{led('card',{card_id:card.card_id});}catch{try{unlinkSync(fin);}catch{}return no('MCP_MEMORY_LEDGER_FAILED','the memory ledger '+P.memoryLedger+' could not record this write, so no card was issued');}}
-      audit(P,{event:'card',server,tool:name,tier:level,args_sha256,card_id:card.card_id,...(review?{review:true,changed_fields:review.changed_fields}:{})});}
+      audit(P,{event:'card',server,tool:name,tier:level,args_sha256,card_id:card.card_id,...(argEval?{rule_id:argEval.rule_id,risk:argEval.risk}:{}),...(grantFallback?{grant_fallback:grantFallback}:{}),...(review?{review:true,changed_fields:review.changed_fields}:{})});
+      hlog({decision:'APPROVE_PENDING',rule_id:argEval?.rule_id??null,reason:argEval?.reason??'owner approval required',risk:argEval?.risk??'normal',...(grantFallback?{grant_fallback:grantFallback}:{}),card_id:card.card_id,outcome:'PENDING_APPROVAL'});}
     const why=review?'this tool\'s definition is not the one the owner decided (changed: '+(review.changed_fields.join(', ')||'none')+'); the owner reviews the change and this call first':'the owner must approve this call first';
     return {result:refuse('MCP_APPROVAL_REQUIRED',why+' (card '+card.card_id+'; the owner runs: guard mcp show --dir '+dir+' --card '+card.card_id+', then guard mcp approve or guard mcp deny with the same --card). Nothing was sent. Ask again with the same arguments after approval.',{card_id:card.card_id,args_sha256,tool_def_sha256:t.sha,expires_at:card.expires_at,...(review?{review:true,changed_fields:review.changed_fields}:{})})};};
   const write=(m)=>{try{output.write(JSON.stringify(m)+'\n');}catch{}};

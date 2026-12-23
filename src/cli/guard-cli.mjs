@@ -426,6 +426,10 @@ export const HELP='guard '+'<command> [options]  (ORIMUSU Broker '+VERSION+')\n\
 '  guard mcp serve --server NAME [--dir DIR]   the gate itself (what a wrapped client entry runs)\n'+
 '  guard mcp memory-ledger [--dir DIR] [--server NAME] [--run ID] [--flagged] [--json]   the memory write ledger of "memory" servers,\n'+
 '               chain-checked (flags: grant_id-shaped values, credentials refused, notice spoofing); read only (docs/MEMORY-OPS.md)\n'+
+'  guard http-serve [--dir DIR] [--host 127.0.0.1] [--port PORT] [--token-file FILE] [--executor MODULE] [--json]\n'+
+'               start the loopback-only local HTTP API surface (256-bit per-start Bearer token, shared Broker trust boundary; docs/HTTP-SDK.md)\n'+
+'  guard presets list [--json] | init <name> [--out FILE] [--force]\n'+
+'               list or copy a built-in argument-policy preset (github-pr-guard, outbound-allowlist, refund-cap; docs/PRESETS.md)\n'+
 '  guard --help | --version\n\n'+
 'First run:  node bin/guard.mjs init --dir ~/guard-ws  &&  node bin/guard.mjs try --dir ~/guard-ws  &&  node bin/guard.mjs doctor --dir ~/guard-ws\n'+
 'No sudo and no network. The light profile is one OS user; see "guard init" output for what that does and does not protect.\n';
@@ -435,8 +439,10 @@ export async function main(argv){
   if(argv[0]==='--version'||argv[0]==='-v'){say('guard '+VERSION);return 0;}
   const cmd=argv[0];const rest=argv.slice(1);
   // "guard <command> --help" prints the command list (rc 0) for every command, before any option is checked or a workspace is needed
-  if(rest.some((a)=>a==='--help'||a==='-h')&&['init','doctor','try','up','down','anchor','add','approve','grant','harden','mcp','pin','journal'].includes(cmd)){say(HELP);return 0;}
+  if(rest.some((a)=>a==='--help'||a==='-h')&&['init','doctor','try','up','down','anchor','add','approve','grant','harden','mcp','pin','journal','http-serve','presets'].includes(cmd)){say(HELP);return 0;}
   try{{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}await loadCanon();await loadPins();
+    if(cmd==='http-serve'){const m=await import('./guard-http-cli.mjs');return await m.httpServeCmd(rest,{fail,say,wsDir,VERSION});}
+    if(cmd==='presets'){const m=await import('./guard-presets-cli.mjs');return await m.presetsCmd(rest,{fail,say,ROOT});}
     if(cmd==='mcp'||(cmd==='pin'&&rest[0]==='mcp')){const m=await import('./guard-mcp-cli.mjs');const sub=cmd==='pin'?'pin':rest[0];
       return await m.main(sub,rest.slice(1),{E:fail,wsDir,ROOT});}
     if(cmd==='add'){const m=await import('./guard-add-cli.mjs');

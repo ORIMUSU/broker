@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 const ROOT=join(dirname(fileURLToPath(import.meta.url)),'..');
-const SKIP=new Set(['.git','node_modules','.tmp-run','guard-local','shadow','blocking','guard-try','.build']);
+const SKIP=new Set(['.git','node_modules','.tmp-run','guard-local','shadow','blocking','guard-try','.build','__pycache__']);
 function walk(d,rel=''){const out=[];for(const e of readdirSync(d,{withFileTypes:true})){const r=rel?rel+'/'+e.name:e.name;
   if(e.isDirectory()){if(SKIP.has(e.name)||e.name.startsWith('.guard-'))continue;out.push(...walk(join(d,e.name),r));}
   else if(!e.name.endsWith('.tgz')&&e.name!=='.DS_Store'&&e.name!=='package-lock.json')out.push(r);}return out;}

@@ -1,6 +1,6 @@
 {
   "name": "orimusu-broker",
-  "version": "0.4.0-rc1",
+  "version": "0.5.0-rc1",
   "private": true,
   "description": "ORIMUSU Broker: runtime execution control for AI agents. Enforce scoped delegation, require human approval when policy demands it, and verify outcomes against the target system. Runs on Linux (light and strict) and macOS (light only). The commands guard and guard-mcp remain as compatibility aliases of orimusu-broker and orimusu-broker-mcp.",
   "license": "Apache-2.0",

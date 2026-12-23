@@ -1,0 +1,80 @@
+{
+  "payments/stripe_refund": {
+    "required_keys": [
+      "customer_id",
+      "amount",
+      "currency"
+    ],
+    "allow_unknown_keys": false,
+    "allowed_keys": [
+      "customer_id",
+      "amount",
+      "currency",
+      "reason"
+    ],
+    "grant": {
+      "op_kind": "payment.refund",
+      "target_kind": "customer",
+      "target_path": "customer_id",
+      "amount_path": "amount",
+      "metric": "usd_cents",
+      "unit": "cents"
+    },
+    "rules": [
+      {
+        "id": "deny-non-positive-amount",
+        "action": "DENY",
+        "risk": "HIGH",
+        "reason": "NON_POSITIVE_REFUND_AMOUNT",
+        "when": {
+          "amount": {
+            "lte": 0
+          }
+        }
+      },
+      {
+        "id": "deny-unsupported-currency",
+        "action": "DENY",
+        "risk": "HIGH",
+        "reason": "UNSUPPORTED_CURRENCY",
+        "when": {
+          "currency": {
+            "not_in": [
+              "USD"
+            ]
+          }
+        }
+      },
+      {
+        "id": "grant-or-approve-within-cap",
+        "action": "APPROVE",
+        "risk": "normal",
+        "reason": "WITHIN_REFUND_CAP_GRANT_OR_APPROVAL",
+        "when": {
+          "currency": {
+            "eq": "USD"
+          },
+          "amount": {
+            "gte": 1,
+            "lte": 5000
+          }
+        }
+      },
+      {
+        "id": "approve-over-cap-refund",
+        "action": "APPROVE",
+        "risk": "HIGH",
+        "reason": "OVER_CAP_REFUND_REQUIRES_APPROVAL",
+        "when": {
+          "currency": {
+            "eq": "USD"
+          },
+          "amount": {
+            "gt": 5000
+          }
+        }
+      }
+    ],
+    "default_action": "DENY"
+  }
+}

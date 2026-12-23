@@ -1,0 +1,141 @@
+{
+  "github/create_pr": {
+    "required_keys": [
+      "repo",
+      "base",
+      "head",
+      "title"
+    ],
+    "allow_unknown_keys": false,
+    "allowed_keys": [
+      "repo",
+      "base",
+      "head",
+      "title",
+      "body",
+      "draft"
+    ],
+    "rules": [
+      {
+        "id": "deny-protected-head",
+        "action": "DENY",
+        "risk": "HIGH",
+        "reason": "PROTECTED_HEAD_BRANCH",
+        "when": {
+          "head": {
+            "in": [
+              "main",
+              "master",
+              "refs/heads/main",
+              "refs/heads/master"
+            ]
+          }
+        }
+      },
+      {
+        "id": "allow-feature-pr",
+        "action": "LOGGED",
+        "risk": "normal",
+        "reason": "PR_CREATION_AUTO_LOGGED",
+        "when": {
+          "head": {
+            "not_in": [
+              "main",
+              "master",
+              "refs/heads/main",
+              "refs/heads/master"
+            ]
+          }
+        }
+      }
+    ],
+    "default_action": "DENY"
+  },
+  "github/push": {
+    "required_keys": [
+      "repo",
+      "ref"
+    ],
+    "forbidden_keys": [
+      "force"
+    ],
+    "allow_unknown_keys": false,
+    "allowed_keys": [
+      "repo",
+      "ref",
+      "commits"
+    ],
+    "rules": [
+      {
+        "id": "approve-main-push",
+        "action": "APPROVE",
+        "risk": "HIGH",
+        "reason": "PROTECTED_BRANCH_PUSH_REQUIRES_APPROVAL",
+        "when": {
+          "ref": {
+            "in": [
+              "main",
+              "master",
+              "refs/heads/main",
+              "refs/heads/master"
+            ]
+          }
+        }
+      },
+      {
+        "id": "allow-feature-push",
+        "action": "LOGGED",
+        "risk": "normal",
+        "reason": "FEATURE_BRANCH_PUSH_AUTO_LOGGED",
+        "when": {
+          "ref": {
+            "glob": "refs/heads/feature/*"
+          }
+        }
+      }
+    ],
+    "default_action": "APPROVE"
+  },
+  "github/delete_branch": {
+    "required_keys": [
+      "repo",
+      "branch"
+    ],
+    "allow_unknown_keys": false,
+    "allowed_keys": [
+      "repo",
+      "branch"
+    ],
+    "rules": [
+      {
+        "id": "deny-default-branch-delete",
+        "action": "DENY",
+        "risk": "HIGH",
+        "reason": "CANNOT_DELETE_DEFAULT_BRANCH",
+        "when": {
+          "branch": {
+            "in": [
+              "main",
+              "master"
+            ]
+          }
+        }
+      },
+      {
+        "id": "approve-branch-delete",
+        "action": "APPROVE",
+        "risk": "HIGH",
+        "reason": "BRANCH_DELETE_REQUIRES_APPROVAL",
+        "when": {
+          "branch": {
+            "not_in": [
+              "main",
+              "master"
+            ]
+          }
+        }
+      }
+    ],
+    "default_action": "DENY"
+  }
+}

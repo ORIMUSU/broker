@@ -1,4 +1,4 @@
-# Documentation index (`0.4.0-rc1`)
+# Documentation index (`0.5.0-rc1`)
 
 Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.md). Supported systems: Linux (`light` and `strict`), macOS (`light` only), Windows via WSL2 on the Linux filesystem.
 
@@ -9,6 +9,9 @@ Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.m
 | Understand what Guard protects and try it in 1 minute | [README](../README.md) |
 | Install from the release archive, create a workspace, connect a client | [Quickstart](../QUICKSTART.md) |
 | Connect Cursor / Claude Desktop to the Broker MCP server, pin tools, configure the generic MCP gate | [MCP Quickstart](MCP-QUICKSTART.md) |
+| Try 3 ready-to-use argument-policy presets in 5 minutes (`github-pr-guard`, `outbound-allowlist`, `refund-cap`) | [Built-in Presets](PRESETS.md) |
+| Configure argument-level MCP gate policies, Grant v2 bindings, and HMAC journals | [MCP Argument Policy](MCP-ARG-POLICY.md) |
+| Connect non-MCP agents via the loopback HTTP API and zero-dependency JS/TS & Python SDKs | [Local HTTP API & SDKs](HTTP-SDK.md) |
 | Fix a first-run error | [Troubleshooting](TROUBLESHOOTING.md) |
 | Common questions | [FAQ](FAQ.md) |
 

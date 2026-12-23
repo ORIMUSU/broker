@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.5.0-rc1] — 2026-12-23 — Developer Presets, Argument-Level MCP Control & Local HTTP/SDK Surfaces
+
+### Added
+- **Built-in Developer Presets (`presets/`, `src/cli/guard-presets-cli.mjs`, `docs/PRESETS.md`):**
+  - `presets/github-pr-guard.json`: auto-logs feature-branch PRs and `refs/heads/feature/*` pushes; requires `HIGH`-risk SSH-signed owner approval for `main`/`master` pushes and branch deletion; blocks force push and default-branch deletion fail-closed.
+  - `presets/outbound-allowlist.json`: auto-logs internal allowlisted domains (`*@example.com`) and channels (`#eng-alerts`, `#ci-status`, `#release-notes`); requires `HIGH`-risk approval for partner/announcement targets; blocks unallowlisted external destinations and hidden `cc`/`bcc` keys fail-closed.
+  - `presets/refund-cap.json`: binds `payments/stripe_refund` to a scoped Grant v2 (`<= 5000` cents USD auto-runs under a signed grant, falls back to approval without one); requires `HIGH`-risk SSH-signed owner approval above `5000` cents; denies zero/negative/non-finite amounts and non-USD currencies fail-closed.
+  - CLI helper: `guard presets list [--json]` and `guard presets init <name> [--out FILE] [--force]`.
+  - Real end-to-end verification suite `--suite presets` (`test/presets/presets-e2e.test.mjs`) exercising all three presets through the real argument-policy engine, Grant v2 accounting, `ssh-keygen -Y sign`, restart-persistent `OWNER_DENIED`, independent read-back `MATCH`, and HMAC journal verification.
+- **Real-Run Demo GIF (`docs/assets/orimusu-broker-v05-demo.gif`):** 17.4s 1040×680 walkthrough captured directly from a real local Broker run using the `refund-cap` preset.
+- **SDK Hardening (Phase 5B.1):** both JS/ESM and Python SDKs reject URLs containing userinfo (`user:pass@...`); the Python SDK uses an explicit `ProxyHandler({})` opener so loopback Bearer tokens are never routed through `HTTP_PROXY`; Python E2E runs with `-B` / `PYTHONDONTWRITEBYTECODE=1` and `test/sha256sums.test.mjs` skips `__pycache__`.
+- Includes all **Phase 5A** (deterministic argument-level MCP gate policy, Grant v2 gate integration, persistent `OWNER_DENIED`, HMAC journal) and **Phase 5B** (loopback-only `guard http-serve` + zero-dependency JS/TS and Python SDKs) capabilities listed below.
+
+### Compatibility
+- `src/mcp/tool-table.mjs` remains byte-identical to `0.4.0-rc1`.
+- `package.json` bumps `"version"` to `"0.5.0-rc1"` with zero dependency changes and zero `bin` changes (`guard` and `guard-mcp` remain compatibility aliases of `orimusu-broker` and `orimusu-broker-mcp`).
+
+## Unreleased (v0.5 Phase 5B) — 2026-12-23 — Local HTTP API Surface & Thin Zero-Dependency SDKs
+
+### Added
+- **Loopback-only Local HTTP API Server (`src/http/http-surface.mjs`, `src/cli/guard-http-cli.mjs`, `guard http-serve`):**
+  - Strictly binds to `127.0.0.1` only (non-loopback bind attempts fail closed with `HTTP_NON_LOOPBACK_BIND`).
+  - Per-start 256-bit random Bearer token verified in constant time (`crypto.timingSafeEqual`), strict `Host` validation, browser cross-origin `Origin` / `Sec-Fetch-Site` rejection (`403`, no CORS headers), strict `Content-Type: application/json` (`415`), request body byte limit (`413`), and deep prototype-pollution rejection (`__proto__`, `constructor`, `prototype`).
+  - Reuses the exact Phase 5A / Broker shared trust boundary: persistent `OWNER_DENIED` / `do_not_retry`, deterministic argument-level policy (`evaluateArgPolicy`), owner-signed Grant v2 budget ledger, WYSIWYS approval cards compatible with both CLI (`guard mcp approve` / `guard mcp deny`) and local Web UI (`guard approve --web`), post-execution read-back verification (`MATCH` / `MISMATCH` / `UNVERIFIED`), and tamper-evident chained HMAC-SHA256 journal.
+  - Endpoints: `GET /v1/health`, `POST /v1/actions/propose`, `GET /v1/approvals/:cardId`, `POST /v1/approvals/:cardId/execute`, `GET /v1/grants`, `GET /v1/denies`. Agent-facing HTTP API never exposes owner approval or grant issuance mutations.
+- **Thin Zero-Dependency SDK Clients (`sdk/js/index.mjs`, `sdk/js/index.d.ts`, `sdk/python/orimusu_broker.py`):**
+  - TypeScript/ESM client (Node built-in `node:http` only) and Python 3 stdlib client (`urllib.request` only), with typed errors and `runGuardedAction` / `run_guarded_action` helpers.
+- **Documentation & Verification (`docs/HTTP-SDK.md`, `test/http/http-surface-security.test.mjs`, `test/http/http-sdk-e2e.test.mjs`):**
+  - Full adversarial HTTP security tests plus end-to-end tests across both JS/ESM and Python 3 SDKs (Grant v2 + read-back `MATCH`, CLI & Web UI approval, restart-persistent `OWNER_DENIED`, HMAC journal verification).
+
+## Unreleased (v0.5 Phase 5A) — 2026-12-23 — MCP Gate Argument-Level Policy Control
+
+### Added
+- **Deterministic argument-level policy engine for the generic MCP gate (`src/mcp/arg-policy.mjs`, `docs/MCP-ARG-POLICY.md`):**
+  - Supports nested JSON path matching, strict finite numeric comparisons (`lt`, `lte`, `gt`, `gte`, `num_eq`), string/array operators (`eq`, `in`, `not_in`, `prefix`, linear-time non-ReDoS `glob`, `contains`), schema guards (`required_keys`, `forbidden_keys`, `allow_unknown_keys: false`), and deep prototype-pollution rejection (`__proto__`, `constructor`, `prototype`).
+  - Unambiguous fail-closed evaluation precedence (structural/pollution -> schema guards -> explicit `DENY` rules -> ordered non-`DENY` rules -> fail-closed `default_action`).
+  - 100% backward compatible with legacy `0.4.0-rc1` tool-level configs and identical `policy_sha256` digests when `arg_rules` is omitted.
+  - `guard mcp wrap-config --arg-rules FILE` validates and installs argument rules fail-closed.
+- **Shared trust boundary integration on the MCP gate:**
+  - **Grant v2 (`src/mcp/gate-grant.mjs`)**: verifies owner-signed `IMMUNE-GUARD-GRANT-v2` statements with persistent budget/uses/window accounting and safe fallback to `APPROVE` on exceed.
+  - **WYSIWYS approval cards (CLI & Web UI)**: binds matched rule ID, reason, risk level, and grant fallback inside the signed card payload and displays them in `guard mcp show` and `guard approve --web`.
+  - **Persistent `OWNER_DENIED` (`do_not_retry`)**: persists canonical `(server, tool, args_sha256)` denials across gate restarts for both CLI (`guard mcp deny`) and Web UI rejections.
+  - **Tamper-evident HMAC journal (`src/mcp/gate-hmac-journal.mjs`)**: chained HMAC-SHA256 JSONL recording decisions, rule reasons, canonical argument digests, secret-free summaries, and outcomes.
+
 ## 0.4.0-rc1 — 2026-12-19 — Common Spec v2, Real-API L-1 Alignment, Approval Card UX & Post-Rejection Retry Prevention
 
 ### Changed & Polished in 0.4.0-rc1

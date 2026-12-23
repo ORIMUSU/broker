@@ -102,10 +102,16 @@ export function classify(classes,server,tool){
 /** digest of the class rules that concern one server (plus the "*" rule) and, from 0.3.0-rc7, that server's normalised "memory" settings
  *  when it has any (src/mcp/memory-ops.mjs): the pin is bound to it, so a policy edit needs a new pin. A server without memory settings
  *  has the same digest as before rc7, so existing pins stay valid. */
-export function policySha256(classes,server,memory){
+export function policySha256(classes,server,memory,argRules){
   const cls=Object.fromEntries(Object.entries(classes).filter(([k])=>k==='*'||k.startsWith(server+'/')).sort(([a],[b])=>a<b?-1:1));
   const m=memory&&typeof memory==='object'?memory[server]:undefined;
-  return sha256(canon(m?{classes:cls,memory:m}:cls));
+  let ar=null;
+  if(argRules&&typeof argRules==='object'&&!Array.isArray(argRules)){
+    const ks=Object.keys(argRules).filter((k)=>k.startsWith(server+'/')).sort();
+    if(ks.length){ar={};for(const k of ks)ar[k]=argRules[k];}
+  }
+  if(!m&&!ar)return sha256(canon(cls));
+  return sha256(canon({classes:cls,...(m?{memory:m}:{}),...(ar?{arg_rules:ar}:{})}));
 }
 
 /** the gate's own files and directories are trusted only when they are not symlinks, belong to this uid and are not writable by

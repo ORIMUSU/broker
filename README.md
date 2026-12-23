@@ -1,4 +1,4 @@
-# ORIMUSU Broker (`0.4.0-rc1`)
+# ORIMUSU Broker (`0.5.0-rc1`)
 
 **Runtime execution control for AI agents.**
 
@@ -6,7 +6,7 @@ Enforce scoped delegation before an agent acts. Require human approval where pol
 
 Verified against real services in recorded runs: a push and a pull request to real GitHub on 2026-12-14 ([recorded runs](docs/LIMITATIONS.md#linux-broker-pack-and-mcp-shell-040-rc1)) and a Slack post read back as `MATCH` on 2026-12-15 ([CHANGELOG.md](CHANGELOG.md)). Beyond these, on 2026-12-19 the same delegation, approval and verification engine was verified end to end against live APIs across all four action archetypes: a GitHub Issues state change, a Discord send, a Stripe Test Mode refund and an AWS S3 versioned delete ([four-archetype live API verification](docs/VERIFICATION.md#live-api-verification-of-the-four-archetypes-2026-12-19)).
 
-![ORIMUSU Broker approval workflow demo](docs/assets/orimusu-broker-demo.gif)
+![ORIMUSU Broker v0.5.0-rc1 real-run workflow demo](docs/assets/orimusu-broker-v05-demo.gif)
 
 ## What it protects
 
@@ -22,6 +22,24 @@ ORIMUSU Broker puts a local Broker process and an **owner SSH-key approval bound
 The CLI approval terminal needs a terminal; without one (scripts, pipes, CI) it signs nothing and fails closed.
 
 ORIMUSU Broker is a technical preview for local evaluation, not a production-qualified product. See [Limitations](docs/LIMITATIONS.md).
+
+## Try it in 5 minutes (`0.5.0-rc1` presets & integration surfaces)
+
+Start from one of three ready-to-use argument-policy presets under `presets/` ([docs/PRESETS.md](docs/PRESETS.md)), or try the 1-minute local practice run below.
+
+| Preset | Auto-runs (`LOGGED` / Grant v2) | SSH-signed approval (`APPROVE`) | Blocked fail-closed (`DENY`) |
+|---|---|---|---|
+| [`github-pr-guard`](presets/github-pr-guard.json) | Feature-branch PRs & `refs/heads/feature/*` pushes | `main`/`master` push (`HIGH`), branch delete (`HIGH`) | Force push, deleting `main`/`master`, unknown keys |
+| [`outbound-allowlist`](presets/outbound-allowlist.json) | `*@example.com` email, `#eng-alerts` / `#ci-status` | Partner domains & `#announcements` (`HIGH`) | External domains/channels, `cc`/`bcc`, unknown keys |
+| [`refund-cap`](presets/refund-cap.json) | USD refunds `<= $50.00` under a signed Grant v2 | Refunds `> $50.00` (`HIGH`) or without a grant | Zero/negative amounts, non-USD, unknown keys |
+
+```bash
+node bin/guard.mjs presets list
+node bin/guard.mjs presets init refund-cap --out ./refund-cap.json
+```
+
+- **MCP Gate argument-level policy**: attach a preset with `node bin/guard.mjs mcp wrap-config --config <client-mcp.json> --dir ~/guard-ws --arg-rules ./refund-cap.json` ([docs/MCP-ARG-POLICY.md](docs/MCP-ARG-POLICY.md)).
+- **Local HTTP API + zero-dependency JS/TS & Python SDKs**: connect custom agents (LangGraph, OpenAI Agents SDK, scripts) over `127.0.0.1` with per-start 256-bit Bearer auth and the exact same Broker trust boundary ([docs/HTTP-SDK.md](docs/HTTP-SDK.md)).
 
 ## Try it in 1 minute
 
@@ -87,7 +105,7 @@ node bin/guard.mjs pin mcp --dir ~/guard-ws                                     
 node bin/guard.mjs approve --dir ~/guard-ws                                     # the same approval terminal as Path 1
 ```
 
-The generic MCP gate decides each tool call of a stdio MCP server at one of four levels: `ALLOW`, `LOGGED`, `APPROVE` or `DENY`. `wrap-config` starts with only `"*"` set to `DENY`, so nothing runs until you classify and pin the tools. A tool whose definition later changes, or that the pin does not know, is disabled until you review it and pin again. `node bin/guard.mjs mcp unwrap-config --config <client-mcp.json> --dir ~/guard-ws` restores the original file. The level applies to a whole tool, not to individual arguments. Details: [docs/MCP-QUICKSTART.md, section 13](docs/MCP-QUICKSTART.md#13-generic-mcp-gate-put-any-stdio-mcp-server-behind-the-guard).
+The generic MCP gate decides each tool call of a stdio MCP server at one of four levels: `ALLOW`, `LOGGED`, `APPROVE` or `DENY`. `wrap-config` starts with only `"*"` set to `DENY`, so nothing runs until you classify and pin the tools. A tool whose definition later changes, or that the pin does not know, is disabled until you review it and pin again. `node bin/guard.mjs mcp unwrap-config --config <client-mcp.json> --dir ~/guard-ws` restores the original file. By default the level applies to a whole tool; add `--arg-rules FILE` (or a preset from `presets/`) for deterministic argument-level rules, Grant v2 bindings, and HMAC journaling ([docs/MCP-ARG-POLICY.md](docs/MCP-ARG-POLICY.md), [docs/PRESETS.md](docs/PRESETS.md)). Details: [docs/MCP-QUICKSTART.md, section 13](docs/MCP-QUICKSTART.md#13-generic-mcp-gate-put-any-stdio-mcp-server-behind-the-guard).
 
 ## Add operations
 
@@ -134,6 +152,9 @@ External operations can be added without editing `src/`, under the Common Spec v
 
 - [QUICKSTART.md](QUICKSTART.md): install from the release archive and connect a client.
 - [docs/README.md](docs/README.md): documentation index by goal.
+- [docs/PRESETS.md](docs/PRESETS.md): 5-minute quickstart for the 3 built-in argument-policy presets (`github-pr-guard`, `outbound-allowlist`, `refund-cap`).
+- [docs/MCP-ARG-POLICY.md](docs/MCP-ARG-POLICY.md): deterministic argument-level MCP gate policies, Grant v2 bindings, and HMAC journals.
+- [docs/HTTP-SDK.md](docs/HTTP-SDK.md): loopback HTTP API (`guard http-serve`) and zero-dependency JS/TS & Python SDKs.
 - [docs/MCP-QUICKSTART.md](docs/MCP-QUICKSTART.md): MCP clients, pinning, the generic MCP gate, light and strict profiles.
 - [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), [docs/PRIVACY.md](docs/PRIVACY.md).
 - Licensed under the Apache License 2.0 ([LICENSE](LICENSE)).
@@ -157,6 +178,4 @@ Earlier releases also shipped a separate Guard CLI package (`0.1.0-preview.4`, a
 
 ## Contact
 
-- General inquiries & design partners: **contact@orimusu.com** — [Design partner program](https://orimusu.com/design-partners/)
-- Product overview: [orimusu.com/broker](https://orimusu.com/broker/)
-- Security reports: **security@orimusu.com** — see [reporting policy](SECURITY.md). Do not file sensitive vulnerability details in public issues.
+Security reports: **security@orimusu.com**; see [reporting policy](SECURITY.md). Do not file sensitive vulnerability details in public issues.

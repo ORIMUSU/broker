@@ -13,7 +13,9 @@
 import {readFileSync,writeFileSync,existsSync,mkdirSync,renameSync,statSync,chmodSync,readdirSync,rmSync,lstatSync,openSync,writeSync,closeSync,fstatSync,fchmodSync,constants as FSC} from 'node:fs';
 import {join,dirname,basename,resolve} from 'node:path';
 import {randomBytes,createHash} from 'node:crypto';
-import {gatePaths,loadGateConfig,loadPin,serveGate,cardBytes,readCard,cardRecorded,GATE_FORMAT,saveDef,loadDef,readDenial} from '../mcp/generic-gate.mjs';
+import {gatePaths,loadGateConfig,loadPin,serveGate,cardBytes,readCard,cardRecorded,GATE_FORMAT,saveDef,loadDef,readDenial,recordDeniedTarget} from '../mcp/generic-gate.mjs';
+import {checkArgRules} from '../mcp/arg-policy.mjs';
+import {GRANT_V2_NS} from '../grant.mjs';
 import {ts,actor,journal,showCard,cardState} from './guard-mcp-cards.mjs';
 import {toolDigests,serverDigest,upstreamSha256,policySha256,upstreamEnv,sshSign,sshVerify,reviewText,REVIEW_MAX,NS_PIN,NS_CALL,PIN_FORMAT,SERVER_ID,DEFAULT_ENV_ALLOWLIST,classify,defDiff,defOf} from '../mcp/gate-core.mjs';
 import {connectUpstream,listTools} from '../mcp/upstream-client.mjs';
@@ -35,7 +37,7 @@ export function ensureGate(d,v,E){const P=gatePaths(d);
   const key=ownerKeyFor(d,v);if(!key||!existsSync(key)||!existsSync(key+'.pub'))E('GUARD_OWNER_KEY_REQUIRED','pass --owner-key FILE (an SSH private key with its .pub next to it), or pass the --dir of the workspace guard init made (this run used '+d+'), or run guard init --dir '+q(d)+' first');
   const [kt,blob]=readFileSync(key+'.pub','utf8').trim().split(/\s+/);
   for(const x of [d,P.g])safeMkdirSync(x,{mode:0o700});chmodSync(P.g,0o700);
-  atomicWrite(P.signers,PRINCIPAL+' namespaces="'+NS_PIN+','+NS_CALL+'" '+kt+' '+blob+'\n',0o644);
+  atomicWrite(P.signers,PRINCIPAL+' namespaces="'+NS_PIN+','+NS_CALL+','+GRANT_V2_NS+'" '+kt+' '+blob+'\n',0o644);
   const cfg={format:GATE_FORMAT,principal:PRINCIPAL,owner_signers:P.signers,owner_key:key,card_ttl_s:900,call_timeout_ms:30000,upstreams:{},classes:{'*':'DENY'}};
   atomicWrite(P.config,JSON.stringify(cfg,null,2)+'\n',0o600);return loadGateConfig(d);}
 
@@ -78,6 +80,13 @@ export function wrapConfig(d,v,ROOT,E){
     const wrapped={command:process.execPath,args:[join(ROOT,'bin','guard.mjs'),'mcp','serve','--dir',d,'--server',name]};
     for(const [k,val] of Object.entries(e))if(!['command','args','env','cwd','type','envFile'].includes(k))wrapped[k]=val;   // keep client-only keys (e.g. disabled, timeout)
     raw.mcpServers[name]=wrapped;}
+  if(typeof v['arg-rules']==='string'){
+    const arFile=resolve(v['arg-rules']);let arRaw;
+    try{arRaw=JSON.parse(readFileSync(arFile,'utf8'));}catch{E('MCP_ARG_POLICY_BAD','cannot parse --arg-rules file '+arFile);}
+    try{gc.arg_rules=checkArgRules(arRaw);}catch(e){E(e?.code??'MCP_ARG_POLICY_BAD',e?.detail??String(e?.message??e));}
+  } else if(gc.arg_rules!==undefined){
+    try{gc.arg_rules=checkArgRules(gc.arg_rules);}catch(e){E(e?.code??'MCP_ARG_POLICY_BAD',e?.detail??String(e?.message??e));}
+  }
   if(!gc.classes||gc.classes['*']!=='DENY')gc.classes={...(gc.classes??{}),'*':'DENY'};
   atomicWrite(P.config,JSON.stringify(gc,null,2)+'\n',0o600);
   const out=Buffer.from(JSON.stringify(raw,null,2)+'\n');
@@ -151,7 +160,7 @@ export async function pinMcp(d,v,E){const cfg=(()=>{try{return loadGateConfig(d)
     for(const name of Object.keys(prev))if(!Object.hasOwn(tools,name))changes.push({tool:n+'/'+name,before_sha256:prev[name],after_sha256:null,before_decision:oldV2?(prevDec[name]??'UNDECIDED'):null,after_decision:null,changed_fields:[]});
     for(const k of decide.keys())if(k.startsWith(n+'/')&&!Object.hasOwn(tools,k.slice(n.length+1)))E('GUARD_USAGE','--decide '+k+': the upstream does not list that tool');
     const diff={added:Object.keys(tools).filter((k)=>!(k in prev)),changed:Object.keys(tools).filter((k)=>k in prev&&prev[k]!==tools[k]),removed:Object.keys(prev).filter((k)=>!(k in tools))};
-    man.servers[n]={upstream_sha256:upstreamSha256(spec),policy_sha256:policySha256(cfg.classes,n,cfg.memory),server_sha256:serverDigest(tools),tools,decisions,...(Object.keys(previous).length?{previous}:{})};report.push({server:n,tools,decisions,diff,detail});}
+    man.servers[n]={upstream_sha256:upstreamSha256(spec),policy_sha256:policySha256(cfg.classes,n,cfg.memory,cfg.arg_rules),server_sha256:serverDigest(tools),tools,decisions,...(Object.keys(previous).length?{previous}:{})};report.push({server:n,tools,decisions,diff,detail});}
   for(const k of Object.keys(man.servers))if(!cfg.upstreams[k])delete man.servers[k];
   const bytes=Buffer.from(JSON.stringify(man,null,2)+'\n');let sig;try{sig=sshSign(key,NS_PIN,bytes);}catch{E('GUARD_PIN_SIGN_FAILED','check the owner key '+key+' (a passphrase prompt needs a terminal)');}
   journal(P,{event:'pin',actor:actor('guard pin mcp'),servers:names,pin_sha256:sha(bytes),earlier_pin:old?(oldV2?'signed':'earlier-format'):'none',changes},E);
@@ -188,8 +197,9 @@ function decideFromCard(P,cfg,c,level,key,E){
   journal(P,{event:'decide',actor:actor('guard mcp approve --decide'),card_id:c.card_id,tool:c.server+'/'+c.tool,before_sha256:before.sha,after_sha256:c.tool_def_sha256,before_decision:before.decision,after_decision:level,changed_fields:c.review?.changed_fields??[],pin_sha256:sha(bytes)},E);
   atomicWrite(P.pin,bytes,0o600);atomicWrite(P.pinSig,sig,0o600);
   say(ts()+'  decided '+reviewText(c.server)+'/'+reviewText(c.tool)+' = '+level+' for definition '+c.tool_def_sha256.slice(0,16)+'... (new pin sha256 '+sha(bytes).slice(0,16)+'...)');}
-function denyCard(P,c,reason,cli){const f=join(P.denied,c.card_id);safeMkdirSync(P.denied,{mode:0o700});
-  writeFileSync(f,JSON.stringify({card_id:c.card_id,at:ts(),reason:typeof reason==='string'?reason.slice(0,500):null,actor:actor(cli)})+'\n',{mode:0o600,flag:'wx'});}
+function denyCard(P,c,reason,cli){const f=join(P.denied,c.card_id);safeMkdirSync(P.denied,{mode:0o700});const act=actor(cli);
+  writeFileSync(f,JSON.stringify({card_id:c.card_id,at:ts(),reason:typeof reason==='string'?reason.slice(0,500):null,actor:act})+'\n',{mode:0o600,flag:'wx'});
+  recordDeniedTarget(P,c,reason,act);}
 export async function approve(d,v,E,{isTTY=process.stdin.isTTY===true,input=process.stdin}={}){const {cfg,P,c}=cardFor(d,v,E,'approve');
   if(v.decide!==undefined&&(v.decide.length!==1||!LEVELS.includes(v.decide[0])))E('GUARD_USAGE','guard mcp approve --card ID --decide ALLOW|LOGGED|APPROVE|DENY (once)');
   const level=v.decide?.[0]??null;if(level&&!c.review)E('GUARD_USAGE','--decide is for a card that shows a definition change (this card is for one call of a decided tool)');
@@ -252,7 +262,7 @@ export function memoryLedger(d,v,E){const P=gatePaths(d);let text='';
 
 export async function main(sub,rest,ctx){const {parseArgs}=await import('node:util');const {E,wsDir,ROOT}=ctx;
   let p;try{p=parseArgs({args:rest,allowPositionals:false,options:{dir:{type:'string'},config:{type:'string'},server:{type:'string',multiple:true},'owner-key':{type:'string'},key:{type:'string'},
-    card:{type:'string'},force:{type:'boolean'},json:{type:'boolean'},yes:{type:'boolean'},decide:{type:'string',multiple:true},'accept-new':{type:'boolean'},reason:{type:'string'},run:{type:'string'},flagged:{type:'boolean'}}});}catch(e){E('GUARD_USAGE','guard --help lists the options ('+String(e.message).split('\n')[0]+')');}
+    card:{type:'string'},'arg-rules':{type:'string'},force:{type:'boolean'},json:{type:'boolean'},yes:{type:'boolean'},decide:{type:'string',multiple:true},'accept-new':{type:'boolean'},reason:{type:'string'},run:{type:'string'},flagged:{type:'boolean'}}});}catch(e){E('GUARD_USAGE','guard --help lists the options ('+String(e.message).split('\n')[0]+')');}
   const v=p.values;const d=wsDir(v);
   switch(sub){
     case 'wrap-config':return wrapConfig(d,v,ROOT,E);

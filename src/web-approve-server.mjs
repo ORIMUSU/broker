@@ -25,7 +25,7 @@ import {
 import { isAbsolute, join, resolve } from 'node:path';
 import { checkSupportedOs } from './platform.mjs';
 import { safeMkdirSync } from './safe-mkdir.mjs';
-import { gatePaths, loadGateConfig, cardBytes, readCard, cardRecorded, readDenial } from './mcp/generic-gate.mjs';
+import { gatePaths, loadGateConfig, cardBytes, readCard, cardRecorded, readDenial, recordDeniedTarget } from './mcp/generic-gate.mjs';
 import { sshSign, reviewText, REVIEW_MAX, NS_CALL } from './mcp/gate-core.mjs';
 import { ts as mcpTs, actor as mcpActor, journal as mcpJournal, cardState as gateCardState } from './cli/guard-mcp-cards.mjs';
 import {
@@ -633,6 +633,11 @@ function handleGateReject({ gateDir, pendingId, now }) {
   } catch (e) {
     if (e && e.code === 'EEXIST') return { status: 409, body: { ok: false, code: 'CARD_ALREADY_DENIED' } };
     return { status: 500, body: { ok: false, code: 'DENY_WRITE_FAILED' } };
+  }
+  try {
+    recordDeniedTarget(P, card, 'denied via local web ui', mcpActor('guard approve --web'));
+  } catch {
+    // Card denial file is already written.
   }
 
   try {

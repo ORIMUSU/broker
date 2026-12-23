@@ -29,6 +29,10 @@ export function showCard(P,c,say){
     for(const [f,x] of Object.entries(r.fields??{})){say('  --- '+f+' before:');say(reviewText(x.before??'(none)'));say('  +++ '+f+' after:');say(reviewText(x.after??'(none)'));}
     say('  (end of definition change)');
   }
+  if(c.policy&&typeof c.policy==='object'){
+    say('  policy rule: '+reviewText(String(c.policy.rule_id??'unknown'))+'  risk: '+reviewText(String(c.policy.risk??c.risk??'normal'))+(c.policy.reason?'  ('+reviewText(String(c.policy.reason))+')':''));
+    if(c.policy.grant_fallback)say('  grant fallback: '+reviewText(String(c.policy.grant_fallback)));
+  }
   say('  arguments ('+(typeof c.preview==='string'?c.preview.length:0)+' characters, complete; sha256 '+c.args_sha256+'; hidden and direction-changing characters are shown as \\uXXXX):');
   say(reviewText(typeof c.preview==='string'?c.preview:''));say('  (end of arguments)');
 }

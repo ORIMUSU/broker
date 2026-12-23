@@ -526,11 +526,18 @@ export function formatGateApprovalCard(card, { recentRejection = false, cardSha2
     ? (reversible === false ? '[HIGH RISK · IRREVERSIBLE]' : '[HIGH RISK]')
     : (reversible === true ? '[NORMAL · REVERSIBLE]' : '[NORMAL]');
 
+  const policyObj = card?.policy && typeof card.policy === 'object' ? card.policy : null;
+  const ruleId = typeof policyObj?.rule_id === 'string' ? oneLine(reviewText(policyObj.rule_id), 64) : null;
+  const ruleReason = typeof policyObj?.reason === 'string' && policyObj.reason ? oneLine(reviewText(policyObj.reason), 160) : null;
+  const grantFallback = typeof policyObj?.grant_fallback === 'string' ? oneLine(reviewText(policyObj.grant_fallback), 64) : null;
+
   const riskLine = card?.review
     ? 'Tool definition changed or unpinned for ' + oneLine(opLabel, 64) + '; inspect full definition diff in details before approving.'
-    : highRisk
-      ? 'High-risk external MCP tool call on ' + oneLine(target, 80) + '; side effects may not be reversible.'
-      : 'External MCP tool call on ' + oneLine(target, 80) + '; reversibility is not confirmed by tool metadata.';
+    : ruleId
+      ? ('Policy rule ' + ruleId + (ruleReason ? ': ' + ruleReason : '') + (grantFallback ? ' (grant fallback: ' + grantFallback + ')' : '') + '.')
+      : highRisk
+        ? 'High-risk external MCP tool call on ' + oneLine(target, 80) + '; side effects may not be reversible.'
+        : 'External MCP tool call on ' + oneLine(target, 80) + '; reversibility is not confirmed by tool metadata.';
 
   const warning = recentRejection
     ? 'A similar request on this target was recently rejected — verify this is not an automated retry.'
@@ -567,6 +574,7 @@ export function formatGateApprovalCard(card, { recentRejection = false, cardSha2
     expiresDisplay: formatLocalExpiry(card?.expires_at, nowMs, { timeZone }),
     confirmToken: highRisk ? highRiskConfirmToken(card?.card_id) : null,
     statement_sha256: statementSha,
+    ...(ruleId ? { ruleId, ruleReason, ...(grantFallback ? { grantFallback } : {}) } : {}),
     details: {
       source: '[mcp-gate] (guard mcp serve)',
       pending_id: String(card?.card_id ?? ''),
