@@ -157,4 +157,6 @@ Earlier releases also shipped a separate Guard CLI package (`0.1.0-preview.4`, a
 
 ## Contact
 
-Security reports: **security@orimusu.com**; see [reporting policy](SECURITY.md). Do not file sensitive vulnerability details in public issues.
+- General inquiries & design partners: **contact@orimusu.com** — [Design partner program](https://orimusu.com/design-partners/)
+- Product overview: [orimusu.com/broker](https://orimusu.com/broker/)
+- Security reports: **security@orimusu.com** — see [reporting policy](SECURITY.md). Do not file sensitive vulnerability details in public issues.
