@@ -1,16 +1,16 @@
 name: Feature idea
-description: Suggest an improvement to the preview, the docs, or the examples.
+description: Suggest an improvement to ORIMUSU Broker, the docs, or the examples.
 title: "[feature] "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        This is a Technical Preview. Ideas are welcome; they are not a commitment to build the feature.
+        This is a Technical Preview of ORIMUSU Broker. Ideas are welcome; they are not a commitment to build the feature.
 
-        Full IMMUNE (Recovery, Governance, Adaptive layers), a dedicated Broker host, and real credential isolation are not in this repository. Please say if your idea depends on any of those.
+        For a new domain adapter or a real-world workflow, the use case form (use-case-feedback.yml) may fit better. Some operations are intentionally hard-denied and out of scope; see docs/GUARANTEE-BOUNDARIES.md.
 
-        **Never paste tokens, passwords, private keys, or credentials.**
+        **Never paste tokens, passwords, private keys, webhook URLs, or credentials.**
   - type: textarea
     id: problem
     attributes:

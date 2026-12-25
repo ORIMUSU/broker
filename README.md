@@ -1,4 +1,4 @@
-# ORIMUSU Broker (`0.5.0-rc1`)
+# ORIMUSU Broker (`0.6.0-rc1`)
 
 **Runtime execution control for AI agents.**
 
@@ -6,7 +6,7 @@ Enforce scoped delegation before an agent acts. Require human approval where pol
 
 Verified against real services in recorded runs: a push and a pull request to real GitHub on 2026-12-14 ([recorded runs](docs/LIMITATIONS.md#linux-broker-pack-and-mcp-shell-040-rc1)) and a Slack post read back as `MATCH` on 2026-12-15 ([CHANGELOG.md](CHANGELOG.md)). Beyond these, on 2026-12-19 the same delegation, approval and verification engine was verified end to end against live APIs across all four action archetypes: a GitHub Issues state change, a Discord send, a Stripe Test Mode refund and an AWS S3 versioned delete ([four-archetype live API verification](docs/VERIFICATION.md#live-api-verification-of-the-four-archetypes-2026-12-19)).
 
-![ORIMUSU Broker v0.5.0-rc1 real-run workflow demo](docs/assets/orimusu-broker-v05-demo.gif)
+![ORIMUSU Broker approval workflow demo](docs/assets/orimusu-broker-demo.gif)
 
 ## What it protects
 
@@ -23,14 +23,14 @@ The CLI approval terminal needs a terminal; without one (scripts, pipes, CI) it 
 
 ORIMUSU Broker is a technical preview for local evaluation, not a production-qualified product. See [Limitations](docs/LIMITATIONS.md).
 
-## Try it in 5 minutes (`0.5.0-rc1` presets & integration surfaces)
+## Try it in 5 minutes (`0.6.0-rc1` presets & integration surfaces)
 
 Start from one of three ready-to-use argument-policy presets under `presets/` ([docs/PRESETS.md](docs/PRESETS.md)), or try the 1-minute local practice run below.
 
 | Preset | Auto-runs (`LOGGED` / Grant v2) | SSH-signed approval (`APPROVE`) | Blocked fail-closed (`DENY`) |
 |---|---|---|---|
 | [`github-pr-guard`](presets/github-pr-guard.json) | Feature-branch PRs & `refs/heads/feature/*` pushes | `main`/`master` push (`HIGH`), branch delete (`HIGH`) | Force push, deleting `main`/`master`, unknown keys |
-| [`outbound-allowlist`](presets/outbound-allowlist.json) | `*@example.com` email, `#eng-alerts` / `#ci-status` | Partner domains & `#announcements` (`HIGH`) | External domains/channels, `cc`/`bcc`, unknown keys |
+| [`outbound-allowlist`](presets/outbound-allowlist.json) | `*@example.com` email, `#eng-alerts` / `#ci-status` / `#release-notes` | Partner domains & `#general` / `#announcements` (`HIGH`) | External domains/channels, `cc`/`bcc`, unknown keys |
 | [`refund-cap`](presets/refund-cap.json) | USD refunds `<= $50.00` under a signed Grant v2 | Refunds `> $50.00` (`HIGH`) or without a grant | Zero/negative amounts, non-USD, unknown keys |
 
 ```bash
@@ -40,6 +40,7 @@ node bin/guard.mjs presets init refund-cap --out ./refund-cap.json
 
 - **MCP Gate argument-level policy**: attach a preset with `node bin/guard.mjs mcp wrap-config --config <client-mcp.json> --dir ~/guard-ws --arg-rules ./refund-cap.json` ([docs/MCP-ARG-POLICY.md](docs/MCP-ARG-POLICY.md)).
 - **Local HTTP API + zero-dependency JS/TS & Python SDKs**: connect custom agents (LangGraph, OpenAI Agents SDK, scripts) over `127.0.0.1` with per-start 256-bit Bearer auth and the exact same Broker trust boundary ([docs/HTTP-SDK.md](docs/HTTP-SDK.md)).
+- **Wave 1 foundational safety controls**: unified fail-closed Kill Switch (`guard kill-switch`), machine-readable 3-axis actuator assurance manifest, runtime Tool Poisoning / Rug Pull defense + output taint-fencing, and 12-quadrant attack resilience harness (`npm run test:matrix`; [docs/WAVE1-SAFETY.md](docs/WAVE1-SAFETY.md)).
 
 ## Try it in 1 minute
 
@@ -156,6 +157,8 @@ External operations can be added without editing `src/`, under the Common Spec v
 - [docs/MCP-ARG-POLICY.md](docs/MCP-ARG-POLICY.md): deterministic argument-level MCP gate policies, Grant v2 bindings, and HMAC journals.
 - [docs/HTTP-SDK.md](docs/HTTP-SDK.md): loopback HTTP API (`guard http-serve`) and zero-dependency JS/TS & Python SDKs.
 - [docs/MCP-QUICKSTART.md](docs/MCP-QUICKSTART.md): MCP clients, pinning, the generic MCP gate, light and strict profiles.
+- [docs/REMOTE-APPROVAL.md](docs/REMOTE-APPROVAL.md): production-hardened HTTPS/mTLS remote approval, multi-approver `allowed_signers` + KRL attribution, and Slack relay.
+- [docs/STRICT-DEPLOY.md](docs/STRICT-DEPLOY.md): hardened Docker Compose & systemd `strict` deployment kits and fail-closed `guard deploy` preflight checks.
 - [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), [docs/PRIVACY.md](docs/PRIVACY.md).
 - Licensed under the Apache License 2.0 ([LICENSE](LICENSE)).
 
@@ -179,3 +182,43 @@ Earlier releases also shipped a separate Guard CLI package (`0.1.0-preview.4`, a
 ## Contact
 
 Security reports: **security@orimusu.com**; see [reporting policy](SECURITY.md). Do not file sensitive vulnerability details in public issues.
+
+## Wave 2: 5-Minute Shadow-to-Enforce, Outbound DLP & Framework Recipes
+
+- **Run the offline <5-minute Wave 2 demo** (zero secrets, zero network): `node examples/wave2-quickstart.mjs`
+- **Shadow -> Policy Draft -> CI Replay -> Enforce**: `node bin/guard.mjs policy draft`, `node bin/guard.mjs policy replay`, `node bin/guard.mjs policy enforce` (try with `examples/sample-shadow.jsonl`) — see [Wave 2 Adoption Guide](docs/WAVE2-ADOPTION.md)
+- **Outbound DLP & Approval Fatigue Prevention UX**: deterministic secret & Luhn-validated PII detection (`block` / `sanitize`), 3-second approval summaries (`WHAT / TARGET / IMPACT / REVERSIBILITY`), burst cooldown, after-hours lock, and Wave 1 floor-preserving approval minimization.
+- **SDK & Framework Recipes** (Claude Desktop, Cursor MCP, LangGraph, OpenAI Agents SDK): see [Integration Recipes](docs/recipes/README.md)
+
+## Guarantee Boundaries & Known Limitations
+
+What has been independently verified, and what has not, is listed in [docs/GUARANTEE-BOUNDARIES.md](docs/GUARANTEE-BOUNDARIES.md). In short:
+
+- **Verified (independent, offline, Linux, on the Wave 2 baseline):** 1,475/1,475 automated tests passed; the L1-L2 attack-blocking matrix blocked 12/12 attack quadrants and passed 5/5 legitimate operations; Wave 2 shadow-to-enforce policy (`draft` / `replay` / `enforce`), outbound DLP, the 3-second approval summary, the principal-bound cooldown, the fail-closed after-hours lock, and the 4 offline integration recipes plus the quickstart. In outbound DLP, basic PII detection is opt-in and defaults to `check_pii: false`; secrets are blocked by default.
+- **Boundary:** `light` runs everything as one OS user and does not isolate credentials from an agent with a shell as that user; use `strict` (Linux, separate OS user) before real credentials. Seven out-of-scope operations are always hard-denied (`OUT_OF_SCOPE_OP_HARD_DENY`).
+- **Not yet verified:** Wave 2 end-to-end runs against live external SaaS, real PATs or real webhooks; the Wave 2 additions on macOS and Windows/WSL2; measured human onboarding time; live multi-party signing for the after-hours lock (it fails closed with `APPROVAL_AFTER_HOURS_LOCKED`); see the L3-L5 scope below.
+
+
+### L3-L5 Attacker Model, Residual Boundaries, and Release Guarantee Scope
+
+This section is stated identically in this README, [docs/GUARANTEE-BOUNDARIES.md](docs/GUARANTEE-BOUNDARIES.md), and [docs/WAVE3-L3L5-DEFENSE.md](docs/WAVE3-L3L5-DEFENSE.md).
+
+#### 1. L3-L5 attacker model
+
+- **L3**: advanced obfuscation, split/chunked execution, and covert channels.
+- **L4**: audit/state tampering, sustained probing, and upstream response anomalies.
+- **L5**: TOCTOU races and OS/filesystem boundary attacks.
+
+#### 2. Two residual unresolved boundaries
+
+- **`L5-06`**: Direct file reads by a same-UID process in `light` mode belong to the `strict` OS/container isolation layer. An in-process broker running as the same OS user cannot stop another process of that same user from reading the Broker's files; this is not solvable by the broker alone. Use `strict` (separate OS user / container isolation) before real credentials.
+- **`L5-10`**: The `FILE_NOT_FOUND` existence oracle on `file.delete` is an intentional UX tradeoff, so callers and operators can distinguish a missing target from a policy denial.
+
+#### 3. Published release guarantee scope vs. unverified / out-of-scope areas
+
+- **Verified (offline measured)**: **34/36 = 94.44%** of the L3-L5 adversarial bypass scenarios blocked (up from the **20/36 = 55.56%** baseline); **1,491/1,491** automated tests; the attack-blocking matrix blocks **12/12** attacks and allows **5/5** legitimate operations; **5/5** integration recipes + quickstart verified.
+- **Unverified / out of scope**: `strict` mode real OS/container isolation (not yet live-benchmarked in production containers); probabilistic prompt-injection defense against external LLMs; and the 7 hard-denied out-of-scope operations (`src/actuators/domain-catalog.mjs`).
+
+## Feedback & Issue Reporting
+
+Tell us where setup got stuck, ask about a guarantee boundary, or share a workflow: see [docs/FEEDBACK-LOOP.md](docs/FEEDBACK-LOOP.md) for how reports are triaged into the next release. In the source repository, use the issue forms under `.github/ISSUE_TEMPLATE/`: `onboarding-friction.yml`, `security-boundary.yml` and `use-case-feedback.yml`. Suspected vulnerabilities go through the private process in [SECURITY.md](SECURITY.md), never a public issue.

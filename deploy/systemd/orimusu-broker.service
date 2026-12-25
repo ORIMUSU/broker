@@ -1,0 +1,52 @@
+[Unit]
+Description=ORIMUSU Broker (strict profile local daemon)
+Documentation=https://github.com/ORIMUSU/broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orimusu-broker
+Group=orimusu-broker
+WorkingDirectory=/var/lib/orimusu-broker
+StateDirectory=orimusu-broker
+StateDirectoryMode=0700
+RuntimeDirectory=orimusu-broker
+RuntimeDirectoryMode=0750
+
+# Credentials are delivered read-only via systemd LoadCredential (never plaintext Environment=).
+LoadCredential=allowed_signers:/etc/orimusu-broker/credentials/allowed_signers
+LoadCredential=hmac_key:/etc/orimusu-broker/credentials/hmac_key
+LoadCredential=service_credentials:/etc/orimusu-broker/credentials/service_credentials.json
+
+Environment=NODE_ENV=production
+Environment=GUARD_NO_NATIVE_NOTIFY=1
+
+ExecStart=/usr/bin/node /opt/orimusu-broker/bin/guard.mjs http-serve --dir /var/lib/orimusu-broker --host 127.0.0.1 --port 41880 --token-file /run/orimusu-broker/http-token
+Restart=on-failure
+RestartSec=5s
+
+# Process & filesystem hardening
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+# Node.js V8 JIT requires W+X mappings unless --jitless is passed to node.
+# Set MemoryDenyWriteExecute=yes only if you add --jitless to ExecStart.
+MemoryDenyWriteExecute=no
+ReadWritePaths=/var/lib/orimusu-broker /run/orimusu-broker
+
+[Install]
+WantedBy=multi-user.target

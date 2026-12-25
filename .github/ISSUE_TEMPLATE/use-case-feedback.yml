@@ -1,0 +1,53 @@
+name: Use case or feedback
+description: Share a feature request, a new domain adapter idea, or a real-world workflow.
+title: "[use-case] "
+labels: ["use-case"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tell us how you use, or want to use, ORIMUSU Broker. Real workflows help decide what to build next. Ideas are welcome; they are not a commitment to build them.
+
+        Some operations are intentionally hard-denied and out of scope (for example non-refund money transfers, payouts and charges). See docs/GUARANTEE-BOUNDARIES.md.
+
+        **Never paste tokens, passwords, private keys, webhook URLs, credentials, customer data, or private source.**
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What are you sharing?
+      options:
+        - Feature request
+        - New domain or operation adapter
+        - Real-world workflow report
+        - General feedback
+    validations:
+      required: true
+  - type: textarea
+    id: workflow
+    attributes:
+      label: The workflow
+      description: Which agent or framework, which operations (for example git.push, slack.post, payment.refund), and what should require human approval?
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or risk does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you handle this today, and what is missing?
+    validations:
+      required: false
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Which profile would you use?
+      options:
+        - light
+        - strict
+        - Not sure
+    validations:
+      required: false

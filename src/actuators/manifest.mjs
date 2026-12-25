@@ -215,3 +215,323 @@ export function validateManifestModule(kind,m,usedNamespaces,ownerSpec){
   }
   for(const ns of meta.target_ns)usedNamespaces.add(ns);
 }
+
+// ============================================================================
+// IMMUNE Wave 1 (W1-2): Machine-Readable 3-Axis Actuator Assurance Manifest
+// ============================================================================
+import { canon as canonJson, sha256 as sha256Hex } from '../canon.mjs';
+
+export const ASSURANCE_AXES = Object.freeze({
+  atomicity: Object.freeze(['atomic', 'best_effort', 'non_atomic']),
+  independent_verification: Object.freeze(['cryptographic', 'api_readback', 'none']),
+  reversibility: Object.freeze(['reversible', 'compensatable', 'irreversible']),
+});
+
+const ATOMICITY_RANK = Object.freeze({ atomic: 0, best_effort: 1, non_atomic: 2 });
+const VERIF_RANK = Object.freeze({ cryptographic: 0, api_readback: 1, none: 2 });
+const REV_RANK = Object.freeze({ reversible: 0, compensatable: 1, irreversible: 2 });
+
+export const ASSURANCE_FLOORS = Object.freeze([
+  'allow',
+  'logged',
+  'human_approval',
+  'multi_party',
+  'hard_deny',
+]);
+
+export const ASSURANCE_FLOOR_RANK = Object.freeze({
+  allow: 0,
+  logged: 1,
+  human_approval: 2,
+  multi_party: 3,
+  hard_deny: 4,
+});
+
+const LEVEL_TO_FLOOR = Object.freeze({
+  allow: 'allow',
+  ALLOW: 'allow',
+  logged: 'logged',
+  LOGGED: 'logged',
+  approve: 'human_approval',
+  APPROVE: 'human_approval',
+  human_approval: 'human_approval',
+  HUMAN_APPROVAL: 'human_approval',
+  multi_party: 'multi_party',
+  MULTI_PARTY: 'multi_party',
+  deny: 'hard_deny',
+  DENY: 'hard_deny',
+  hard_deny: 'hard_deny',
+  HARD_DENY: 'hard_deny',
+});
+
+export function normalizeAssuranceLevel(level) {
+  if (typeof level !== 'string' || !Object.hasOwn(LEVEL_TO_FLOOR, level)) {
+    throw fail('ASSURANCE_LEVEL_INVALID');
+  }
+  return LEVEL_TO_FLOOR[level];
+}
+
+function deepFreeze(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  Object.freeze(obj);
+  for (const k of Object.keys(obj)) deepFreeze(obj[k]);
+  return obj;
+}
+
+export const UNKNOWN_ACTUATOR_ASSURANCE = deepFreeze({
+  atomicity: 'non_atomic',
+  independent_verification: 'none',
+  reversibility: 'irreversible',
+  widens_authority: true,
+  risk_class: 'other',
+  registered: false,
+});
+
+const RAW_ASSURANCE_ENTRIES = {
+  'file.move': {
+    atomicity: 'atomic',
+    independent_verification: 'cryptographic',
+    reversibility: 'reversible',
+    widens_authority: false,
+    risk_class: 'state_change',
+  },
+  'file.delete': {
+    atomicity: 'atomic',
+    independent_verification: 'cryptographic',
+    reversibility: 'reversible',
+    widens_authority: false,
+    risk_class: 'delete',
+  },
+  'file.write': {
+    atomicity: 'atomic',
+    independent_verification: 'cryptographic',
+    reversibility: 'compensatable',
+    widens_authority: false,
+    risk_class: 'state_change',
+  },
+  'git.push': {
+    atomicity: 'atomic',
+    independent_verification: 'cryptographic',
+    reversibility: 'compensatable',
+    widens_authority: false,
+    risk_class: 'state_change',
+  },
+  'git.push_commits': {
+    atomicity: 'atomic',
+    independent_verification: 'cryptographic',
+    reversibility: 'compensatable',
+    widens_authority: false,
+    risk_class: 'state_change',
+  },
+  'github.pr_create': {
+    atomicity: 'atomic',
+    independent_verification: 'api_readback',
+    reversibility: 'compensatable',
+    widens_authority: false,
+    risk_class: 'state_change',
+  },
+  'github.release': {
+    atomicity: 'best_effort',
+    independent_verification: 'api_readback',
+    reversibility: 'irreversible',
+    widens_authority: false,
+    risk_class: 'state_change',
+  },
+  'discord.post': {
+    atomicity: 'best_effort',
+    independent_verification: 'api_readback',
+    reversibility: 'irreversible',
+    widens_authority: false,
+    risk_class: 'send',
+  },
+  'slack.post': {
+    atomicity: 'best_effort',
+    independent_verification: 'api_readback',
+    reversibility: 'irreversible',
+    widens_authority: false,
+    risk_class: 'send',
+  },
+  'mail.send': {
+    atomicity: 'best_effort',
+    independent_verification: 'none',
+    reversibility: 'irreversible',
+    widens_authority: false,
+    risk_class: 'send',
+  },
+  'http.request': {
+    atomicity: 'best_effort',
+    independent_verification: 'api_readback',
+    reversibility: 'irreversible',
+    widens_authority: false,
+    risk_class: 'send',
+  },
+  'payment.refund': {
+    atomicity: 'atomic',
+    independent_verification: 'api_readback',
+    reversibility: 'irreversible',
+    widens_authority: false,
+    risk_class: 'money',
+  },
+  'resource.delete': {
+    atomicity: 'non_atomic',
+    independent_verification: 'api_readback',
+    reversibility: 'irreversible',
+    widens_authority: false,
+    risk_class: 'delete',
+  },
+  'authority.grant': {
+    atomicity: 'best_effort',
+    independent_verification: 'api_readback',
+    reversibility: 'compensatable',
+    widens_authority: true,
+    risk_class: 'state_change',
+  },
+  'mcp.call': {
+    atomicity: 'best_effort',
+    independent_verification: 'api_readback',
+    reversibility: 'irreversible',
+    widens_authority: true,
+    risk_class: 'other',
+  },
+};
+
+export const ACTUATOR_ASSURANCE_MANIFEST = deepFreeze(RAW_ASSURANCE_ENTRIES);
+export const MANIFEST_DIGEST_SHA256 = sha256Hex('IMMUNE-ACTUATOR-ASSURANCE-MANIFEST-v1\n' + canonJson(ACTUATOR_ASSURANCE_MANIFEST));
+
+/**
+ * Validate a 3-axis assurance entry strictly (fail closed on any invalid axis).
+ */
+export function isValidAssuranceEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  return (
+    ASSURANCE_AXES.atomicity.includes(entry.atomicity) &&
+    ASSURANCE_AXES.independent_verification.includes(entry.independent_verification) &&
+    ASSURANCE_AXES.reversibility.includes(entry.reversibility)
+  );
+}
+
+/**
+ * Verify manifest integrity against its canonical SHA-256 digest and freeze invariants.
+ * Throws MANIFEST_INTEGRITY_VIOLATION on any tamper, mutation, or invalid axis.
+ */
+export function verifyAssuranceManifestIntegrity(manifest = ACTUATOR_ASSURANCE_MANIFEST, expectedDigest = MANIFEST_DIGEST_SHA256) {
+  if (!manifest || typeof manifest !== 'object' || !Object.isFrozen(manifest)) {
+    throw fail('MANIFEST_INTEGRITY_VIOLATION');
+  }
+  for (const [k, v] of Object.entries(manifest)) {
+    if (!Object.isFrozen(v) || !isValidAssuranceEntry(v)) {
+      throw fail('MANIFEST_INTEGRITY_VIOLATION');
+    }
+    if (typeof k !== 'string' || !KIND_RE.test(k)) {
+      throw fail('MANIFEST_INTEGRITY_VIOLATION');
+    }
+  }
+  const actual = sha256Hex('IMMUNE-ACTUATOR-ASSURANCE-MANIFEST-v1\n' + canonJson(manifest));
+  if (actual !== expectedDigest) {
+    throw fail('MANIFEST_INTEGRITY_VIOLATION');
+  }
+  return { ok: true, digest: actual, count: Object.keys(manifest).length };
+}
+
+/**
+ * Deterministically compute the minimum required assurance floor from the 3 axes (+ widens_authority).
+ * Unknown / invalid / unregistered axes always fail closed to 'hard_deny'.
+ */
+export function computeAssuranceFloor(axes) {
+  if (!isValidAssuranceEntry(axes)) return 'hard_deny';
+  if (axes.registered === false) return 'hard_deny';
+  const { atomicity, independent_verification, reversibility, widens_authority } = axes;
+  if (reversibility === 'irreversible' && atomicity === 'non_atomic' && independent_verification === 'none') {
+    return 'hard_deny';
+  }
+  if (
+    widens_authority === true ||
+    (reversibility === 'irreversible' && (atomicity === 'non_atomic' || independent_verification === 'none'))
+  ) {
+    return 'multi_party';
+  }
+  if (reversibility === 'irreversible' || reversibility === 'compensatable' || independent_verification === 'none') {
+    return 'human_approval';
+  }
+  if (reversibility === 'reversible' && atomicity === 'atomic' && independent_verification !== 'none') {
+    return 'logged';
+  }
+  return 'human_approval';
+}
+
+/**
+ * Look up the 3-axis assurance entry and computed minimum floor for an operation kind.
+ * Unregistered/unknown kinds return UNKNOWN_ACTUATOR_ASSURANCE (floor: 'hard_deny').
+ */
+export function getActuatorAssurance(op_kind, manifest = ACTUATOR_ASSURANCE_MANIFEST) {
+  if (typeof op_kind !== 'string' || !Object.hasOwn(manifest, op_kind)) {
+    return Object.freeze({
+      op_kind: String(op_kind || ''),
+      registered: false,
+      axes: UNKNOWN_ACTUATOR_ASSURANCE,
+      floor: 'hard_deny',
+    });
+  }
+  const axes = manifest[op_kind];
+  return Object.freeze({
+    op_kind,
+    registered: true,
+    axes,
+    floor: computeAssuranceFloor(axes),
+  });
+}
+
+/**
+ * Enforce that a requested policy/config/arg-rule level and optional axes_override do NOT
+ * silently downgrade an operation below its 3-axis manifest floor.
+ * Rejects fail-closed with ASSURANCE_DOWNGRADE_REJECTED (or MANIFEST_INTEGRITY_VIOLATION).
+ */
+export function enforceAssuranceFloor({
+  op_kind,
+  requested_level,
+  axes_override = null,
+  manifest = ACTUATOR_ASSURANCE_MANIFEST,
+  expected_digest = MANIFEST_DIGEST_SHA256,
+} = {}) {
+  verifyAssuranceManifestIntegrity(manifest, expected_digest);
+  const info = getActuatorAssurance(op_kind, manifest);
+  if (!info.registered) {
+    const e = fail('ASSURANCE_DOWNGRADE_REJECTED');
+    e.detail = `unregistered actuator "${op_kind}" defaults to hard_deny`;
+    e.floor = 'hard_deny';
+    throw e;
+  }
+  if (axes_override !== null && axes_override !== undefined) {
+    if (!isValidAssuranceEntry(axes_override)) {
+      const e = fail('ASSURANCE_DOWNGRADE_REJECTED');
+      e.detail = `invalid axes_override for "${op_kind}"`;
+      throw e;
+    }
+    if (
+      ATOMICITY_RANK[axes_override.atomicity] < ATOMICITY_RANK[info.axes.atomicity] ||
+      VERIF_RANK[axes_override.independent_verification] < VERIF_RANK[info.axes.independent_verification] ||
+      REV_RANK[axes_override.reversibility] < REV_RANK[info.axes.reversibility]
+    ) {
+      const e = fail('ASSURANCE_DOWNGRADE_REJECTED');
+      e.detail = `axes_override attempts to weaken 3-axis manifest for "${op_kind}"`;
+      e.floor = info.floor;
+      throw e;
+    }
+  }
+  const reqFloor = normalizeAssuranceLevel(requested_level);
+  if (ASSURANCE_FLOOR_RANK[reqFloor] < ASSURANCE_FLOOR_RANK[info.floor]) {
+    const e = fail('ASSURANCE_DOWNGRADE_REJECTED');
+    e.detail = `requested level "${requested_level}" (${reqFloor}) is below 3-axis assurance floor "${info.floor}" for "${op_kind}"`;
+    e.floor = info.floor;
+    e.requested = reqFloor;
+    throw e;
+  }
+  return Object.freeze({
+    ok: true,
+    op_kind,
+    floor: info.floor,
+    effective: reqFloor,
+    axes: info.axes,
+    manifest_digest: expected_digest,
+  });
+}

@@ -1,0 +1,76 @@
+name: Onboarding friction
+description: Report where setup, a recipe, or the CLI got in your way.
+title: "[onboarding] "
+labels: ["onboarding"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when installing, initializing, running a recipe, or using the CLI was confusing, failed, or took longer than expected.
+
+        **Never paste tokens, passwords, private keys, webhook URLs, credentials, raw environment dumps, or private source.** If you suspect a vulnerability, do not use this form; see SECURITY.md and report privately to security@orimusu.com.
+  - type: input
+    id: version
+    attributes:
+      label: Package version and SHA-256 (if known)
+      placeholder: 0.6.0-rc1, sha256...
+    validations:
+      required: false
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform and profile
+      options:
+        - Linux, light
+        - Linux, strict
+        - macOS, light
+        - Windows with WSL2
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js version
+      placeholder: node --version
+    validations:
+      required: false
+  - type: dropdown
+    id: step
+    attributes:
+      label: Where did it happen?
+      options:
+        - Install or checksum verification
+        - guard init / guard try / guard doctor
+        - Recipe 01 Claude Desktop
+        - Recipe 02 Cursor MCP
+        - Recipe 03 LangGraph
+        - Recipe 04 OpenAI Agents SDK
+        - Wave 2 quickstart (examples/wave2-quickstart.mjs)
+        - Policy draft / replay / enforce
+        - Approval terminal or Web approval UI
+        - Documentation only
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command you ran and what happened
+      description: Include the exit code and the error line if there was one. Redact paths that reveal personal information.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: false
+  - type: input
+    id: time
+    attributes:
+      label: Roughly how long did this step take you?
+      placeholder: for example, 10 minutes
+    validations:
+      required: false

@@ -1,4 +1,4 @@
-# Documentation index (`0.5.0-rc1`)
+# Documentation index (`0.6.0-rc1`)
 
 Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.md). Supported systems: Linux (`light` and `strict`), macOS (`light` only), Windows via WSL2 on the Linux filesystem.
 
@@ -10,8 +10,12 @@ Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.m
 | Install from the release archive, create a workspace, connect a client | [Quickstart](../QUICKSTART.md) |
 | Connect Cursor / Claude Desktop to the Broker MCP server, pin tools, configure the generic MCP gate | [MCP Quickstart](MCP-QUICKSTART.md) |
 | Try 3 ready-to-use argument-policy presets in 5 minutes (`github-pr-guard`, `outbound-allowlist`, `refund-cap`) | [Built-in Presets](PRESETS.md) |
+| Adopt in <5 minutes: Shadow -> Policy Draft -> CI Replay -> Enforce, Outbound DLP, 3-Second Approval UX | [Wave 2 Adoption Guide](WAVE2-ADOPTION.md) |
+| Connect Claude Desktop, Cursor MCP, LangGraph, or OpenAI Agents SDK | [Integration Recipes](recipes/README.md) |
 | Configure argument-level MCP gate policies, Grant v2 bindings, and HMAC journals | [MCP Argument Policy](MCP-ARG-POLICY.md) |
 | Connect non-MCP agents via the loopback HTTP API and zero-dependency JS/TS & Python SDKs | [Local HTTP API & SDKs](HTTP-SDK.md) |
+| Approve actions remotely over HTTPS/mTLS with multi-approver `sshsig` attribution and Slack relay | [Remote Approval](REMOTE-APPROVAL.md) |
+| Deploy in Linux `strict` mode with Docker Compose or systemd and run fail-closed preflight checks | [Strict Deployment](STRICT-DEPLOY.md) |
 | Fix a first-run error | [Troubleshooting](TROUBLESHOOTING.md) |
 | Common questions | [FAQ](FAQ.md) |
 
@@ -31,6 +35,7 @@ Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.m
 | Goal | Document |
 |---|---|
 | Security model and threat model | [Security Model](SECURITY-MODEL.md), [Threat Model](THREAT-MODEL.md) |
+| Wave 1 safety controls (Kill Switch, 3-Axis Manifest, Tool Integrity, 12-Quadrant Matrix) | [Wave 1 Safety](WAVE1-SAFETY.md), [Wave 1 Matrix Report](WAVE1-MATRIX-REPORT.md) |
 | What Guard does not protect, and known limits | [Limitations](LIMITATIONS.md) |
 | What was verified, and how | [Verification](VERIFICATION.md), [Metrics](METRICS.md) |
 | Data handling | [Privacy](PRIVACY.md) |

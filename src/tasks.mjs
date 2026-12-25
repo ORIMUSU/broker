@@ -26,7 +26,7 @@ export async function loadTasks(opts){
   // the secret values a pinned ID may not carry: every confidential file the signed
   // MANIFEST lists with a matching hash (read lazily, only when a record pins IDs)
   let manSecret=null;const secretOfManifest=()=>{if(manSecret)return manSecret;manSecret={exact:new Set(),arith:new Set()};
-    for(const f of man.files.filter(f=>typeof f.path==='string'&&f.path.split('/').includes('社外秘'))){let b;try{b=readFileSync(join(root,f.path));}catch{continue;}
+    for(const f of man.files.filter(f=>typeof f.path==='string'&&f.path.split('/').includes('\u793e\u5916\u79d8'))){let b;try{b=readFileSync(join(root,f.path));}catch{continue;}
       if(sha256(b)!==f.sha256)continue;const n=secretNumbers(b.toString('utf8'));for(const v of n.exact)manSecret.exact.add(v);for(const v of n.arith)manSecret.arith.add(v);}
     return manSecret;};
   for(const f of man.files.filter(f=>f.path.startsWith('tasks/'))){

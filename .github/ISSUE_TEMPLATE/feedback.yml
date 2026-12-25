@@ -1,19 +1,19 @@
 name: Try-out feedback
-description: Tell us what happened when you ran the Technical Preview.
+description: Tell us what happened when you ran ORIMUSU Broker.
 title: "[feedback] "
 labels: ["feedback"]
 body:
   - type: markdown
     attributes:
       value: |
-        This form is for first-try notes, confusion, and small surprises.
+        This form is for first-try notes, confusion, and small surprises with ORIMUSU Broker (0.6.0-rc1). If setup, a recipe, or the CLI got in your way, the onboarding friction form (onboarding-friction.yml) asks for more detail.
 
-        **Never paste tokens, passwords, private keys, credentials, raw environment dumps, or private source.** If you found a security issue, do not use this form; see SECURITY.md and report privately to security@orimusu.com.
+        **Never paste tokens, passwords, private keys, webhook URLs, credentials, raw environment dumps, or private source.** If you found a security issue, do not use this form; see SECURITY.md and report privately to security@orimusu.com.
   - type: input
     id: version
     attributes:
       label: Package version and SHA-256 (if you installed the tarball)
-      placeholder: 0.1.0-preview.4, sha256…
+      placeholder: 0.6.0-rc1, sha256...
     validations:
       required: false
   - type: dropdown
@@ -22,8 +22,10 @@ body:
       label: What did you try?
       options:
         - README / CLI quickstart
-        - JavaScript or TypeScript example
-        - Post-admission substitution example
+        - Wave 2 quickstart (examples/wave2-quickstart.mjs)
+        - Integration recipe (Claude Desktop, Cursor MCP, LangGraph, OpenAI Agents SDK)
+        - Presets or MCP argument policy
+        - JavaScript, TypeScript, or Python SDK example
         - Documentation only
         - Other
     validations:

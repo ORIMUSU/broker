@@ -1,4 +1,4 @@
-# Quickstart: ORIMUSU Broker `0.4.0-rc1`
+# Quickstart: ORIMUSU Broker `0.6.0-rc1`
 
 **Runtime execution control for AI agents.** Enforce scoped delegation, require human approval when policy demands it, and verify outcomes against the target system.
 
@@ -9,12 +9,12 @@ Supported systems: Linux (`light` and `strict`), macOS (`light` only) and Window
 ## 1. Extract the release archive and verify it
 
 ```sh
-tar xzf orimusu-broker-0.4.0-rc1.tar.gz
-cd orimusu-broker-0.4.0-rc1
+tar xzf orimusu-broker-0.6.0-rc1.tar.gz
+cd orimusu-broker-0.6.0-rc1
 sha256sum -c SHA256SUMS          # macOS: shasum -a 256 -c SHA256SUMS
 ```
 
-Every listed file must report `OK`. If you received a `.sha256` file for the archive, check it first with `sha256sum -c orimusu-broker-0.4.0-rc1.tar.gz.sha256`.
+Every listed file must report `OK`. If you received a `.sha256` file for the archive, check it first with `sha256sum -c orimusu-broker-0.6.0-rc1.tar.gz.sha256`.
 
 All commands below run from this directory, written as `node bin/guard.mjs ...`.
 
@@ -92,3 +92,8 @@ node bin/guard.mjs journal policy --dir ~/guard-ws          # policy changes the
 ```
 
 Limits and first-run errors: [docs/LIMITATIONS.md](docs/LIMITATIONS.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Earlier releases also shipped a separate Guard CLI package (`0.1.0-preview.4`); see [CHANGELOG.md](CHANGELOG.md).
+
+## Next: Shadow-to-Enforce, Outbound DLP & Framework Recipes
+
+Run `node examples/wave2-quickstart.mjs` for an offline 10-second tour of Shadow -> Policy Draft -> CI Replay -> Enforce, outbound DLP blocking, and 3-second approval summaries.
+For full CLI usage and client configs (Claude Desktop, Cursor, LangGraph, OpenAI Agents SDK), see [docs/WAVE2-ADOPTION.md](docs/WAVE2-ADOPTION.md) and [docs/recipes/README.md](docs/recipes/README.md).

@@ -428,8 +428,16 @@ export const HELP='guard '+'<command> [options]  (ORIMUSU Broker '+VERSION+')\n\
 '               chain-checked (flags: grant_id-shaped values, credentials refused, notice spoofing); read only (docs/MEMORY-OPS.md)\n'+
 '  guard http-serve [--dir DIR] [--host 127.0.0.1] [--port PORT] [--token-file FILE] [--executor MODULE] [--json]\n'+
 '               start the loopback-only local HTTP API surface (256-bit per-start Bearer token, shared Broker trust boundary; docs/HTTP-SDK.md)\n'+
-'  guard presets list [--json] | init <name> [--out FILE] [--force]\n'+
+'  guard remote-approve [--dir DIR] [--host HOST] [--port PORT] [--tls-cert FILE --tls-key FILE [--tls-ca FILE]] [--trust-proxy-https] [--json]\n'+
+'               start the hardened Remote Approval server (mandatory HTTPS/mTLS or trusted-proxy HTTPS on non-loopback, sshsig-only approval; docs/REMOTE-APPROVAL.md)\n'+
+'  guard deploy (check-strict --config FILE | init-systemd [--dry-run] [--render DIR] | init-docker [--dry-run] [--render DIR]) [--json]\n'+
+'               strict-profile fail-closed preflight auditor and unprivileged dry-run/render deployment kit (docs/STRICT-DEPLOY.md)\n'+
+  '  guard presets list [--json] | init <name> [--out FILE] [--force]\n'+
 '               list or copy a built-in argument-policy preset (github-pr-guard, outbound-allowlist, refund-cap; docs/PRESETS.md)\n'+
+'  guard kill-switch (engage|status|verify|release) [options]\n'+
+'               unified fail-closed emergency kill switch (global|tenant|agent|tool) with owner-signed release (docs/WAVE1-SAFETY.md)\n'+
+'  guard policy (draft|replay|enforce) [options]\n'+
+'               Shadow/dry-run log -> policy draft -> CI replay -> safe Enforce promotion (docs/WAVE2-ADOPTION.md)\n'+
 '  guard --help | --version\n\n'+
 'First run:  node bin/guard.mjs init --dir ~/guard-ws  &&  node bin/guard.mjs try --dir ~/guard-ws  &&  node bin/guard.mjs doctor --dir ~/guard-ws\n'+
 'No sudo and no network. The light profile is one OS user; see "guard init" output for what that does and does not protect.\n';
@@ -439,10 +447,14 @@ export async function main(argv){
   if(argv[0]==='--version'||argv[0]==='-v'){say('guard '+VERSION);return 0;}
   const cmd=argv[0];const rest=argv.slice(1);
   // "guard <command> --help" prints the command list (rc 0) for every command, before any option is checked or a workspace is needed
-  if(rest.some((a)=>a==='--help'||a==='-h')&&['init','doctor','try','up','down','anchor','add','approve','grant','harden','mcp','pin','journal','http-serve','presets'].includes(cmd)){say(HELP);return 0;}
+  if(rest.some((a)=>a==='--help'||a==='-h')&&['init','doctor','try','up','down','anchor','add','approve','grant','harden','mcp','pin','journal','http-serve','remote-approve','deploy','presets','kill-switch'].includes(cmd)){say(HELP);return 0;}
   try{{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}await loadCanon();await loadPins();
     if(cmd==='http-serve'){const m=await import('./guard-http-cli.mjs');return await m.httpServeCmd(rest,{fail,say,wsDir,VERSION});}
+    if(cmd==='remote-approve'){const m=await import('./guard-remote-cli.mjs');return await m.remoteApproveCmd(rest,{fail,say,wsDir,VERSION});}
+    if(cmd==='deploy'){const m=await import('./guard-deploy-cli.mjs');return await m.deployCmd(rest,{fail,say,wsDir,VERSION});}
     if(cmd==='presets'){const m=await import('./guard-presets-cli.mjs');return await m.presetsCmd(rest,{fail,say,ROOT});}
+    if(cmd==='kill-switch'){const m=await import('./guard-kill-switch-cli.mjs');return await m.killSwitchCmd(rest,{fail,say,wsDir});}
+    if(cmd==='policy'){const m=await import('./guard-policy-cli.mjs');return await m.policyMain(rest);}
     if(cmd==='mcp'||(cmd==='pin'&&rest[0]==='mcp')){const m=await import('./guard-mcp-cli.mjs');const sub=cmd==='pin'?'pin':rest[0];
       return await m.main(sub,rest.slice(1),{E:fail,wsDir,ROOT});}
     if(cmd==='add'){const m=await import('./guard-add-cli.mjs');

@@ -2,6 +2,58 @@
 // Zero external dependencies. Fail-closed on config errors, type mismatches, non-finite numbers,
 // prototype-pollution keys, and unknown operators.
 import { SERVER_ID, TOOL_NAME, TIERS } from './gate-core.mjs';
+import { enforceAssuranceFloor, ACTUATOR_ASSURANCE_MANIFEST, ASSURANCE_FLOOR_RANK, getActuatorAssurance, normalizeAssuranceLevel } from '../actuators/manifest.mjs';
+
+/**
+ * The actuator operation kind an argument policy is bound to: a top-level "op_kind", else "grant.op_kind"
+ * (the form used by gate.json and the built-in presets). null when the policy names no operation kind.
+ */
+export function argPolicyOpKind(toolPolicy) {
+  if (!toolPolicy || typeof toolPolicy !== 'object') return null;
+  if (typeof toolPolicy.op_kind === 'string' && toolPolicy.op_kind) return toolPolicy.op_kind;
+  if (toolPolicy.grant && typeof toolPolicy.grant === 'object' && typeof toolPolicy.grant.op_kind === 'string' && toolPolicy.grant.op_kind) return toolPolicy.grant.op_kind;
+  return null;
+}
+
+/**
+ * Startup check: a policy bound to a REGISTERED actuator may not configure any non-DENY outcome
+ * (rule action, default_action APPROVE is fine only if at/above floor) below that actuator's 3-axis floor.
+ * Throws ASSURANCE_DOWNGRADE_REJECTED. A grant.op_kind that names no registered actuator is an MCP-gate-local
+ * grant label (the gate never executes an actuator), so no actuator floor applies to it.
+ */
+export function checkArgPolicyAssurance(toolPolicy, ctx = 'arg_rules') {
+  const opKind = argPolicyOpKind(toolPolicy);
+  if (!opKind || !Object.hasOwn(ACTUATOR_ASSURANCE_MANIFEST, opKind)) return { ok: true, op_kind: opKind, checked: false };
+  const floor = getActuatorAssurance(opKind).floor;
+  const check = (level, where) => {
+    if (level === 'DENY' || level === 'TOOL_DEFAULT' || level === undefined || level === null) return;
+    let norm;
+    try { norm = normalizeAssuranceLevel(level); } catch { throw bad('MCP_ARG_POLICY_BAD', where + ': unknown level'); }
+    if (ASSURANCE_FLOOR_RANK[norm] < ASSURANCE_FLOOR_RANK[floor]) {
+      const e = bad('ASSURANCE_DOWNGRADE_REJECTED', where + ': "' + level + '" is below the 3-axis assurance floor "' + floor + '" of ' + opKind);
+      throw e;
+    }
+  };
+  for (const [i, r] of (Array.isArray(toolPolicy.rules) ? toolPolicy.rules : []).entries()) check(r && r.action, ctx + '.rules[' + i + '].action');
+  check(toolPolicy.default_action, ctx + '.default_action');
+  if (toolPolicy.axes_override !== undefined && toolPolicy.axes_override !== null) {
+    try { enforceAssuranceFloor({ op_kind: opKind, requested_level: 'DENY', axes_override: toolPolicy.axes_override }); }
+    catch (err) { throw bad(err.code || 'ASSURANCE_DOWNGRADE_REJECTED', ctx + '.axes_override weakens the 3-axis manifest of ' + opKind); }
+  }
+  return { ok: true, op_kind: opKind, checked: true, floor };
+}
+
+function assuranceDowngrade(toolPolicy, level) {
+  const opKind = argPolicyOpKind(toolPolicy);
+  if (!opKind || !Object.hasOwn(ACTUATOR_ASSURANCE_MANIFEST, opKind)) return null;
+  if (level === 'DENY') return null;
+  try {
+    enforceAssuranceFloor({ op_kind: opKind, requested_level: level, axes_override: toolPolicy.axes_override ?? null });
+    return null;
+  } catch (err) {
+    return { action: 'DENY', code: err.code || 'ASSURANCE_DOWNGRADE_REJECTED', rule_id: '_assurance_floor', reason: err.detail || ('outcome below the 3-axis assurance floor of ' + opKind), risk: 'HIGH' };
+  }
+}
 
 export const POISONED_KEYS = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
 export const ARG_LIMITS = Object.freeze({
@@ -188,7 +240,7 @@ export function checkArgRules(argRules) {
 
     const spec = argRules[key];
     if (!isPlainObj(spec)) throw bad('MCP_ARG_POLICY_BAD', key + ': must be an object');
-    const allowedTop = new Set(['required_keys', 'forbidden_keys', 'allow_unknown_keys', 'allowed_keys', 'default_action', 'rules', 'grant']);
+    const allowedTop = new Set(['required_keys', 'forbidden_keys', 'allow_unknown_keys', 'allowed_keys', 'default_action', 'rules', 'grant', 'op_kind', 'axes_override', 'cumulative_budget']);
     for (const k of Object.getOwnPropertyNames(spec)) {
       if (POISONED_KEYS.has(k) || !allowedTop.has(k)) throw bad('MCP_ARG_POLICY_BAD', key + ': unknown field "' + k + '"');
     }
@@ -254,14 +306,47 @@ export function checkArgRules(argRules) {
     }
 
     const grant = validateGrantBinding(spec.grant, key);
+    let cumulative_budget;
+    if (spec.cumulative_budget !== undefined) {
+      if (!isPlainObj(spec.cumulative_budget)) throw bad('MCP_ARG_POLICY_BAD', key + '.cumulative_budget: must be an object');
+      const cbAllowed = new Set(['max_cumulative', 'window_s', 'field']);
+      for (const ck of Object.getOwnPropertyNames(spec.cumulative_budget)) {
+        if (POISONED_KEYS.has(ck) || !cbAllowed.has(ck)) throw bad('MCP_ARG_POLICY_BAD', key + '.cumulative_budget: unknown field "' + ck + '"');
+      }
+      if (!isFiniteNum(spec.cumulative_budget.max_cumulative) || spec.cumulative_budget.max_cumulative <= 0) {
+        throw bad('MCP_ARG_POLICY_BAD', key + '.cumulative_budget.max_cumulative: must be a positive finite number');
+      }
+      if (spec.cumulative_budget.window_s !== undefined && (!isFiniteNum(spec.cumulative_budget.window_s) || spec.cumulative_budget.window_s <= 0)) {
+        throw bad('MCP_ARG_POLICY_BAD', key + '.cumulative_budget.window_s: must be a positive finite number');
+      }
+      if (spec.cumulative_budget.field !== undefined) {
+        validatePath(spec.cumulative_budget.field, key + '.cumulative_budget.field');
+      }
+      cumulative_budget = {
+        max_cumulative: normNum(spec.cumulative_budget.max_cumulative),
+        ...(spec.cumulative_budget.window_s !== undefined ? { window_s: normNum(spec.cumulative_budget.window_s) } : {}),
+        ...(spec.cumulative_budget.field !== undefined ? { field: spec.cumulative_budget.field } : {}),
+      };
+    }
+    if (spec.op_kind !== undefined && (typeof spec.op_kind !== 'string' || !/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(spec.op_kind))) {
+      throw bad('MCP_ARG_POLICY_BAD', key + '.op_kind: must be an operation kind');
+    }
+    if (spec.op_kind !== undefined && grant && grant.op_kind !== spec.op_kind) {
+      throw bad('MCP_ARG_POLICY_BAD', key + ': op_kind and grant.op_kind disagree');
+    }
+
+    checkArgPolicyAssurance({ ...spec, rules, default_action, ...(grant ? { grant } : {}) }, key);
 
     out[key] = {
+      ...(spec.op_kind !== undefined ? { op_kind: spec.op_kind } : {}),
+      ...(spec.axes_override !== undefined ? { axes_override: spec.axes_override } : {}),
       ...(required_keys.length ? { required_keys } : {}),
       ...(forbidden_keys.length ? { forbidden_keys } : {}),
       allow_unknown_keys,
       ...(allowed_keys.length ? { allowed_keys } : {}),
       default_action,
       ...(grant ? { grant } : {}),
+      ...(cumulative_budget ? { cumulative_budget } : {}),
       rules,
     };
   }
@@ -407,6 +492,8 @@ export function evaluateArgPolicy(toolPolicy, args, baseTier = 'DENY') {
   for (const rule of toolPolicy.rules) {
     if (rule.action === 'DENY') continue;
     if (ruleMatches(rule, args)) {
+      const dg = assuranceDowngrade(toolPolicy, rule.action);
+      if (dg) return { ...dg, rule_id: rule.id };
       return {
         action: rule.action,
         code: null,
@@ -420,9 +507,13 @@ export function evaluateArgPolicy(toolPolicy, args, baseTier = 'DENY') {
   // Step 5: No-match fallback (fail-closed)
   const da = toolPolicy.default_action ?? 'DENY';
   if (da === 'APPROVE') {
+    const dgA = assuranceDowngrade(toolPolicy, 'APPROVE');
+    if (dgA) return dgA;
     return { action: 'APPROVE', code: null, rule_id: '_default_action', reason: 'no argument rule matched; default requires owner approval', risk: 'normal' };
   }
   if (da === 'TOOL_DEFAULT' && TIERS.includes(baseTier)) {
+    const dgT = assuranceDowngrade(toolPolicy, baseTier);
+    if (dgT) return dgT;
     return {
       action: baseTier,
       code: baseTier === 'DENY' ? 'MCP_TOOL_DENIED' : null,
@@ -432,4 +523,62 @@ export function evaluateArgPolicy(toolPolicy, args, baseTier = 'DENY') {
     };
   }
   return { action: 'DENY', code: 'MCP_ARG_NO_MATCH_DENIED', rule_id: '_default_deny', reason: 'no argument rule matched (fail-closed DENY)', risk: 'HIGH' };
+}
+
+/**
+ * Wave 3 (L3-01): Evaluate argument policy AND enforce stateful cumulative budget across calls
+ * so split-transaction structuring (e.g. 4900 x 5 under a 5000 single-call limit) cannot bypass thresholds.
+ */
+export function evaluateArgPolicyWithBudget(toolPolicy, args, baseTier = 'DENY', {
+  budgetTracker = null,
+  principal = 'unknown',
+  scope = 'unknown',
+  nowMs = Date.now(),
+} = {}) {
+  const res = evaluateArgPolicy(toolPolicy, args, baseTier);
+  if (!budgetTracker || !budgetTracker.enabled || res.action === 'DENY' || res.action === 'APPROVE') {
+    return res;
+  }
+  const matchedRule = Array.isArray(toolPolicy?.rules)
+    ? toolPolicy.rules.find((r) => r.id === res.rule_id)
+    : null;
+  if (!matchedRule || !matchedRule.when) return res;
+
+  for (const [path, cond] of Object.entries(matchedRule.when)) {
+    if (!cond || typeof cond !== 'object') continue;
+    const singleMax = Number.isFinite(cond.lte) ? cond.lte : (Number.isFinite(cond.lt) ? cond.lt : null);
+    if (singleMax === null || singleMax <= 0) continue;
+    const { found, value } = getPathValue(args, path);
+    if (!found || !isFiniteNum(value) || value < 0) continue;
+    const maxCumulative = Number.isFinite(toolPolicy?.cumulative_budget?.max_cumulative)
+      ? Number(toolPolicy.cumulative_budget.max_cumulative)
+      : (Number.isFinite(budgetTracker.defaultMaxCumulative)
+          ? budgetTracker.defaultMaxCumulative
+          : singleMax * budgetTracker.defaultMultiplier);
+    const windowMs = Number.isFinite(toolPolicy?.cumulative_budget?.window_s)
+      ? Number(toolPolicy.cumulative_budget.window_s) * 1000
+      : null;
+    const chk = budgetTracker.checkAndRecord({
+      principal,
+      scope,
+      field: path,
+      amount: normNum(value),
+      maxCumulative,
+      windowMs,
+      nowMs,
+    });
+    if (chk.blocked) {
+      return {
+        action: 'DENY',
+        code: chk.code,
+        rule_id: '_cumulative_budget',
+        reason: chk.reason,
+        risk: 'HIGH',
+        current_total: chk.current_total,
+        projected_total: chk.projected_total,
+        max_cumulative: chk.max_cumulative,
+      };
+    }
+  }
+  return res;
 }

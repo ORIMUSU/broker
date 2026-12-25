@@ -72,7 +72,7 @@ test('scanWrite: grant_id-shaped values and keys counted, credential patterns na
 
 test('setup: wrap both memory servers, classes (work writes ALLOW, personal writes APPROVE, every delete DENY) and memory settings, pin',()=>{
   const w=guard('mcp','wrap-config','--config',clientFile,'--dir',D,'--owner-key',KEY);assert.equal(w.status,0,w.stderr+w.stdout);
-  setGate((g)=>{g.classes=CLASSES;g.memory=MEMORY;});
+  setGate((g)=>{g.classes=CLASSES;g.memory=MEMORY;g.output_fence=false;});
   const p=guard('pin','mcp','--dir',D,'--json');assert.equal(p.status,0,p.stderr);
   const pin=JSON.parse(readFileSync(join(G,'pin.json'),'utf8'));const cfgMem=checkMemory(MEMORY,{'work-memory':{},'personal-memory':{}});
   assert.equal(pin.servers['work-memory'].policy_sha256,policySha256(CLASSES,'work-memory',cfgMem));

@@ -1,0 +1,85 @@
+# ORIMUSU Broker — Strict Profile Docker Compose Deployment
+# Isolates service credentials, allowed_signers, and HMAC key inside the broker container (UID 10001).
+# The agent container runs as a distinct non-root UID (10002) with zero secret mounts.
+
+services:
+  broker:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    environment:
+      NODE_ENV: production
+      GUARD_NO_NATIVE_NOTIFY: "1"
+      ORIMUSU_BROKER_DIR: /var/lib/orimusu-broker
+      ORIMUSU_SECRETS_DIR: /run/secrets
+      ORIMUSU_RUNTIME_DIR: /run/orimusu-broker
+    secrets:
+      - source: broker_hmac_key
+        target: /run/secrets/broker_hmac_key
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+      - source: allowed_signers
+        target: /run/secrets/allowed_signers
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+      - source: service_credentials
+        target: /run/secrets/service_credentials
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+    volumes:
+      - broker_state:/var/lib/orimusu-broker
+      - broker_runtime:/run/orimusu-broker
+    networks:
+      - broker_internal
+    restart: unless-stopped
+
+  agent:
+    image: ${AGENT_IMAGE:-node:22-bookworm-slim}
+    user: "10002:10002"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    environment:
+      NODE_ENV: production
+      ORIMUSU_RUNTIME_DIR: /run/orimusu-broker
+    # Agent receives ONLY the narrow runtime channel — zero access to broker_state or /run/secrets.
+    volumes:
+      - broker_runtime:/run/orimusu-broker:ro
+    depends_on:
+      - broker
+    networks:
+      - broker_internal
+    command: ["node", "-e", "setInterval(() => {}, 60000)"]
+
+secrets:
+  broker_hmac_key:
+    file: ./secrets/broker_hmac_key
+  allowed_signers:
+    file: ./secrets/allowed_signers
+  service_credentials:
+    file: ./secrets/service_credentials.json
+
+volumes:
+  broker_state:
+  broker_runtime:
+
+networks:
+  broker_internal:
+    internal: true

@@ -1,19 +1,19 @@
 name: Bug
-description: Something in the Technical Preview does not match the documented behavior.
+description: Something in ORIMUSU Broker does not match the documented behavior.
 title: "[bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a problem. This is a Technical Preview with a simulated Broker.
+        Thanks for reporting a problem with ORIMUSU Broker. This is a Technical Preview for local evaluation, not a production-qualified product. See docs/GUARANTEE-BOUNDARIES.md for what has been verified and what has not.
 
-        **Never paste tokens, passwords, private keys, credentials, raw environment dumps, or private source.** Use hashes and redacted logs. Security-sensitive bypasses belong in a private report; see SECURITY.md.
+        **Never paste tokens, passwords, private keys, webhook URLs, credentials, raw environment dumps, or private source.** Use hashes and redacted logs. Security-sensitive bypasses belong in a private report; see SECURITY.md.
   - type: input
     id: version
     attributes:
       label: Package version
-      placeholder: 0.1.0-preview.4
+      placeholder: 0.6.0-rc1
     validations:
       required: true
   - type: input
@@ -26,8 +26,8 @@ body:
   - type: input
     id: runtime
     attributes:
-      label: OS and Node.js version
-      placeholder: "Linux, Node 22.23.4"
+      label: OS, profile, and Node.js version
+      placeholder: "Linux, light, Node 22.23.4"
     validations:
       required: true
   - type: textarea

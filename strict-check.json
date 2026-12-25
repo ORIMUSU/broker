@@ -1,0 +1,17 @@
+{
+  "brokerUid": 10001,
+  "agentUid": 10002,
+  "stateDir": "/var/lib/orimusu-broker",
+  "credentialsDir": "/etc/orimusu-broker/credentials",
+  "secretFiles": [
+    "/etc/orimusu-broker/credentials/hmac_key",
+    "/etc/orimusu-broker/credentials/service_credentials.json"
+  ],
+  "allowedSignersPath": "/etc/orimusu-broker/credentials/allowed_signers",
+  "remoteApproval": {
+    "enabled": false
+  },
+  "env": {
+    "NODE_ENV": "production"
+  }
+}

@@ -11,7 +11,7 @@
 //  - a dot is valid when an extension follows (md, txt, html, htm, csv, json; html is tried before htm) and the character after
 //    it is not [A-Za-z0-9_.] (or the text ends). The dot and extension letters are themselves name characters;
 //  - if no valid dot follows i inside its run of name characters, no later start in the same run has one either: skip the run.
-const STOP=new Set(['、','。','，',',','「','」','『','』','(',')','（','）',':','：']);
+const STOP=new Set(['\u3001','\u3002','\uff0c',',','\u300c','\u300d','\u300e','\u300f','(',')','\uff08','\uff09',':','\uff1a']);
 const WS=/\s/u;
 const isStop=(c)=>STOP.has(c)||WS.test(c);
 const W=/[A-Za-z0-9_.]/;

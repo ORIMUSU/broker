@@ -1,6 +1,6 @@
 {
   "product": "GROUND IMMUNE Guard v0.1 Technical Preview",
-  "repository": "https://github.com/ORIMUSU/ground-immune-guard",
+  "repository": "https://github.com/ORIMUSU/broker",
   "repositoryPublic": true,
   "distribution": "PUBLIC_GITHUB_REPOSITORY_PLUS_GITHUB_RELEASE_TARBALL",
   "npmPublication": false,

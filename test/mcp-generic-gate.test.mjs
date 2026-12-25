@@ -68,7 +68,7 @@ test('wrap-config: byte-exact backup first, stdio servers routed through the gat
 });
 
 test('before a pin: every tool is refused and hidden, nothing reaches the upstream (fail closed)',async()=>{
-  const g=JSON.parse(readFileSync(gateFile,'utf8'));g.classes=CLASSES;writeFileSync(gateFile,JSON.stringify(g,null,2));
+  const g=JSON.parse(readFileSync(gateFile,'utf8'));g.classes=CLASSES;g.output_fence=false;writeFileSync(gateFile,JSON.stringify(g,null,2));
   const s=session('fs');await s.init();const l=await s.request('tools/list');assert.deepEqual(l.result.tools,[]);
   assert.equal(codeOf(await s.call('fs_read',{path:'a.txt'})),'MCP_TOOL_NOT_PINNED');assert.equal(calls(fsState).length,0);
   assert.match(s.err,/GUARD_WARNING/,'the same-user boundary is stated on start');await s.close();

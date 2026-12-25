@@ -1,21 +1,48 @@
 # Changelog
 
-## [0.5.0-rc1] — 2026-12-23 — Developer Presets, Argument-Level MCP Control & Local HTTP/SDK Surfaces
+## 0.6.0-rc1 — 2026-12-24 — v0.6 Offline Audit Polish (Presets, Version, Packaging)
 
 ### Added
-- **Built-in Developer Presets (`presets/`, `src/cli/guard-presets-cli.mjs`, `docs/PRESETS.md`):**
-  - `presets/github-pr-guard.json`: auto-logs feature-branch PRs and `refs/heads/feature/*` pushes; requires `HIGH`-risk SSH-signed owner approval for `main`/`master` pushes and branch deletion; blocks force push and default-branch deletion fail-closed.
-  - `presets/outbound-allowlist.json`: auto-logs internal allowlisted domains (`*@example.com`) and channels (`#eng-alerts`, `#ci-status`, `#release-notes`); requires `HIGH`-risk approval for partner/announcement targets; blocks unallowlisted external destinations and hidden `cc`/`bcc` keys fail-closed.
-  - `presets/refund-cap.json`: binds `payments/stripe_refund` to a scoped Grant v2 (`<= 5000` cents USD auto-runs under a signed grant, falls back to approval without one); requires `HIGH`-risk SSH-signed owner approval above `5000` cents; denies zero/negative/non-finite amounts and non-USD currencies fail-closed.
-  - CLI helper: `guard presets list [--json]` and `guard presets init <name> [--out FILE] [--force]`.
-  - Real end-to-end verification suite `--suite presets` (`test/presets/presets-e2e.test.mjs`) exercising all three presets through the real argument-policy engine, Grant v2 accounting, `ssh-keygen -Y sign`, restart-persistent `OWNER_DENIED`, independent read-back `MATCH`, and HMAC journal verification.
-- **Real-Run Demo GIF (`docs/assets/orimusu-broker-v05-demo.gif`):** 17.4s 1040×680 walkthrough captured directly from a real local Broker run using the `refund-cap` preset.
-- **SDK Hardening (Phase 5B.1):** both JS/ESM and Python SDKs reject URLs containing userinfo (`user:pass@...`); the Python SDK uses an explicit `ProxyHandler({})` opener so loopback Bearer tokens are never routed through `HTTP_PROXY`; Python E2E runs with `-B` / `PYTHONDONTWRITEBYTECODE=1` and `test/sha256sums.test.mjs` skips `__pycache__`.
-- Includes all **Phase 5A** (deterministic argument-level MCP gate policy, Grant v2 gate integration, persistent `OWNER_DENIED`, HMAC journal) and **Phase 5B** (loopback-only `guard http-serve` + zero-dependency JS/TS and Python SDKs) capabilities listed below.
+- **Built-in presets from 0.5.0-rc1 (F1):** `presets/` (`github-pr-guard`, `outbound-allowlist`, `refund-cap`), `docs/PRESETS.md`, the `guard presets list | init` CLI, `--suite presets`, and the README presets section. v0.6 was branched before the presets commit, so a v0.5.0-rc1 user who upgraded lost them.
+- **`strict-check.json` sample (F4):** shipped at the repository root, the path that `docs/STRICT-DEPLOY.md` uses (`--config ./strict-check.json`). The guide now documents every field. On a host without the strict layout the sample loads and the check reports a structured fail-closed `FAIL` (exit 1) instead of `ENOENT` (exit 2).
+- **Regression tests:** `test/v06-polish-f1-f4.test.mjs` covers F1–F4 and the npm tarball contents and links.
 
-### Compatibility
-- `src/mcp/tool-table.mjs` remains byte-identical to `0.4.0-rc1`.
-- `package.json` bumps `"version"` to `"0.5.0-rc1"` with zero dependency changes and zero `bin` changes (`guard` and `guard-mcp` remain compatibility aliases of `orimusu-broker` and `orimusu-broker-mcp`).
+### Changed
+- **Version (F2):** `package.json`, `guard --version`, `guard --help`, and the README, QUICKSTART and docs headings now say `0.6.0-rc1`. The MCP shell version (`guard-mcp --version`, `SERVER_VERSION` in `src/mcp/tool-table.mjs`) stays `0.4.0-rc1`, because that file is kept byte-identical so the tool-table pin does not change (see `docs/VERSIONING.md`).
+- **README argument policy (F3):** the sentence saying the level applies to a whole tool, not to individual arguments, is replaced by the accurate description of `--arg-rules FILE` and the presets, linking `docs/MCP-ARG-POLICY.md`.
+- **npm tarball:** `package.json` `"files"` now includes `presets`, `strict-check.json` and `deploy` (Docker/Compose and systemd kits, which contain no secrets), so every relative Markdown link in the packaged docs resolves.
+- **Release pack check:** `packaging/build-rc-pack.sh` checks `guard-mcp --version` and `mcp-shell-admin --version` against the frozen MCP shell version, and still checks `guard --version` against `package.json`. It also requires the presets, `strict-check.json` and `deploy/` files in the tarball.
+
+## Unreleased (v0.6 Phase 6B) — 2026-12-23 — Strict Profile Deployment Package (Docker / systemd / Preflight CLI)
+
+### Added
+- **Hardened Docker & Docker Compose deployment kit (`deploy/docker/`):**
+  - `Dockerfile` (non-root `orimusu-broker` `10001:10001`, `openssh-client`, selective `COPY` with `.dockerignore` so zero secrets are baked, read-only rootfs compatible, non-secret `HEALTHCHECK`).
+  - `docker-compose.strict.yml` separating `broker` (`10001:10001`, Docker `secrets:` `mode: 0400`) from `agent` (`10002:10002`, zero secrets and zero `broker_state` mounts), both with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit`, and restricted `tmpfs`.
+  - Placeholder-only `.env.example` and `deploy/docker/README.md`.
+- **Hardened systemd deployment kit (`deploy/systemd/`):**
+  - `orimusu-broker.service`, `orimusu-broker-remote-approve.service`, `orimusu-broker.sysusers.conf`, and `orimusu-broker.tmpfiles.conf` enforcing `User=orimusu-broker`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `NoNewPrivileges=yes`, empty `CapabilityBoundingSet=`/`AmbientCapabilities=`, `UMask=0077`, `LockPersonality=yes`, `RestrictNamespaces=yes`, `LoadCredential=`, and documented Node.js V8 JIT `MemoryDenyWriteExecute=no` trade-off.
+- **Fail-closed strict preflight auditor & dry-run/render CLI (`src/deploy/strict-preflight.mjs`, `src/cli/guard-deploy-cli.mjs`, `guard deploy`):**
+  - `guard deploy check-strict --config FILE [--json]` rejects root UID, `brokerUid === agentUid` collision, over-permissive directories (`0755`) or secret files (`0644`), symlink escapes (`lstat` + component walk + `realpath` + `O_NOFOLLOW`), missing/empty/invalid `allowed_signers`, plaintext non-loopback remote approval configs, raw secret env leaks, and prototype pollution.
+  - `guard deploy init-systemd [--dry-run] [--render DIR]` and `guard deploy init-docker [--dry-run] [--render DIR]` run completely unprivileged with zero `sudo` and zero host modifications.
+- **Documentation & `--suite deploy` regression (`docs/STRICT-DEPLOY.md`, `test/deploy/`):**
+  - Offline/local automated tests verifying Docker/Compose invariants, systemd unit hardening directives, and fail-closed preflight & dry-run/render CLI behavior.
+
+## Unreleased (v0.6 Phase 6A) — 2026-12-23 — Production-Grade Remote Approval
+
+### Added
+- **Multi-approver `sshsig` verification & revocation (`src/remote/multi-approver.mjs`):**
+  - Parses multi-principal `allowed_signers`, computes `SHA256:...` SSH key fingerprints, identifies signer principal via `ssh-keygen -Y find-principals`, checks OpenSSH KRL (`-r`) and revoked-fingerprints lists (`403 REVOKED_KEY`), rejects unregistered keys (`403 UNREGISTERED_KEY`), and independently verifies Exact Statements via `ssh-keygen -Y verify`.
+  - Records `approver_principal`, `approver_key_fingerprint`, `statement_sha256`, `challenge_nonce_sha256`, `channel`, and `verified_at` in both the persisted approval record and the chained HMAC journal.
+- **Production-hardened Remote Approval Server (`src/remote/remote-approve-server.mjs`, `src/cli/guard-remote-cli.mjs`, `guard remote-approve`):**
+  - Enforces native HTTPS (`--tls-cert`/`--tls-key`, optional mTLS `--tls-ca`) or explicit `--trust-proxy-https` with trusted proxy peer + `X-Forwarded-Proto: https` on non-loopback binds; plaintext non-loopback bind fails closed at startup (`REMOTE_TLS_REQUIRED`).
+  - Enforces strict `Host` allowlist (`403`), `Origin`/CSRF protection with zero permissive CORS (`403`), `Content-Type` (`415`), body byte cap (`413`), prototype-pollution rejection (`400`), per-IP rate limiting (`429`), restart-persistent single-use `challenge_nonce` replay rejection (`409`), tamper rejection (`409`), and TTL expiry (`410`).
+  - Remote Web `deny` transitions fail-closed to restart-persistent `OWNER_DENIED` (`do_not_retry: true`) shared with the MCP gate and HTTP surface.
+- **Offline-verifiable Slack relay (`src/remote/slack-relay.mjs`):**
+  - Secret-free Slack Block Kit notification payload builder and `X-Slack-Signature` (`v0=HMAC-SHA256` + `timingSafeEqual`) + `±300s` timestamp + replay-cache verifier.
+  - Preserves the cryptographic signing boundary: Slack `approve` never approves directly (guides approver to `ssh-keygen -Y sign`), while verified Slack `deny` transitions fail-closed to persistent `OWNER_DENIED`.
+- **Documentation & `--suite remote` regression (`docs/REMOTE-APPROVAL.md`, `test/remote/`):**
+  - Automated tests covering real local OpenSSL HTTPS & mTLS, real `ssh-keygen -Y sign` multi-approver & KRL revocation, HTTP/proxy hardening, and simulated Slack webhook verification.
 
 ## Unreleased (v0.5 Phase 5B) — 2026-12-23 — Local HTTP API Surface & Thin Zero-Dependency SDKs
 

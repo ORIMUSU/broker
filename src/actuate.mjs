@@ -10,6 +10,16 @@
 // back as UNKNOWN), listed for the owner, never re-run, the same body is held while it is UNKNOWN. verify() MATCH resolves an
 // UNKNOWN as delivered (with the evidence in the journal); no counterparty record never resolves it (stays UNKNOWN = mismatch).
 import {canon,sha256} from './canon.mjs';
+import {checkKillSwitch} from './security/kill-switch.mjs';
+import {inspectOutboundDlp,appendDlpAudit} from './security/dlp.mjs';
+import {SessionTaintTracker} from './security/ifc-taint.mjs';
+import {CumulativeBudgetTracker} from './security/velocity-budget.mjs';
+import {buildThreeSecondSummary,ApprovalCooldownTracker,checkAfterHoursLock} from './security/approval-ux.mjs';
+import {isOutOfScopeHardDeny} from './actuators/domain-catalog.mjs';
+import {checkTaintedForTrustedAction} from './mcp/output-fence.mjs';
+import {enforceActuatorAssurance} from './actuate-approval.mjs';
+import {getActuatorAssurance,verifyAssuranceManifestIntegrity,ASSURANCE_FLOOR_RANK} from './actuators/manifest.mjs';
+import {join as joinPath} from 'node:path';
 import {openJournal,journalWrite,anchorBodyOf,canonLine} from './actuator-journal.mjs';
 import {basename} from 'node:path';
 import {checkDelegation,checkTarget,checkTargetScope,buildE1OptInStatement,E1_OPTIN_NS} from './delegation.mjs';
@@ -214,6 +224,37 @@ export function createActuatorEngine(o){
   const activeReq=new Map();   // request_id -> request key of the call handling it now (a repeat with other content is refused)
   const active=new Set();   // request_ids an actuate call is handling right now (memory only; the begin line makes it permanent)
   const previews=new Map();   // request_id -> owner-screen summary of a pending card (memory only; the journal keeps hashes)
+  // W1-1: tenant of a request. The request schema has no tenant field, so the tenant comes from the Broker's own
+  // configuration: o.agentTenants (Map or object agent -> tenant) or o.tenant. Remembered per card so approve() sees it.
+  const cardScope=new Map();
+  const tenantOf=(agent,r)=>{
+    const m=o.agentTenants;
+    if(m&&typeof agent==='string'){const t=typeof m.get==='function'?m.get(agent):m[agent];if(typeof t==='string'&&t)return t;}
+    if(typeof o.tenant==='string'&&o.tenant)return o.tenant;
+    return r&&typeof r.tenant==='string'?r.tenant:undefined;};
+  // W1-2: the 3-axis manifest must be intact, and an operation whose floor is hard_deny (or an unregistered kind) never runs.
+  const dlpJournalPath=o.dir?joinPath(o.dir,'dlp-audit.jsonl'):null;
+  const dlpWitnessPath=typeof o.dlp?.witness_path==='string'?o.dlp.witness_path:null;
+  const cooldownWitnessPath=typeof o.approvalUx?.cooldown?.witness_path==='string'?o.approvalUx.cooldown.witness_path:null;
+  const uxCooldown=new ApprovalCooldownTracker({...(o.approvalUx?.cooldown??{}),statePath:o.dir?joinPath(o.dir,'actuate-cooldown.json'):null,...(cooldownWitnessPath?{witnessPath:cooldownWitnessPath}:{})});
+  const ifcTracker=o.ifcTracker instanceof SessionTaintTracker?o.ifcTracker:new SessionTaintTracker({enabled:o.ifc?.enabled===true,...(o.ifc??{}),statePath:o.dir?joinPath(o.dir,'actuate-ifc-taint.json'):null});
+  const budgetTracker=o.budgetTracker instanceof CumulativeBudgetTracker?o.budgetTracker:new CumulativeBudgetTracker({enabled:o.cumulativeBudget?.enabled===true,...(o.cumulativeBudget??{}),statePath:o.dir?joinPath(o.dir,'actuate-cumulative-budget.json'):null});
+  const runDlpCheck=(op,rawArgs)=>{
+    const res=inspectOutboundDlp(rawArgs,o.dlp,{enabled:true,mode:'block',check_secrets:true,check_pii:false});
+    if(res.findings.length>0&&dlpJournalPath){
+      try{appendDlpAudit(dlpJournalPath,{surface:'actuate',op_kind:op,mode:res.mode,action:res.blocked?'blocked':'sanitized',code:res.code,findings:res.findings,...(dlpWitnessPath?{witnessPath:dlpWitnessPath}:{})});}
+      catch(auditErr){
+        if(dlpWitnessPath||auditErr?.code==='DLP_AUDIT_INTEGRITY_VIOLATION'||auditErr?.code==='DLP_AUDIT_TAMPERED'){
+          return {ok:false,blocked:true,mode:res.mode,code:auditErr?.code||'DLP_AUDIT_INTEGRITY_VIOLATION',findings:res.findings,categories:res.categories||[],sanitized:null};
+        }
+      }
+    }
+    return res;
+  };
+  const assuranceHardStop=(op)=>{
+    if(isOutOfScopeHardDeny(op))return 'OUT_OF_SCOPE_OP_HARD_DENY';try{verifyAssuranceManifestIntegrity();}catch{return 'MANIFEST_INTEGRITY_VIOLATION';}
+    const info=getActuatorAssurance(op);if(!info.registered)return null;return info.floor==='hard_deny'?'ASSURANCE_DOWNGRADE_REJECTED':null;};
+
   // the optional notification hook (src/notify-hook.mjs): metadata only, after the journal line, never awaited, never decisive
   const notify=(m)=>{if(typeof o.notify!=='function')return;const meta=notifyMeta(m);queueMicrotask(()=>{try{const p=o.notify(meta);if(p&&typeof p.catch==='function')p.catch(()=>{});}catch{}});};
   const cfgOf=(op)=>{try{const c=o.ctxFor(op);return c&&typeof c==='object'?c.config:undefined;}catch{return undefined;}};
@@ -386,6 +427,17 @@ export function createActuatorEngine(o){
     const base={request_id:rid,attempt_ref:rid?rid.slice(0,12):null};
     const t0=performance.now();const budgetLeft=()=>budgetMs-(performance.now()-t0);
     if(hostFail)return res('DENIED','NOT_EXECUTED',[hostFail],base);
+    const ksDir=o.killSwitchDir??(o.dir?joinPath(o.dir,'kill-switch'):null);
+    if(ksDir){const ks=checkKillSwitch(ksDir,{tenant:tenantOf(r.agent,r),agent:typeof r.agent==='string'?r.agent:undefined,op_kind:op,tool:op},{witnessPath:o.killSwitchWitnessPath??null,requireInitialized:o.killSwitchRequired===true});if(ks.blocked)return res('DENIED','NOT_EXECUTED',[ks.code],{...base,kill_switch_scope:ks.scope??null,kill_switch_target:ks.target??null});}
+    {const tc=checkTaintedForTrustedAction({args:r.args,proof:r.proof},'actuate request');if(!tc.ok)return res('DENIED','NOT_EXECUTED',[tc.code],base);}
+    {const dlp=runDlpCheck(op,r.args);if(dlp.blocked)return res('DENIED','NOT_EXECUTED',[dlp.code],{...base,dlp_categories:dlp.categories,dlp_finding_count:dlp.findings.length});if(dlp.mode==='sanitize'&&dlp.findings.length>0)r.args=dlp.sanitized;}
+    {const ah=checkAfterHoursLock(o.approvalUx?.after_hours,{risk:'normal',op_kind:op},now());if(ah.locked)return res('DENIED','NOT_EXECUTED',[ah.code],{...base,after_hours:true,after_hours_action:ah.action,local_hour:ah.local_hour});}
+    const authPrincipal=peer&&Number.isInteger(peer.uid)?'uid:'+peer.uid:'actuate';
+    if(ifcTracker.enabled){const sid=typeof r.session_id==='string'?r.session_id:authPrincipal;const ifcChk=ifcTracker.checkEgress(sid,{principal:authPrincipal,op_kind:op,declass_grant_id:typeof r.declass_grant_id==='string'?r.declass_grant_id:null,nowMs:now()});if(ifcChk.blocked)return res('DENIED','NOT_EXECUTED',[ifcChk.code],{...base,ifc_level:ifcChk.level,ifc_integrity:ifcChk.integrity});}
+    if(budgetTracker.enabled&&r.args&&typeof r.args==='object'&&Number.isFinite(r.args.amount)){const bChk=budgetTracker.checkAndRecord({principal:authPrincipal,scope:op,field:'amount',amount:r.args.amount,nowMs:now()});if(bChk.blocked)return res('DENIED','NOT_EXECUTED',[bChk.code],{...base,current_total:bChk.current_total,projected_total:bChk.projected_total,max_cumulative:bChk.max_cumulative});}
+    {const cd=uxCooldown.checkAndRecord({principal:authPrincipal,agent:typeof r.agent==='string'?r.agent:'unknown',scope:op,target:typeof r.target_id==='string'?r.target_id:''},now());if(cd.blocked)return res('DENIED','NOT_EXECUTED',[cd.code],{...base,cooldown:true,retry_after_s:cd.retry_after_s});}
+    {const hs=assuranceHardStop(op);if(hs)return res('DENIED','NOT_EXECUTED',[hs],base);}
+    if(rid)cardScope.set(rid,{agent:typeof r.agent==='string'?r.agent:undefined,tenant:tenantOf(r.agent,r)});
     if(AP||anchorFail){const af=await anchorGate();if(af)return res('DENIED','NOT_EXECUTED',[af],base);}
     // 1-3 delegation (looked up by sha in the Broker's own store; the caller cannot supply the record)
     {const pc=policySync();if(pc)return res('DENIED','NOT_EXECUTED',[pc],base);}
@@ -547,7 +599,7 @@ export function createActuatorEngine(o){
       const c=J.cards.get(rid);
       const show=(card)=>{if(!previews.has(rid)){const preview=pv2?pv2.rendered:(typeof plan.body?.content==='string'?plan.body.content.slice(0,PREVIEW_CHARS):null);
         const statement=buildActuateStatement({nonce:card.nonce,op_kind:op,target_id:plan.target_id,body_sha256:digest,bind,delegation_sha:String(r.delegation_sha),agent,deadline:card.deadline,...(pv2?{preview_sha256:pv2.preview_sha256}:{})});
-        previews.set(rid,{op_kind:op,target_id:plan.target_id,facts:plan.facts??{},preview,...(pv2?{preview_obj:pv2.preview_obj,preview_sha256:pv2.preview_sha256}:{}),body_sha256:digest,bind,nonce:card.nonce,statement:statement.toString('utf8'),statement_bytes:statement});}};
+        previews.set(rid,{op_kind:op,target_id:plan.target_id,facts:plan.facts??{},preview,summary_3s:buildThreeSecondSummary({op_kind:op,target:plan.target_id,args:r.args}),...(pv2?{preview_obj:pv2.preview_obj,preview_sha256:pv2.preview_sha256}:{}),body_sha256:digest,bind,nonce:card.nonce,statement:statement.toString('utf8'),statement_bytes:statement});}};
       if(!c){const deadline=now()+cardTtlMs;const nonce=randomBytes(16).toString('hex');
         try{write({type:'card',request_id:rid,op_kind:op,plan_k,deny_k,bind_k,deadline,nonce});}catch(e){return res('DENIED','NOT_EXECUTED',[e.code],base);}
         show(J.cards.get(rid));
@@ -560,6 +612,26 @@ export function createActuatorEngine(o){
       if(c.state==='pending'){if(now()>=c.deadline)return res('DENIED','NOT_EXECUTED',['APPROVAL_EXPIRED'],base);show(c);return res('UNRESOLVED','NOT_EXECUTED',['CARD_PENDING'],base);}
       if(c.state!=='approved')return res('DENIED','NOT_EXECUTED',['APPROVAL_STATE_BAD'],base);
     }
+    // W1-2: 3-axis assurance floor at the execution decision.
+    //   owner-signed Guard statement / owner-signed grant / owner-approved Broker card -> human_approval
+    //   documented logged exception (owner-configured logged_refs / logged_channels) or plain automatic execution -> logged
+    // A floor of multi_party is met by the owner's signature: the actuator engine has no second-approver quorum, so it is
+    // enforced as "never below owner approval" (docs/WAVE1-SAFETY.md). hard_deny never executes. The owner-configured logged
+    // exception is an explicit owner decision, not a silent downgrade, and is left as it was.
+    {const info=getActuatorAssurance(op);
+     if(info.registered&&info.floor==='hard_deny')return res('DENIED','NOT_EXECUTED',['ASSURANCE_DOWNGRADE_REJECTED'],base);
+     if(info.registered){
+       let level='logged';
+       if(pre||grant||guardCardApproved)level='human_approval';
+       else{const cc=J.cards.get(rid);if(cc&&cc.state==='approved')level='human_approval';}
+       const want=info.floor==='multi_party'?'human_approval':info.floor;
+       // An automatic run that the existing decision floor allows (reversible, does not widen authority: e.g. a reversible
+       // http.request from a Guard-host uid on a pre-approving delegation) is not a silent downgrade and keeps its behavior.
+       // An automatic run of an operation whose axes require the owner's approval, if it ever got here, is refused.
+       const autoAllowed=level==='logged'&&!ownerApprovalRequired(axesFor(act.meta,op));
+       if(!logged&&!autoAllowed&&ASSURANCE_FLOOR_RANK[level]<ASSURANCE_FLOOR_RANK[want]){
+         try{enforceActuatorAssurance(op,level);}catch(err){return res('DENIED','NOT_EXECUTED',[err.code??'ASSURANCE_DOWNGRADE_REJECTED'],base);}
+         return res('DENIED','NOT_EXECUTED',['ASSURANCE_DOWNGRADE_REJECTED'],base);}}}
     // ADMITTED. Refusals that leave nothing (checked before any line is written) keep the actuator's code.
     if(plan.refuse)return res('ADMITTED','NOT_SENT',[],{...base,code:CODE(plan.refuse)??'ACTUATOR_REFUSED'});
     const body_k=K('abody',[op,plan.target_id,digest]);
@@ -652,6 +724,11 @@ export function createActuatorEngine(o){
     const no=(verdict,reasons,extra={})=>({verdict,reason:reasons[0],reasons,...extra});
     const t0=performance.now();
     if(hostFail)return no('DENIED',[hostFail]);
+    const ksDir=o.killSwitchDir??(o.dir?joinPath(o.dir,'kill-switch'):null);
+    if(ksDir){const ks=checkKillSwitch(ksDir,{tenant:tenantOf(r.agent,r),agent:typeof r.agent==='string'?r.agent:undefined,op_kind:op,tool:op},{witnessPath:o.killSwitchWitnessPath??null,requireInitialized:o.killSwitchRequired===true});if(ks.blocked)return no('DENIED',[ks.code],{kill_switch_scope:ks.scope??null,kill_switch_target:ks.target??null});}
+    {const tc=checkTaintedForTrustedAction({args:r.args,proof:r.proof},'actuate prepare');if(!tc.ok)return no('DENIED',[tc.code]);}
+    {const dlp=runDlpCheck(op,r.args);if(dlp.blocked)return no('DENIED',[dlp.code],{dlp_categories:dlp.categories,dlp_finding_count:dlp.findings.length});if(dlp.mode==='sanitize'&&dlp.findings.length>0)r.args=dlp.sanitized;}
+    {const hs=assuranceHardStop(op);if(hs)return no('DENIED',[hs]);}
     if(AP||anchorFail){const af=await anchorGate();if(af)return no('DENIED',[af]);}
     {const pc=policySync();if(pc)return no('DENIED',[pc]);}
     const d=o.delegations.get(r.delegation_sha);
@@ -734,6 +811,11 @@ export function createActuatorEngine(o){
   async function approve({request_id,sig}){
     if(typeof o.verifier!=='function')throw fail('APPROVAL_VERIFIER_MISSING');
     const c=J.cards.get(request_id);if(!c||c.state!=='pending'||verifying.has(request_id))throw fail('CARD_NOT_PENDING');
+    const ksDir=o.killSwitchDir??(o.dir?joinPath(o.dir,'kill-switch'):null);
+    const sc=cardScope.get(request_id)??previews.get(request_id)??{};
+    if(ksDir){const ks=checkKillSwitch(ksDir,{tenant:sc.tenant??tenantOf(sc.agent??c.agent,null),agent:sc.agent??c.agent,op_kind:c.op_kind,tool:c.op_kind},{witnessPath:o.killSwitchWitnessPath??null,requireInitialized:o.killSwitchRequired===true});if(ks.blocked)throw fail(ks.code);}
+    {const pvT=previews.get(request_id);if(pvT){const tc=checkTaintedForTrustedAction({preview:pvT.preview,statement:pvT.statement},'actuate approval');if(!tc.ok)throw fail(tc.code);}}
+    {const hs=assuranceHardStop(c.op_kind);if(hs)throw fail(hs);}
     if(now()>=c.deadline)throw fail('APPROVAL_EXPIRED');
     const pv=previews.get(request_id);if(!pv||!pv.statement_bytes)throw fail('CARD_STATEMENT_LOST');   // after a restart: the agent asks again and the card is shown again
     verifying.add(request_id);

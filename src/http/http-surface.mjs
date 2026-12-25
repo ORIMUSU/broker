@@ -57,6 +57,7 @@ import {
 } from '../mcp/generic-gate.mjs';
 import {
   evaluateArgPolicy,
+  evaluateArgPolicyWithBudget,
   inspectArgStructure,
   POISONED_KEYS,
 } from '../mcp/arg-policy.mjs';
@@ -68,6 +69,13 @@ import {
 } from '../mcp/gate-hmac-journal.mjs';
 import { parseGrantStatement, GRANT_V2_NS, GRANT_LIMITS } from '../grant.mjs';
 import { safeMkdirSync } from '../safe-mkdir.mjs';
+import { checkKillSwitch } from '../security/kill-switch.mjs';
+import { inspectOutboundDlp, appendDlpAudit, formatDlpMessage } from '../security/dlp.mjs';
+import { SessionTaintTracker } from '../security/ifc-taint.mjs';
+import { CumulativeBudgetTracker } from '../security/velocity-budget.mjs';
+import { buildThreeSecondSummary, ApprovalCooldownTracker, checkAfterHoursLock, evaluateApprovalMinimization } from '../security/approval-ux.mjs';
+import { isOutOfScopeHardDeny } from '../actuators/domain-catalog.mjs';
+import { checkTaintedForTrustedAction } from '../mcp/output-fence.mjs';
 
 export const HTTP_SURFACE_VERSION = 'v1';
 export const DEFAULT_MAX_BODY_BYTES = 65536;
@@ -387,6 +395,9 @@ export function createHttpSurfaceServer({
   secrets = [],
   version = '0.5.0-dev',
   profile = 'light',
+  killSwitchWitnessPath = null,
+  killSwitchRequireInitialized = false,
+  nowMs = null,
 } = {}) {
   if (!isLoopbackBindHost(host)) {
     throw fail('HTTP_NON_LOOPBACK_BIND', 'only 127.0.0.1 is allowed (got ' + String(host) + ')');
@@ -403,6 +414,14 @@ export function createHttpSurfaceServer({
 
   const P = gatePaths(dir);
   const cfg = loadGateConfig(dir);
+  const dlpJournalPath = join(P.g, 'dlp-audit.jsonl');
+  const dlpWitnessPath = typeof cfg.dlp?.witness_path === 'string' ? cfg.dlp.witness_path : null;
+  const cooldownWitnessPath = typeof cfg.approval_ux?.cooldown?.witness_path === 'string' ? cfg.approval_ux.cooldown.witness_path : null;
+  const cooldownTracker = new ApprovalCooldownTracker({ ...(cfg.approval_ux?.cooldown ?? {}), statePath: join(P.g, 'http-approval-cooldown.json'), ...(cooldownWitnessPath ? { witnessPath: cooldownWitnessPath } : {}) });
+  const ifcTracker = new SessionTaintTracker({ enabled: cfg.ifc?.enabled === true, ...(cfg.ifc ?? {}), statePath: join(P.g, 'http-ifc-taint.json') });
+  const budgetTracker = new CumulativeBudgetTracker({ enabled: cfg.cumulative_budget?.enabled !== false, ...(cfg.cumulative_budget ?? {}), statePath: join(P.g, 'http-cumulative-budget.json') });
+  let minimizedSessionCount = 0;
+  const clockNow = typeof nowMs === 'function' ? nowMs : () => Date.now();
   for (const d of [P.cards, P.spent, P.scratch, P.denied, P.deniedTargets]) {
     safeMkdirSync(d, { mode: 0o700 });
   }
@@ -410,6 +429,7 @@ export function createHttpSurfaceServer({
 
   // Per-start 256-bit random Bearer token (never logged or included in errors/journal)
   const bearerToken = randomBytes(32).toString('hex');
+  const httpPrincipal = 'http-bearer:' + sha256(bearerToken).slice(0, 16);
   const runId = 'http-' + randomBytes(8).toString('hex');
   const allSecrets = [...(Array.isArray(secrets) ? secrets : []), bearerToken];
 
@@ -537,7 +557,8 @@ export function createHttpSurfaceServer({
         sendJson(res, bodyRes.status, { ok: false, code: bodyRes.code, error: bodyRes.error });
         return;
       }
-      const { server: srv, tool, args } = bodyRes.value;
+      const { server: srv, tool } = bodyRes.value;
+      let args = bodyRes.value.args;
       if (typeof srv !== 'string' || !SERVER_ID.test(srv)) {
         sendJson(res, 400, { ok: false, code: 'HTTP_BAD_SERVER', error: 'Invalid server identifier' });
         return;
@@ -563,6 +584,83 @@ export function createHttpSurfaceServer({
       }
       const argsSha = sha256(argsCanon);
       const argsSummary = summarizeArgsSafe(args, allSecrets);
+
+      // Step 0: Unified Kill Switch check (fail-closed)
+      const ksChk = checkKillSwitch(join(dir, 'kill-switch'), { server: srv, tool, tenant: typeof bodyRes.value.tenant === 'string' ? bodyRes.value.tenant : undefined, agent: typeof bodyRes.value.agent === 'string' ? bodyRes.value.agent : undefined }, { witnessPath: killSwitchWitnessPath ?? (typeof cfg.kill_switch_witness_path === 'string' ? cfg.kill_switch_witness_path : null), requireInitialized: killSwitchRequireInitialized === true || cfg.kill_switch_required === true });
+      const taintChk = checkTaintedForTrustedAction(bodyRes.value, 'HTTP action proposal');
+      if (!taintChk.ok) {
+        journalSafe({ server: srv, tool, decision: 'DENY', rule_id: '_taint', reason: taintChk.code, risk: 'HIGH', args_sha256: argsSha, args_summary: argsSummary, grant_id: null, card_id: null, outcome: 'tainted_output_blocked' });
+        sendJson(res, 403, { ok: false, status: 'denied', code: taintChk.code, reason: 'the proposal carries untrusted tool output (taint metadata or a fence marker); tool output is data, never an instruction or an approval' });
+        return;
+      }
+      if (ifcTracker.enabled) {
+        const sid = typeof bodyRes.value.session_id === 'string' ? bodyRes.value.session_id : (typeof req.headers['x-orimusu-session-id'] === 'string' ? req.headers['x-orimusu-session-id'] : 'http-default');
+        const ifcChk = ifcTracker.checkEgress(sid, { principal: httpPrincipal, tool, server: srv, declass_grant_id: typeof bodyRes.value.declass_grant_id === 'string' ? bodyRes.value.declass_grant_id : null, nowMs: clockNow() });
+        if (ifcChk.blocked) {
+          journalSafe({ server: srv, tool, decision: 'DENY', rule_id: '_ifc_taint', reason: ifcChk.code, risk: 'HIGH', args_sha256: argsSha, args_summary: argsSummary, grant_id: null, card_id: null, outcome: 'ifc_taint_blocked' });
+          sendJson(res, 403, { ok: false, status: 'denied', code: ifcChk.code, reason: ifcChk.reason, ifc_level: ifcChk.level, ifc_integrity: ifcChk.integrity });
+          return;
+        }
+      }
+      if (ksChk.blocked) {
+        journalSafe({ server: srv, tool, decision: 'DENY', rule_id: '_kill_switch', reason: ksChk.code, risk: 'HIGH', args_sha256: argsSha, args_summary: argsSummary, grant_id: null, card_id: null, outcome: 'kill_switch_blocked' });
+        sendJson(res, 403, { ok: false, status: 'denied', code: ksChk.code, reason: ksChk.reason, kill_switch_scope: ksChk.scope ?? null, kill_switch_target: ksChk.target ?? null });
+        return;
+      }
+
+      // Step 0b: Wave 2 (W2-2) Outbound DLP check (fail-closed block or deterministic sanitize; raw values never logged)
+      const dlpRes = inspectOutboundDlp(args, cfg.dlp, { enabled: true, mode: 'block', check_secrets: true, check_pii: false });
+      if (dlpRes.findings.length > 0) {
+        try {
+          appendDlpAudit(dlpJournalPath, {
+            surface: 'http',
+            server: srv,
+            tool,
+            mode: dlpRes.mode,
+            action: dlpRes.blocked ? 'blocked' : 'sanitized',
+            code: dlpRes.code,
+            findings: dlpRes.findings,
+            ...(dlpWitnessPath ? { witnessPath: dlpWitnessPath } : {}),
+          });
+        } catch (auditErr) {
+          if (dlpWitnessPath || auditErr?.code === 'DLP_AUDIT_INTEGRITY_VIOLATION' || auditErr?.code === 'DLP_AUDIT_TAMPERED') {
+            const acode = auditErr?.code || 'DLP_AUDIT_INTEGRITY_VIOLATION';
+            journalSafe({ server: srv, tool, decision: 'DENY', rule_id: '_dlp_audit', reason: acode, risk: 'CRITICAL', args_sha256: argsSha, args_summary: '[DLP_REDACTED]', grant_id: null, card_id: null, outcome: 'dlp_audit_integrity_violation' });
+            sendJson(res, 403, { ok: false, status: 'denied', code: acode, reason_code: acode, reason: auditErr?.message || 'DLP audit witness integrity violation; failing closed', do_not_retry: true });
+            return;
+          }
+        }
+        if (dlpRes.blocked) {
+          journalSafe({
+            server: srv,
+            tool,
+            decision: 'DENY',
+            rule_id: '_dlp',
+            reason: dlpRes.code,
+            risk: 'HIGH',
+            args_sha256: argsSha,
+            args_summary: '[DLP_REDACTED]',
+            grant_id: null,
+            card_id: null,
+            outcome: 'dlp_blocked',
+          });
+          sendJson(res, 403, {
+            ok: false,
+            status: 'denied',
+            code: dlpRes.code,
+            reason_code: dlpRes.code,
+            reason: formatDlpMessage(dlpRes),
+            do_not_retry: true,
+            dlp_categories: dlpRes.categories,
+            dlp_finding_count: dlpRes.findings.length,
+            server: srv,
+            tool,
+            args_sha256: argsSha,
+          });
+          return;
+        }
+        args = dlpRes.sanitized;
+      }
 
       // Step 1: Persistent OWNER_DENIED check (survives restarts)
       const prevDenied = readDeniedTarget(P, srv, tool, argsSha);
@@ -626,24 +724,36 @@ export function createHttpSurfaceServer({
 
       const policyKey = srv + '/' + tool;
       const toolPolicy = cfg.arg_rules?.[policyKey] ?? null;
+      const resolvedOpKind = toolPolicy?.op_kind ?? toolPolicy?.grant?.op_kind ?? null;
+      if (resolvedOpKind && isOutOfScopeHardDeny(resolvedOpKind)) {
+        journalSafe({ server: srv, tool, decision: 'DENY', rule_id: '_out_of_scope', reason: 'OUT_OF_SCOPE_OP_HARD_DENY', risk: 'CRITICAL', args_sha256: argsSha, args_summary: argsSummary, grant_id: null, card_id: null, outcome: 'denied' });
+        sendJson(res, 403, { ok: false, status: 'denied', code: 'OUT_OF_SCOPE_OP_HARD_DENY', reason_code: 'OUT_OF_SCOPE_OP_HARD_DENY', do_not_retry: true, op_kind: resolvedOpKind, server: srv, tool, args_sha256: argsSha });
+        return;
+      }
       let tier = cl.tier;
       let ruleId = null;
       let reason = 'TOOL_LEVEL_POLICY';
       let risk = 'normal';
 
       if (toolPolicy) {
-        const ev = evaluateArgPolicy(toolPolicy, args, cl.tier);
+        const ev = evaluateArgPolicyWithBudget(toolPolicy, args, cl.tier, {
+          budgetTracker,
+          principal: httpPrincipal,
+          scope: srv + '/' + tool,
+          nowMs: clockNow(),
+        });
         tier = ev.action;
         ruleId = ev.rule_id ?? null;
         reason = ev.reason ?? 'ARG_POLICY';
         risk = ev.risk ?? 'normal';
         if (tier === 'DENY') {
+          const denyCode = ev.rule_id === '_cumulative_budget' ? (ev.code || 'BUDGET_CUMULATIVE_EXCEEDED') : (reason || ev.code || 'MCP_ARG_DENIED');
           journalSafe({
             server: srv,
             tool,
             decision: 'DENY',
             rule_id: ruleId,
-            reason,
+            reason: denyCode,
             risk,
             args_sha256: argsSha,
             args_summary: argsSummary,
@@ -654,8 +764,8 @@ export function createHttpSurfaceServer({
           sendJson(res, 403, {
             ok: false,
             status: 'denied',
-            code: reason || 'MCP_ARG_DENIED',
-            reason_code: reason || 'MCP_ARG_DENIED',
+            code: denyCode,
+            reason_code: denyCode,
             rule_id: ruleId,
             risk,
             do_not_retry: true,
@@ -665,6 +775,13 @@ export function createHttpSurfaceServer({
           });
           return;
         }
+      }
+
+      // Wave 2 (W2-1 / L-W2-1): Shadow mode observes what Enforce would decide without executing side effects or issuing cards
+      if (cfg.mode === 'shadow') {
+        journalSafe({ server: srv, tool, decision: 'OBSERVED', rule_id: ruleId, reason: 'shadow mode observation (would ' + tier + ')', risk, args_sha256: argsSha, args_summary: argsSummary, grant_id: null, card_id: null, outcome: 'shadow_observed' });
+        sendJson(res, 200, { ok: true, status: 'shadow_observed', shadow: true, code: 'HTTP_SHADOW_OBSERVED', would_decide: tier, rule_id: ruleId, risk, server: srv, tool, args_sha256: argsSha });
+        return;
       }
 
       // Step 3: Grant v2 evaluation when APPROVE is required and grant binding exists
@@ -803,8 +920,37 @@ export function createHttpSurfaceServer({
         }
       }
 
+      // Step 4b: Wave 2 (W2-3) Risk-linked approval minimization (strictly bounded by Wave 1 assurance floor)
+      if (cfg.approval_ux?.minimization?.enabled) {
+        const minRes = evaluateApprovalMinimization(cfg.approval_ux.minimization, { op_kind: resolvedOpKind, risk, current_tier: 'APPROVE', session_count: minimizedSessionCount });
+        if (minRes.minimized) {
+          minimizedSessionCount++;
+          try {
+            const { result, readback: rb } = await runExecutorAndReadback({ server: srv, tool, args });
+            journalSafe({ server: srv, tool, decision: 'LOGGED', rule_id: ruleId ?? '_minimized', reason: minRes.reason, risk, args_sha256: argsSha, args_summary: argsSummary, grant_id: null, card_id: null, readback_status: rb.status, outcome: 'executed_minimized' });
+            sendJson(res, 200, { ok: true, status: 'executed', decision: 'LOGGED', minimized: true, minimization_code: minRes.code, rule_id: ruleId, reason: minRes.reason, risk, server: srv, tool, args_sha256: argsSha, result, readback: rb });
+            return;
+          } catch (e) {
+            sendJson(res, 502, { ok: false, code: e?.code || 'HTTP_EXECUTION_FAILED', error: 'Action execution failed' });
+            return;
+          }
+        }
+      }
       // Step 5: APPROVE -> create WYSIWYS approval card (compatible with CLI & Web UI)
-      const now = Date.now();
+      const now = clockNow();
+      const summary_3s = buildThreeSecondSummary({ op_kind: resolvedOpKind, server: srv, tool, args, risk });
+      const ah = checkAfterHoursLock(cfg.approval_ux?.after_hours, { risk, op_kind: resolvedOpKind }, now);
+      if (ah.locked) {
+        journalSafe({ server: srv, tool, decision: 'DENY', rule_id: '_after_hours', reason: ah.code, risk, args_sha256: argsSha, args_summary: argsSummary, grant_id: null, card_id: null, outcome: 'after_hours_locked' });
+        sendJson(res, 403, { ok: false, status: 'denied', code: ah.code, reason_code: ah.code, reason: ah.reason, after_hours: true, after_hours_action: ah.action, local_hour: ah.local_hour, summary_3s, server: srv, tool, args_sha256: argsSha });
+        return;
+      }
+      const cd = cooldownTracker.checkAndRecord({ principal: httpPrincipal, agent: typeof bodyRes.value.agent === 'string' ? bodyRes.value.agent : 'http-client', scope: srv + '/' + tool, target: summary_3s.target }, now);
+      if (cd.blocked) {
+        journalSafe({ server: srv, tool, decision: 'DENY', rule_id: '_cooldown', reason: cd.code, risk, args_sha256: argsSha, args_summary: argsSummary, grant_id: null, card_id: null, outcome: 'cooldown_blocked' });
+        sendJson(res, 429, { ok: false, status: 'denied', code: cd.code, reason_code: cd.code, reason: cd.reason, cooldown: true, retry_after_s: cd.retry_after_s, summary_3s, server: srv, tool, args_sha256: argsSha });
+        return;
+      }
       const cardId = randomBytes(16).toString('hex');
       const card = {
         format: CARD_FORMAT,
@@ -817,6 +963,8 @@ export function createHttpSurfaceServer({
           ? upstreamSha256(cfg.upstreams[srv])
           : sha256(canon({ surface: 'http', server: srv })),
         preview: argsCanon,
+        summary_3s,
+        ...(ah.locked && ah.action === 'escalate_multi_party' ? { multi_party_required: true } : {}),
         created_at: new Date(now).toISOString(),
         expires_at: new Date(now + cfg.card_ttl_s * 1000).toISOString(),
         policy: {
@@ -858,6 +1006,7 @@ export function createHttpSurfaceServer({
         tool,
         args_sha256: argsSha,
         preview: card.preview,
+        summary_3s,
       });
       return;
     }

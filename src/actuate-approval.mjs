@@ -122,3 +122,19 @@ export async function checkGuardProof(proof,{plan,op_kind,verifier,mode,now,prev
   const pre=await preCheckGuardProof(proof,{verifier,mode,now});if(!pre.ok)return pre;
   return matchGuardProof(pre.st,plan,op_kind,preview_sha256);
 }
+
+// IMMUNE Wave 1 (W1-2): 3-axis actuator assurance floor enforcement
+export {
+  ACTUATOR_ASSURANCE_MANIFEST,
+  MANIFEST_DIGEST_SHA256,
+  ASSURANCE_AXES,
+  ASSURANCE_FLOORS,
+  computeAssuranceFloor,
+  getActuatorAssurance,
+  enforceAssuranceFloor,
+  verifyAssuranceManifestIntegrity,
+} from './actuators/manifest.mjs';
+import { enforceAssuranceFloor as _enforceAssuranceFloor } from './actuators/manifest.mjs';
+export function enforceActuatorAssurance(op_kind, requested_level, opts = {}) {
+  return _enforceAssuranceFloor({ op_kind, requested_level, ...opts });
+}

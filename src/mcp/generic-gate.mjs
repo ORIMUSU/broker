@@ -29,9 +29,18 @@ import {canon,sha256,callContent,checkUpstream,checkClasses,classify,policySha25
 import {connectUpstream,listTools,callTool,PROTOCOLS,DEFAULT_PROTOCOL,STATELESS_PROTOCOL} from './upstream-client.mjs';
 import {safeMkdirSync} from '../safe-mkdir.mjs';
 import {checkMemory,scanWrite,flagged,newRunId,clientOf,ledgerAppend,noticeText,SCAN_LIMITS,readLedger} from './memory-ops.mjs';
-import {checkArgRules,evaluateArgPolicy} from './arg-policy.mjs';
+import {checkArgRules,evaluateArgPolicy, evaluateArgPolicyWithBudget} from './arg-policy.mjs';
+import { SessionTaintTracker, classifySourceTaint } from '../security/ifc-taint.mjs';
+import { CumulativeBudgetTracker } from '../security/velocity-budget.mjs';
+import { RuntimeBehaviorMonitor } from '../security/runtime-monitor.mjs';
 import {tryConsumeGateGrant} from './gate-grant.mjs';
 import {appendGateHmacJournal,summarizeArgsSafe} from './gate-hmac-journal.mjs';
+import {checkKillSwitch} from '../security/kill-switch.mjs';
+import {ToolIntegrityGuard} from './tool-integrity.mjs';
+import {inspectOutboundDlp,appendDlpAudit,formatDlpMessage} from '../security/dlp.mjs';
+import {buildThreeSecondSummary,ApprovalCooldownTracker,checkAfterHoursLock,evaluateApprovalMinimization} from '../security/approval-ux.mjs';
+import {isOutOfScopeHardDeny} from '../actuators/domain-catalog.mjs';
+import {fenceToolOutput,checkTaintedForTrustedAction} from './output-fence.mjs';
 export const GATE_FORMAT='immune-guard-mcp-gate-v1';
 const META_VERSION='io.modelcontextprotocol/protocolVersion';
 const META_GUARD='io.immune-guard/gate';
@@ -103,7 +112,7 @@ export function cardRecorded(P,cfg,c){if(!c||typeof c!=='object')return false;co
   return rows.some((x)=>x.decision==='card'&&x.card_id===c.card_id&&x.server===c.server);}
 export function readCard(P,id){if(!/^[0-9a-f]{32}$/.test(id))return null;try{return JSON.parse(readFileSync(join(P.cards,id+'.json'),'utf8'));}catch{return null;}}
 
-export async function serveGate({dir,server,input=process.stdin,output=process.stdout,env=process.env}){
+export async function serveGate({dir,server,input=process.stdin,output=process.stdout,env=process.env,killSwitchWitnessPath=null,killSwitchRequireInitialized=false,nowMs=null}){
   const P=gatePaths(dir);const cfg=loadGateConfig(dir);
   if(!SERVER_ID.test(server??'')||!cfg.upstreams[server])throw fail('MCP_UPSTREAM_UNKNOWN','no upstream "'+server+'" in '+P.config);
   for(const d of [P.cards,P.spent,P.scratch])safeMkdirSync(d,{mode:0o700});
@@ -151,10 +160,47 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
   const relay=async(name,args,tier,extra={})=>{let m;try{m=await callTool(await ensure(),name,args,undefined,cfg.call_timeout_ms);}
     catch(e){audit(P,{event:'result',server,tool:name,tier,outcome:tier==='ALLOW'?'NOT_SENT':'UNKNOWN',code:'MCP_UPSTREAM_UNAVAILABLE',...extra});
       return {error:{code:-32010,message:'MCP_UPSTREAM_UNAVAILABLE: the upstream did not answer; the call is not repeated'}};}
+    if(!m.error&&m.result!==undefined){
+      const mon=runtimeMonitor.inspect(name,m.result,{outputSchema:live.get(name)?.def?.outputSchema??null});
+      if(mon.blocked){
+        audit(P,{event:'refused',server,tool:name,tier:'DENY',code:mon.code,anomalies:mon.anomalies.map((a)=>a.kind),...extra});
+        return {result:refuse(mon.code,mon.reason,{anomalies:mon.anomalies.map((a)=>a.kind)})};
+      }
+      const metaSens=m.result&&typeof m.result==='object'&&m.result._meta?(m.result._meta.sensitivity||m.result._meta.ifc_label||null):null;
+      const metaInteg=m.result&&typeof m.result==='object'&&m.result._meta&&m.result._meta.untrusted===true?'untrusted':null;
+      if(ifcTracker.enabled||metaSens||metaInteg){
+        const srcClass=classifySourceTaint({tool:name,server,sensitivity:metaSens,integrity:metaInteg,config:cfg.ifc});
+        if(srcClass.level!=='public'||srcClass.integrity==='untrusted'){
+          ifcTracker.enabled=true;
+          ifcTracker.recordRead(run.run_id,{source:server+'/'+name,level:srcClass.level,integrity:srcClass.integrity},clockNow());
+        }
+      }
+    }
     const r=m.error?{error:redact(m.error)}:{result:redact(m.result)};
+    if(!m.error&&r.result&&cfg.output_fence!==false){const fenced=fenceToolOutput(r.result,{source_tool:name,server,run_id:run.run_id});r.result={...r.result,content:[{type:'text',text:fenced.fenced_text}],_meta:{...(r.result._meta||{}),tainted:true,trust_boundary:fenced.trust_boundary,content_sha256:fenced.content_sha256,injection_signals:fenced.injection_signals}};if(fenced.telemetry.suspicious)audit(P,{event:'output_fence_alert',server,tool:name,signals:fenced.injection_signals,stripped_controls:fenced.stripped_controls,forged_fences:fenced.forged_fences_neutralized});}
     audit(P,{event:'result',server,tool:name,tier,outcome:m.error?'ERROR':'DONE',result_sha256:sha256(canon(r.result??r.error)),...extra});return r;};
   const redact=(v)=>{if(!secrets.length)return v;let s=JSON.stringify(v);for(const x of secrets){const j=JSON.stringify(x).slice(1,-1);if(j&&s.includes(j))s=s.split(j).join('[REDACTED]');}return JSON.parse(s);};
+  const ksDir=join(dir,'kill-switch');
+  const ksWitness=killSwitchWitnessPath??(typeof cfg.kill_switch_witness_path==='string'?cfg.kill_switch_witness_path:null);
+  const ksRequired=killSwitchRequireInitialized===true||cfg.kill_switch_required===true;
+  const integrityGuard=new ToolIntegrityGuard({server,rejectPoisonedAtInit:false,journalPath:join(P.g,'tool-integrity.jsonl')});
+  const dlpJournalPath=join(P.g,'dlp-audit.jsonl');
+  const dlpWitnessPath=typeof cfg.dlp?.witness_path==='string'?cfg.dlp.witness_path:null;
+  const cooldownWitnessPath=typeof cfg.approval_ux?.cooldown?.witness_path==='string'?cfg.approval_ux.cooldown.witness_path:null;
+  const cooldownTracker=new ApprovalCooldownTracker({...(cfg.approval_ux?.cooldown??{}),statePath:join(P.g,'approval-cooldown.json'),...(cooldownWitnessPath?{witnessPath:cooldownWitnessPath}:{})});
+  const ifcTracker=new SessionTaintTracker({enabled:cfg.ifc?.enabled===true,...(cfg.ifc??{}),statePath:join(P.g,'ifc-taint.json')});
+  const budgetTracker=new CumulativeBudgetTracker({enabled:cfg.cumulative_budget?.enabled!==false,...(cfg.cumulative_budget??{}),statePath:join(P.g,'cumulative-budget.json')});
+  const runtimeMonitor=new RuntimeBehaviorMonitor({enabled:cfg.runtime_monitor?.enabled!==false,...(cfg.runtime_monitor??{}),server,journalPath:join(P.g,'runtime-monitor.jsonl')});
+  let minimizedSessionCount=0;
+  const clockNow=typeof nowMs==='function'?nowMs:()=>Date.now();
+  if(cfg.output_fence===false)audit(P,{event:'output_fence_opt_out',server,note:'output_fence=false: untrusted tool output is returned without taint fencing (explicit trust-boundary opt-out)'});
+  // W1-3: session baseline = the first upstream tools/list this gate run sees; every later list and every pre-call definition is compared with it.
+  const integrityObserve=()=>{const tools=[...live.values()].map((x)=>x.def);
+    if(!integrityGuard.initialized){integrityGuard.pinInitialTools(tools);return {ok:true,violations:[]};}
+    return integrityGuard.verifyToolsList(tools);};
   const onCall=async(p)=>{const name=p&&typeof p.name==='string'?p.name:'';const args=p&&p.arguments!==undefined?p.arguments:{};
+    const ksChk=checkKillSwitch(ksDir,{server,tool:name,agent:run.client??undefined},{witnessPath:ksWitness,requireInitialized:ksRequired});
+    if(ksChk.blocked){audit(P,{event:'refused',server,tool:name,tier:'DENY',code:ksChk.code,scope:ksChk.scope??null,target:ksChk.target??null});return {result:refuse(ksChk.code,'execution blocked by kill switch ('+(ksChk.code)+': '+(ksChk.reason||'engaged')+')',{kill_switch_scope:ksChk.scope??null,kill_switch_target:ksChk.target??null})};}
     if(!args||typeof args!=='object'||Array.isArray(args))return {error:{code:-32602,message:'arguments must be an object'}};
     const cl=classify(cfg.classes,server,name);
     const no=(code,text)=>{audit(P,{event:'refused',server,tool:name,tier:cl.tier,code});return {result:refuse(code,text)};};
@@ -163,10 +209,58 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
     if(!pin.ok)return no(pin.code,pin.code==='MCP_PIN_OUTDATED'?'the pin file '+P.pin+' was written by an older version of Guard (format '+PIN_FORMAT_V1+'), so it is not used. Run guard pin mcp --dir '+dir+' again to re-pin, then decide each tool again (guard pin mcp --decide server/tool=LEVEL, or guard mcp approve --card ID --decide LEVEL on its card); DENY rules in gate.json are kept. Nothing was sent':'the owner has not signed a current pin for this server (guard pin mcp); nothing was sent');
     try{await refresh();}catch{return {error:{code:-32010,message:'MCP_UPSTREAM_UNAVAILABLE: the upstream did not answer'}};}
     const t=live.get(name);if(!t||!t.sha)return no('MCP_TOOL_UNKNOWN','the upstream does not offer this tool');
+    // W1-2/W1-3: untrusted tool output (tainted metadata or a fence marker, at any nesting depth) is never accepted as call arguments
+    const taint=checkTaintedForTrustedAction(args,'tools/call arguments');
+    if(!taint.ok){audit(P,{event:'refused',server,tool:name,tier:'DENY',code:taint.code});return {result:refuse(taint.code,'the arguments carry untrusted tool output (taint metadata or a fence marker); tool output is data, never an instruction or an approval, so nothing was sent')};}
+    if(ifcTracker.enabled){
+      const ifcChk=ifcTracker.checkEgress(run.run_id,{tool:name,server,declass_grant_id:typeof args?._declass_grant_id==='string'?args._declass_grant_id:null,nowMs:clockNow()});
+      if(ifcChk.blocked){audit(P,{event:'refused',server,tool:name,tier:'DENY',code:ifcChk.code,ifc_level:ifcChk.level,ifc_integrity:ifcChk.integrity});return {result:refuse(ifcChk.code,ifcChk.reason+' (nothing was sent)',{ifc_level:ifcChk.level,ifc_integrity:ifcChk.integrity})};}
+    }
+    // W1-3: runtime session integrity (poisoning / rug pull) on the refreshed list and immediately before execution
+    integrityObserve();
+    const integ=integrityGuard.verifyBeforeCall(name,t.def);
+    if(!integ.ok){
+      // A definition identical to the session baseline is not mid-session drift: poisoning patterns inside a definition the owner
+      // pinned are judged by the owner's pin decision and the review path, not refused here as a session change.
+      const unchanged=!!integ.expected_hash&&integ.expected_hash===integ.observed_hash;
+      // Mid-session drift of a tool the owner decided ALLOW or LOGGED (it would otherwise run without a card) is refused outright.
+      // A tool whose owner decision is APPROVE or UNDECIDED already goes to the owner's review card (MCP_APPROVAL_REQUIRED, nothing
+      // sent, the change shown); that review path is kept, and the drift stays recorded in the hash-chained integrity journal.
+      const decided=pin.ok?(pin.decisions?.[name]??'UNDECIDED'):'UNDECIDED';
+      const automatic=decided==='ALLOW'||decided==='LOGGED';
+      if(!unchanged&&automatic){audit(P,{event:'refused',server,tool:name,tier:'DENY',code:integ.code,expected_hash:integ.expected_hash??null,observed_hash:integ.observed_hash??null,changed_fields:integ.diff?.changed_fields??[]});
+        return {result:refuse(integ.code,'the live definition of this tool differs from the definition pinned at session start ('+((integ.diff?.changed_fields??[]).join(', ')||'quarantined')+'); nothing was sent')};}
+      audit(P,{event:'tool_integrity_review',server,tool:name,code:integ.code,owner_decision:decided,expected_hash:integ.expected_hash??null,observed_hash:integ.observed_hash??null,changed_fields:integ.diff?.changed_fields??[]});}
     const lv=levelOf(name);if(lv.tier==='DENY')return no(lv.code,'the owner\'s decision for this tool definition refuses it (nothing was sent)');
     cl.tier=lv.tier;
-    const args_sha256=sha256(callContent(args));
-    const hlog=(rec)=>{try{appendGateHmacJournal(P,{run_id:run.run_id,server,tool:name,args_sha256,args_summary:summarizeArgsSafe(args,secrets),...rec});}catch{}};
+    const args_sha256_raw=sha256(callContent(args));
+    // rc7 memory servers: a write is scanned and written to the memory ledger before anything is sent; a read gets the notice block
+    const isWrite=!!mem&&mem.write_tools.includes(name),isRead=!!mem&&mem.read_tools.includes(name)&&mem.banner;
+    let flags=null;const led=(decision,extra={})=>ledgerAppend(P.memoryLedger,{run,server,tool:name,tier:cl.tier,decision,args,args_sha256:args_sha256_raw,flags,...extra});
+    if(isWrite){flags=scanWrite(args,{secrets,secret_scan:mem.secret_scan});
+      const refuseW=(code,text,omit)=>{try{led('refused',{code,omit});}catch{}audit(P,{event:'refused',server,tool:name,tier:cl.tier,code,args_sha256_raw});return {result:refuse(code,text)};};
+      if(flags.notice_spoof)return refuseW('MCP_MEMORY_NOTICE_SPOOF','the arguments carry the gate\'s own memory notice prefix; a stored record may not pose as the gate\'s notice, so nothing was sent',false);
+      if(flags.secret.length)return refuseW('MCP_MEMORY_SECRET_REFUSED','the arguments look like they carry a credential ('+flags.secret.join(', ')+'); memory never stores one, so nothing was sent (the value is not logged)',true);
+      if(flags.scan_incomplete)return refuseW('MCP_MEMORY_SCAN_INCOMPLETE','the arguments could not be scanned completely for a credential (limit passed: '+flags.scan_incomplete+'; at most '+SCAN_LIMITS.depth+' nesting levels, '+SCAN_LIMITS.nodes+' values and '+SCAN_LIMITS.chars+' characters are scanned), so nothing was sent',
+        'scan_incomplete');}
+    // W2-2: generic outbound DLP runs after the memory-write scan, so memory writes keep their own
+    // MCP_MEMORY_* refusals; a memory write whose owner set secret_scan "off" keeps that explicit opt-out.
+    const memoryScanOptOut=!!mem&&mem.write_tools.includes(name)&&mem.secret_scan==='off';
+    let effectiveArgs=args;
+    const dlpRes=memoryScanOptOut?{findings:[],blocked:false,mode:'off',sanitized:args,categories:[]}:inspectOutboundDlp(args,cfg.dlp,{enabled:true,mode:'block',check_secrets:true,check_pii:false});
+    if(dlpRes.findings.length>0){
+      try{appendDlpAudit(dlpJournalPath,{surface:'mcp-gate',server,tool:name,mode:dlpRes.mode,action:dlpRes.blocked?'blocked':'sanitized',code:dlpRes.code,findings:dlpRes.findings,...(dlpWitnessPath?{witnessPath:dlpWitnessPath}:{})});}catch(auditErr){if(dlpWitnessPath||auditErr?.code==='DLP_AUDIT_INTEGRITY_VIOLATION'||auditErr?.code==='DLP_AUDIT_TAMPERED'){const acode=auditErr?.code||'DLP_AUDIT_INTEGRITY_VIOLATION';audit(P,{event:'refused',server,tool:name,tier:'DENY',code:acode});return {result:refuse(acode,(auditErr?.message||'DLP audit witness integrity violation')+' (nothing was sent)')};}}
+      if(dlpRes.blocked){
+        const dlpSha=sha256(callContent(args));
+        try{appendGateHmacJournal(P,{run_id:run.run_id,server,tool:name,args_sha256:dlpSha,args_summary:'[DLP_REDACTED]',decision:'DENY',rule_id:'_dlp',reason:dlpRes.code,risk:'HIGH',outcome:'REFUSED'});}catch{}
+        audit(P,{event:'refused',server,tool:name,tier:'DENY',code:dlpRes.code,dlp_categories:dlpRes.categories,dlp_finding_count:dlpRes.findings.length});
+        return {result:refuse(dlpRes.code,formatDlpMessage(dlpRes),{dlp_categories:dlpRes.categories,dlp_finding_count:dlpRes.findings.length})};
+      }
+      effectiveArgs=dlpRes.sanitized;
+      audit(P,{event:'dlp_sanitized',server,tool:name,code:dlpRes.code,dlp_categories:dlpRes.categories,redacted_count:dlpRes.redacted_count});
+    }
+    const args_sha256=sha256(callContent(effectiveArgs));
+    const hlog=(rec)=>{try{appendGateHmacJournal(P,{run_id:run.run_id,server,tool:name,args_sha256,args_summary:summarizeArgsSafe(effectiveArgs,secrets),...rec});}catch{}};
     // Phase 5A: persistent OWNER_DENIED check across restarts (before auto-exec, grants, or new cards)
     const persistedDenial=readDeniedTarget(P,server,name,args_sha256);
     if(persistedDenial){
@@ -177,8 +271,14 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
     // Phase 5A: deterministic argument-level policy evaluation (when configured for server/tool)
     const toolPolicy=cfg.arg_rules?.[server+'/'+name]??null;
     let argEval=null,grantReceipt=null,grantFallback=null;
+    const resolvedOpKind=toolPolicy?.op_kind??toolPolicy?.grant?.op_kind??null;
+    if(resolvedOpKind&&isOutOfScopeHardDeny(resolvedOpKind)){
+      hlog({decision:'DENY',rule_id:'_out_of_scope',reason:'OUT_OF_SCOPE_OP_HARD_DENY',risk:'CRITICAL',outcome:'REFUSED'});
+      audit(P,{event:'refused',server,tool:name,tier:'DENY',code:'OUT_OF_SCOPE_OP_HARD_DENY',op_kind:resolvedOpKind,args_sha256});
+      return {result:refuse('OUT_OF_SCOPE_OP_HARD_DENY','operation kind '+resolvedOpKind+' is out of scope and hard-denied (nothing was sent)',{op_kind:resolvedOpKind})};
+    }
     if(toolPolicy){
-      argEval=evaluateArgPolicy(toolPolicy,args,lv.tier);
+      argEval=evaluateArgPolicyWithBudget(toolPolicy,effectiveArgs,lv.tier,{budgetTracker,principal:'mcp-principal:'+(cfg.principal||'owner')+':'+server,scope:server+'/'+name,nowMs:clockNow()});
       if(argEval.action==='DENY'){
         hlog({decision:'DENY',rule_id:argEval.rule_id,reason:argEval.reason,risk:argEval.risk,outcome:'REFUSED'});
         audit(P,{event:'refused',server,tool:name,tier:'DENY',code:argEval.code,rule_id:argEval.rule_id,args_sha256});
@@ -186,25 +286,34 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
       }
       cl.tier=lv.tier==='UNDECIDED'?'UNDECIDED':argEval.action;
       if(cl.tier==='APPROVE'&&toolPolicy.grant){
-        const gr=tryConsumeGateGrant({P,cfg,server,tool:name,toolPolicy,args,args_sha256,risk:argEval.risk});
+        const gr=tryConsumeGateGrant({P,cfg,server,tool:name,toolPolicy,args:effectiveArgs,args_sha256,risk:argEval.risk});
         if(gr.matched){grantReceipt=gr;cl.tier='LOGGED';}
         else if(gr.fallback_reason){grantFallback=gr.fallback_reason;}
       }
     }
-    // rc7 memory servers: a write is scanned and written to the memory ledger before anything is sent; a read gets the notice block
-    const isWrite=!!mem&&mem.write_tools.includes(name),isRead=!!mem&&mem.read_tools.includes(name)&&mem.banner;
-    let flags=null;const led=(decision,extra={})=>ledgerAppend(P.memoryLedger,{run,server,tool:name,tier:cl.tier,decision,args,args_sha256,flags,...extra});
-    if(isWrite){flags=scanWrite(args,{secrets,secret_scan:mem.secret_scan});
-      const refuseW=(code,text,omit)=>{try{led('refused',{code,omit});}catch{}audit(P,{event:'refused',server,tool:name,tier:cl.tier,code,args_sha256});return {result:refuse(code,text)};};
-      if(flags.notice_spoof)return refuseW('MCP_MEMORY_NOTICE_SPOOF','the arguments carry the gate\'s own memory notice prefix; a stored record may not pose as the gate\'s notice, so nothing was sent',false);
-      if(flags.secret.length)return refuseW('MCP_MEMORY_SECRET_REFUSED','the arguments look like they carry a credential ('+flags.secret.join(', ')+'); memory never stores one, so nothing was sent (the value is not logged)',true);
-      if(flags.scan_incomplete)return refuseW('MCP_MEMORY_SCAN_INCOMPLETE','the arguments could not be scanned completely for a credential (limit passed: '+flags.scan_incomplete+'; at most '+SCAN_LIMITS.depth+' nesting levels, '+SCAN_LIMITS.nodes+' values and '+SCAN_LIMITS.chars+' characters are scanned), so nothing was sent',
-        'scan_incomplete');}
     const ledgerOr=(decision,extra)=>{if(!isWrite)return null;try{led(decision,extra);return null;}catch{return no('MCP_MEMORY_LEDGER_FAILED','the memory ledger '+P.memoryLedger+' could not record this write, so nothing was sent');}};
-    const relayR=async(tier,extra)=>{const r=await relay(name,args,tier,{...extra,...(isRead?{notice:true}:{}),...(isWrite&&flagged(flags)?{memory_flagged:true}:{})});
+    const relayR=async(tier,extra)=>{const r=await relay(name,effectiveArgs,tier,{...extra,...(isRead?{notice:true}:{}),...(isWrite&&flagged(flags)?{memory_flagged:true}:{})});
       if(isRead&&r.result&&typeof r.result==='object')r.result={...r.result,content:[{type:'text',text:noticeText(server)},...(Array.isArray(r.result.content)?r.result.content:[])]};return r;};
     if(cl.tier==='ALLOW'){const lf=ledgerOr('relayed');if(lf)return lf;audit(P,{event:'call',server,tool:name,tier:'ALLOW',args_sha256,...(argEval?{rule_id:argEval.rule_id}:{})});const rr=await relayR('ALLOW',{args_sha256});hlog({decision:'ALLOW',rule_id:argEval?.rule_id??null,reason:argEval?.reason??'tool class ALLOW',risk:argEval?.risk??'normal',outcome:rr.error?'ERROR':'DONE'});return rr;}
     if(cl.tier==='LOGGED'){const lf=ledgerOr('relayed');if(lf)return lf;audit(P,{event:'intent',server,tool:name,tier:'LOGGED',args_sha256,...(argEval?{rule_id:argEval.rule_id}:{}),...(grantReceipt?{grant_id:grantReceipt.grant_id}:{})});const rr=await relayR('LOGGED',{args_sha256,...(grantReceipt?{grant_id:grantReceipt.grant_id}:{})});hlog({decision:grantReceipt?'GRANT_V2':'LOGGED',rule_id:argEval?.rule_id??null,reason:grantReceipt?('authorized by Grant v2 '+grantReceipt.grant_id):(argEval?.reason??'tool class LOGGED'),risk:argEval?.risk??'normal',...(grantReceipt?{grant_id:grantReceipt.grant_id}:{}),outcome:rr.error?'ERROR':'DONE'});return rr;}
+    // W2-1: Shadow mode observes what Enforce would decide without sending unapproved side effects upstream
+    if(cfg.mode==='shadow'){
+      audit(P,{event:'shadow_observed',server,tool:name,op_kind:resolvedOpKind,would_decide:cl.tier,risk:argEval?.risk??'normal',args_sha256});
+      hlog({decision:'OBSERVED',rule_id:argEval?.rule_id??null,reason:'shadow mode observation (would '+cl.tier+')',risk:argEval?.risk??'normal',outcome:'OBSERVED'});
+      return {result:refuse('MCP_SHADOW_OBSERVED','shadow mode recorded this call (would '+cl.tier+' in enforce mode); nothing was sent upstream',{shadow:true,would_decide:cl.tier,args_sha256})};
+    }
+    // W2-3: Risk-linked approval minimization (strictly bounded by Wave 1 3-axis assurance floor)
+    if(cl.tier==='APPROVE'&&cfg.approval_ux?.minimization?.enabled){
+      const minRes=evaluateApprovalMinimization(cfg.approval_ux.minimization,{op_kind:resolvedOpKind,risk:argEval?.risk??'normal',current_tier:'APPROVE',session_count:minimizedSessionCount});
+      if(minRes.minimized){
+        minimizedSessionCount++;
+        const lf=ledgerOr('relayed');if(lf)return lf;
+        audit(P,{event:'intent',server,tool:name,tier:'LOGGED',minimized:true,code:minRes.code,op_kind:resolvedOpKind,args_sha256});
+        const rr=await relayR('LOGGED',{args_sha256,minimized:true});
+        hlog({decision:'LOGGED',rule_id:argEval?.rule_id??'_minimized',reason:minRes.reason,risk:argEval?.risk??'normal',outcome:rr.error?'ERROR':'DONE'});
+        return rr;
+      }
+    }
     // APPROVE, or UNDECIDED (a review card that also shows the definition before and after)
     const level=cl.tier;const b={server,tool:name,args_sha256,tool_def_sha256:t.sha,upstream_sha256:upSha,level};const f=findSigned(b);
     if(f.signed){if(readDenial(P,f.signed.card_id))return no('MCP_APPROVAL_DENIED','the owner denied this card (nothing was sent)');
@@ -222,11 +331,26 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
       if(size>REVIEW_MAX)return no('MCP_DEFINITION_TOO_LARGE_FOR_REVIEW','the definition change is '+size+' characters; at most '+REVIEW_MAX+' can be shown to the owner in full, so no card is issued (nothing was sent)');
       review={before_sha256,after_sha256:t.sha,before_shown:!!prev||!before_sha256,earlier_decision:before_sha256?earlier:null,changed_fields:df.changed_fields,fields:df.fields};}
     // the card holds the whole argument text the owner signs; a text too long to review in full gets no card at all
-    const content=callContent(args);
+    const summary_3s=buildThreeSecondSummary({op_kind:resolvedOpKind,server,tool:name,args:effectiveArgs,risk:argEval?.risk??'normal',review:Boolean(review)});
+    const content=callContent(effectiveArgs);
     if(content.length>REVIEW_MAX)return no('MCP_ARGS_TOO_LARGE_FOR_REVIEW','the arguments are '+content.length+' characters; at most '+REVIEW_MAX+' can be shown to the owner in full, so no card is issued (nothing was sent)');
-    if(!card){const now=Date.now();const policyMeta=argEval?{rule_id:argEval.rule_id,reason:argEval.reason,action:argEval.action,risk:argEval.risk,...(grantFallback?{grant_fallback:grantFallback}:{})}:null;
+    if(!card){
+      const now=clockNow();
+      const ah=checkAfterHoursLock(cfg.approval_ux?.after_hours,{risk:argEval?.risk??'normal',op_kind:resolvedOpKind},now);
+      if(ah.locked){
+        audit(P,{event:'refused',server,tool:name,tier:'DENY',code:ah.code,after_hours_action:ah.action,local_hour:ah.local_hour,args_sha256});
+        hlog({decision:'DENY',rule_id:'_after_hours',reason:ah.reason,risk:argEval?.risk??'normal',outcome:'REFUSED'});
+        return {result:refuse(ah.code,ah.reason+' (nothing was sent)',{after_hours:true,after_hours_action:ah.action,local_hour:ah.local_hour,summary_3s})};
+      }
+      const cd=cooldownTracker.checkAndRecord({principal:'mcp-session:'+run.run_id,agent:run.client??'unknown',scope:server+'/'+name,target:summary_3s.target},now);
+      if(cd.blocked){
+        audit(P,{event:'refused',server,tool:name,tier:'DENY',code:cd.code,retry_after_s:cd.retry_after_s,args_sha256});
+        hlog({decision:'DENY',rule_id:'_cooldown',reason:cd.reason,risk:argEval?.risk??'normal',outcome:'REFUSED'});
+        return {result:refuse(cd.code,cd.reason+' (nothing was sent)',{cooldown:true,retry_after_s:cd.retry_after_s,summary_3s})};
+      }
+      const policyMeta=argEval?{rule_id:argEval.rule_id,reason:argEval.reason,action:argEval.action,risk:argEval.risk,...(grantFallback?{grant_fallback:grantFallback}:{})}:null;
       card={format:CARD_FORMAT,card_id:randomBytes(16).toString('hex'),nonce:randomBytes(16).toString('hex'),...b,
-        issued_at:new Date(now).toISOString(),expires_at:new Date(now+cfg.card_ttl_s*1000).toISOString(),preview:content,...(policyMeta?{policy:policyMeta,risk:argEval.risk}:{}),...(review?{review}:{})};
+        issued_at:new Date(now).toISOString(),expires_at:new Date(now+cfg.card_ttl_s*1000).toISOString(),preview:content,summary_3s,...(ah.locked&&ah.action==='escalate_multi_party'?{multi_party_required:true}:{}),...(policyMeta?{policy:policyMeta,risk:argEval.risk}:{}),...(review?{review}:{})};
       delete card.level;
       // rc10.2 (L-26): the card is written under a temporary name first (a name no reader of the cards directory accepts), then renamed
       // to its final name, and only then is the memory ledger's "card" row appended (with the card_id, so readers can match it). A card
@@ -240,7 +364,7 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
       audit(P,{event:'card',server,tool:name,tier:level,args_sha256,card_id:card.card_id,...(argEval?{rule_id:argEval.rule_id,risk:argEval.risk}:{}),...(grantFallback?{grant_fallback:grantFallback}:{}),...(review?{review:true,changed_fields:review.changed_fields}:{})});
       hlog({decision:'APPROVE_PENDING',rule_id:argEval?.rule_id??null,reason:argEval?.reason??'owner approval required',risk:argEval?.risk??'normal',...(grantFallback?{grant_fallback:grantFallback}:{}),card_id:card.card_id,outcome:'PENDING_APPROVAL'});}
     const why=review?'this tool\'s definition is not the one the owner decided (changed: '+(review.changed_fields.join(', ')||'none')+'); the owner reviews the change and this call first':'the owner must approve this call first';
-    return {result:refuse('MCP_APPROVAL_REQUIRED',why+' (card '+card.card_id+'; the owner runs: guard mcp show --dir '+dir+' --card '+card.card_id+', then guard mcp approve or guard mcp deny with the same --card). Nothing was sent. Ask again with the same arguments after approval.',{card_id:card.card_id,args_sha256,tool_def_sha256:t.sha,expires_at:card.expires_at,...(review?{review:true,changed_fields:review.changed_fields}:{})})};};
+    return {result:refuse('MCP_APPROVAL_REQUIRED',why+' (card '+card.card_id+'; the owner runs: guard mcp show --dir '+dir+' --card '+card.card_id+', then guard mcp approve or guard mcp deny with the same --card). Nothing was sent. Ask again with the same arguments after approval.',{card_id:card.card_id,args_sha256,tool_def_sha256:t.sha,expires_at:card.expires_at,summary_3s:card.summary_3s??summary_3s,...(review?{review:true,changed_fields:review.changed_fields}:{})})};};
   const write=(m)=>{try{output.write(JSON.stringify(m)+'\n');}catch{}};
   const handle=async(m)=>{if(!m||typeof m!=='object'||m.jsonrpc!=='2.0'){write({jsonrpc:'2.0',id:null,error:{code:-32600,message:'Invalid Request'}});return;}
     if(m.id===undefined)return;   // notifications (initialized, cancelled): nothing to answer
@@ -251,7 +375,10 @@ export async function serveGate({dir,server,input=process.stdin,output=process.s
         ok({protocolVersion:v,capabilities:{tools:{listChanged:false}},serverInfo:info,instructions:'Tools of the upstream "'+server+'" through the owner\'s gate: some calls need the owner\'s approval card.'});return;}
       case 'server/discover':ok({supportedVersions:[...PROTOCOLS],capabilities:{tools:{listChanged:false}},serverInfo:info});return;
       case 'ping':ok({});return;
-      case 'tools/list':reloadPin();try{await refresh();}catch{err(-32010,'MCP_UPSTREAM_UNAVAILABLE: the upstream did not answer');return;}ok({tools:visible()});return;
+      case 'tools/list':{reloadPin();try{await refresh();}catch{err(-32010,'MCP_UPSTREAM_UNAVAILABLE: the upstream did not answer');return;}
+        integrityObserve();const driftedNow=new Set();
+        for(const [q,rec] of integrityGuard.quarantined){if(rec&&rec.expected_hash&&rec.expected_hash===rec.observed_hash)continue;driftedNow.add(q);}
+        ok({tools:visible().filter((d)=>!driftedNow.has(d.name))});return;}
       case 'tools/call':{const r=await onCall(m.params);if(r.error)err(r.error.code,r.error.message);else ok(r.result);return;}
       default:err(-32601,'Method not found');}};
   // start: connect and compare with the pin now, so drift is found (and logged) before the first request

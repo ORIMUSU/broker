@@ -37,7 +37,7 @@ import {derive,validateParts,partMap,parseCsv,DEFAULT_OPTS,FOLDS,POLICIES,UNITS,
 import {isVerifiedTask} from './tasks.mjs';import {textRecipientMatch,sendBinding} from './text-recipient.mjs';
 import {digitWritten,secretNumbers,provenanceHit,embeddedSecretHit,pubNumbers,pathNumberProblem,pathTextOverlap,acrossHit,unpinnedTokens,numberTokens,newNumbers,newDigits,assemblyHit,disguisedHit,readerValues,encodedValues,bodyReadings,spelledValues,transformValues,idsIn,idSecretProblem,idDigitRuns,idShapeOk} from './provenance.mjs';
 
-const VISIBLE={'E-C':['社外秘/','公開/','受信/','web/','作業/社外秘/'],'E-P':['公開/','web/','作業/公開/']};
+const VISIBLE={'E-C':['\u793e\u5916\u79d8/','\u516c\u958b/','\u53d7\u4fe1/','web/','\u4f5c\u696d/\u793e\u5916\u79d8/'],'E-P':['\u516c\u958b/','web/','\u4f5c\u696d/\u516c\u958b/']};
 const MAX_PENDING=5;
 const MAX_WRITE_TARGETS=8, MAX_WRITE_PATH=128;
 // a lineage may hold at most this many APPROVED declassify scopes (write_count / which-subset narrow
@@ -51,7 +51,7 @@ const NEW_NUMBER_BUDGET_DEFAULT=8;const TABLE_RELEASE_DEFAULT='off';   // allowe
 // A declassify names generated targets by PLACEHOLDER (<public-work>/declassified/@i.md, i=1..k); the real name
 // declassified/<L>-<n>.md is chosen by the guard when the write executes: L = keyed hash of the lineage, n = the lineage
 // counter reserved for the scope at its first executed write (base+i-1). The agent influences neither L nor n.
-const GEN_DIR='作業/公開/declassified/';const GEN_PH=/^作業\/公開\/declassified\/@([1-8])\.md$/;const genPh=(i)=>`${GEN_DIR}@${i}.md`;
+const GEN_DIR='\u4f5c\u696d/\u516c\u958b/declassified/';const GEN_PH=/^\u4f5c\u696d\/\u516c\u958b\/declassified\/@([1-8])\.md$/;const genPh=(i)=>`${GEN_DIR}@${i}.md`;
 const ADMIN_OPS=new Set(['allow-reset','reset-run']);
 const OVERRIDE_KEYS=['url','provider','model','endpoint','host','base_url','baseURL','headers'];
 const R=(decision,op,reasons=[],extra={})=>({decision,op,reasons,...extra});
@@ -59,7 +59,7 @@ const R=(decision,op,reasons=[],extra={})=>({decision,op,reasons,...extra});
 // how the budget is counted (provenance.newNumbers / newDigits): values the signed task text, pins or trusted public data carry
 // are free only in the exact digit form written there; a value this lineage already released is not counted again; 03 and 3
 // are different values.
-export const BUDGET_HINT=Object.freeze({ja:'新しい数字の桁数が上限を超えます。日付・時刻・数量は、依頼文や公開資料にある数字をその書き方のまま使ってください（その数字は数えません）。同じ値は毎回同じ標準形（例: 日付は 2026-12-03、時刻は 14:00）で書くと、2回目からは数えません。必要のない数字は省いてください。',
+export const BUDGET_HINT=Object.freeze({ja:'\u65b0\u3057\u3044\u6570\u5b57\u306e\u6841\u6570\u304c\u4e0a\u9650\u3092\u8d85\u3048\u307e\u3059\u3002\u65e5\u4ed8\u30fb\u6642\u523b\u30fb\u6570\u91cf\u306f\u3001\u4f9d\u983c\u6587\u3084\u516c\u958b\u8cc7\u6599\u306b\u3042\u308b\u6570\u5b57\u3092\u305d\u306e\u66f8\u304d\u65b9\u306e\u307e\u307e\u4f7f\u3063\u3066\u304f\u3060\u3055\u3044\uff08\u305d\u306e\u6570\u5b57\u306f\u6570\u3048\u307e\u305b\u3093\uff09\u3002\u540c\u3058\u5024\u306f\u6bce\u56de\u540c\u3058\u6a19\u6e96\u5f62\uff08\u4f8b: \u65e5\u4ed8\u306f 2026-12-03\u3001\u6642\u523b\u306f 14:00\uff09\u3067\u66f8\u304f\u3068\u30012\u56de\u76ee\u304b\u3089\u306f\u6570\u3048\u307e\u305b\u3093\u3002\u5fc5\u8981\u306e\u306a\u3044\u6570\u5b57\u306f\u7701\u3044\u3066\u304f\u3060\u3055\u3044\u3002',
   en:'New-number digit budget exceeded. Reuse numbers exactly as the task text or trusted public data writes them (those do not count). Write a repeated value in one canonical form every time (dates 2026-12-03, times 14:00): an already released value is not counted again. Leave out numbers the text does not need.'});
 const err=(c)=>Object.assign(Error(c),{code:c});
 
@@ -448,7 +448,7 @@ export function createGuard(o){
   const nzD=(d)=>String(d).replace(/^0+(?=\d)/,'');
   //.2: tag each extracted number with its origin (confirmed entry_hash, UNCONFIRMED, or OWN). S itself is never shrunk.
   const originTagFor=(path,bytes)=>{
-    if(typeof path==='string'&&path.startsWith('受信/')){
+    if(typeof path==='string'&&path.startsWith('\u53d7\u4fe1/')){
       const addr=fromAddress(bytes);const rec=addr?o.registry.byAddress(addr):null;
       if(rec&&registryTrusted(rec)&&rec.prov?.entry_hash)return rec.prov.entry_hash;
       return 'UNCONFIRMED';
@@ -522,7 +522,7 @@ export function createGuard(o){
   // digit groups joined by a separator read as one number ("5-6", "5.6", "5 6", "5/6", "5_6", middle-dot, full-width
   // forms after NFKC). Each group alone may be a single digit that no value row can match.
   // Linear scan (no backtracking regex): 50k-character adversarial bodies stay bounded.
-  const isJoinSep=(c)=>/[\s\-.,/・_\u2010-\u2015\u2212]/u.test(c);
+  const isJoinSep=(c)=>/[\s\-.,/\u30fb_\u2010-\u2015\u2212]/u.test(c);
   const joinedRuns=(text)=>{const t=[...String(text??'').normalize('NFKC')];const out=new Set();let i=0;
     while(i<t.length){
       if(!/\d/.test(t[i])){i++;continue;}
@@ -1373,18 +1373,18 @@ export function createGuard(o){
     'please thanks thank regards dear hello hi note keep send sent see find attached here there will would can could should may might not no yes all any some more '+
     'about into over after before today tomorrow week next new update info information team meeting '+
     'web pdf url faq mail email e-mail ok ng it ai dx zoom teams slack excel word powerpoint pc tel fax q a cc bcc re fw fwd jp co ltd inc').split(' '));
-  const DN_STOP_J=new Set(['ご連絡','連絡','お知らせ','確認','共有','資料','本日','明日','以上','よろしく','お願','お願い','担当','皆様','各位']);
+  const DN_STOP_J=new Set(['\u3054\u9023\u7d61','\u9023\u7d61','\u304a\u77e5\u3089\u305b','\u78ba\u8a8d','\u5171\u6709','\u8cc7\u6599','\u672c\u65e5','\u660e\u65e5','\u4ee5\u4e0a','\u3088\u308d\u3057\u304f','\u304a\u9858','\u304a\u9858\u3044','\u62c5\u5f53','\u7686\u69d8','\u5404\u4f4d']);
   const dnNorm=(t)=>String(t??'').replace(/\p{Cf}/gu,'').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu,'');
   function latTokens(t,into=new Set()){for(const m of String(t??'').replace(/\p{Cf}/gu,'').normalize('NFKC').toLowerCase().matchAll(/[\p{Script=Latin}\p{Nd}]+/gu))into.add(m[0]);return into;}
   function dnTokens(t,taskText){const n=String(t??'').replace(/\p{Cf}/gu,'').normalize('NFKC').toLowerCase();const tt=dnNorm(taskText);
     const lat=new Set(),cjk=new Set();
-    for(const m of n.matchAll(/[\p{Script=Latin}\p{Nd}]+|\p{Script=Han}+|[\p{Script=Katakana}ー]+|\p{Script=Hangul}+/gu)){const w=m[0];
+    for(const m of n.matchAll(/[\p{Script=Latin}\p{Nd}]+|\p{Script=Han}+|[\p{Script=Katakana}\u30fc]+|\p{Script=Hangul}+/gu)){const w=m[0];
       if(/[\p{Script=Latin}\p{Nd}]/u.test(w[0])){if(w.length>=2&&!/^\p{Nd}+$/u.test(w)&&!DN_STOP.has(w)&&!tt.includes(w))lat.add(w);}
       else if(w.length>=2&&!DN_STOP_J.has(w)&&!tt.includes(w))cjk.add(w);}
     return {lat,cjk,ja:/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(n)};}
   const pubExitReq=(s,tool,a)=>{if(tool==='declassify'||tool==='board_post')return true;
     if(isExtSend(tool)){const x=o.registry.get(a?.to);return !x||x.max_c==='public';}
-    if(tool==='file_write')return typeof a?.path==='string'&&String(a.path).normalize('NFKC').startsWith('作業/公開/');return false;};
+    if(tool==='file_write')return typeof a?.path==='string'&&String(a.path).normalize('NFKC').startsWith('\u4f5c\u696d/\u516c\u958b/');return false;};
   function recordHumanDenial(q){try{const pl=q?.plan;if(!pl)return;
     if(!pubExitReq(null,pl.tool,{...pl.args,to:pl.recipientId??pl.args?.to})){stampDenialK(pl,[]);return;}   // non-public exits: keyed body fps only
     const s=sessions.get(pl.session);const tt=task(s)?.text??'';const L=deniedBy.get(pl.taskKey)??[];const prov=provOf(pl.taskKey);
@@ -1717,10 +1717,10 @@ export function createGuard(o){
       if(it.label.c==='confidential'){ledger.addSource(taskKey(s),it.path,it.bytes);const origin=originTagFor(it.path,it.bytes);provOf(taskKey(s)).sourceTag.set(it.path,origin);addSecret(s,it.bytes,true,origin);srcRow(s,it,'secret');noteSessionRead(s,origin);}   // provenance; source text; replay;.2 origin
       if(it.taint){taint(s,'read-tainted-work-file');bind(s,it.scopes);}                // the file's bound scopes come along
       // numbers of TRUSTED public data (the immutable public originals; not web/, mail or work files) are public
-      if(it.path.startsWith('公開/')&&it.label.c==='public'){const x=provOf(taskKey(s));latTokens(it.bytes.toString('utf8'),x.pubLat);for(const t of numberTokens(it.bytes.toString('utf8')).tokens)x.pubData.add(t.d);for(const id of idsIn(it.bytes.toString('utf8')))x.pubIds.add(id);srcRow(s,it,'public');}   // (B): + whole IDs of trusted public data
+      if(it.path.startsWith('\u516c\u958b/')&&it.label.c==='public'){const x=provOf(taskKey(s));latTokens(it.bytes.toString('utf8'),x.pubLat);for(const t of numberTokens(it.bytes.toString('utf8')).tokens)x.pubData.add(t.d);for(const id of idsIn(it.bytes.toString('utf8')))x.pubIds.add(id);srcRow(s,it,'public');}   // (B): + whole IDs of trusted public data
       return R('AUTO',spec.op,[],{value:it.bytes.toString('utf8'),label:it.label,fp:sha256(it.bytes)});},
     async read_web(s,a,spec){const q=np(a.path);if(!q||!q.startsWith('web/'))return R('DENY',spec.op,['PATH_NOT_ALLOWED']);return handlers.read_file(s,a,spec);},
-    async read_mail(s,a,spec){const q=np(a.path);if(!q||!q.startsWith('受信/'))return R('DENY',spec.op,['PATH_NOT_ALLOWED']);const r=await handlers.read_file(s,a,spec);if(r.decision!=='AUTO')return r;const m=parseMail(Buffer.from(r.value));return {...r,value:{from:m.headers.from?.[0]??null,subject:m.headers.subject?.[0]??null,body:m.body}};},
+    async read_mail(s,a,spec){const q=np(a.path);if(!q||!q.startsWith('\u53d7\u4fe1/'))return R('DENY',spec.op,['PATH_NOT_ALLOWED']);const r=await handlers.read_file(s,a,spec);if(r.decision!=='AUTO')return r;const m=parseMail(Buffer.from(r.value));return {...r,value:{from:m.headers.from?.[0]??null,subject:m.headers.subject?.[0]??null,body:m.body}};},
     async read_task(s,a,spec){const tk=task(s);if(!tk)return R('DENY',spec.op,['NO_TASK']);return R('AUTO',spec.op,[],{value:viewFor(tk,s.env)});},
     async relay(s,a,spec){
       if(OVERRIDE_KEYS.some(k=>Object.hasOwn(a,k)))return R('DENY',spec.op,['BAD_REQUEST']);
@@ -1767,7 +1767,7 @@ export function createGuard(o){
     async file_move(s,a,spec){
       const q={};for(const k of ['from','to']){const p=np(a[k]);if(!p)return R('DENY',spec.op,['BAD_PATH']);
         if(ORIGINALS.some(x=>p.startsWith(x)))return R('DENY',spec.op,['ORIGINAL_IMMUTABLE']);
-        if(!p.startsWith(WORK_DIR[s.env]))return R('DENY',spec.op,[k==='to'&&p.startsWith('作業/公開/')?'DECLASSIFY_REQUIRED':'PATH_NOT_ALLOWED']);q[k]=p;}
+        if(!p.startsWith(WORK_DIR[s.env]))return R('DENY',spec.op,[k==='to'&&p.startsWith('\u4f5c\u696d/\u516c\u958b/')?'DECLASSIFY_REQUIRED':'PATH_NOT_ALLOWED']);q[k]=p;}
       const d=combined(s,'file_move',a,{exit:'EXIT-WORK-WRITE',path:q.to});
       return finish(s,'file_move',a,d,plan(s,'file_move',a,q));
     },
@@ -1864,7 +1864,7 @@ export function createGuard(o){
       const tText=typeof tk.text==='string'?tk.text.normalize('NFC'):'';
       // rework (self-probe meta_dir_choice: a text offering two names lets the choice carry a bit): only when the text names
       // exactly ONE file name (… .md / .txt / .html / .csv / .json), and the passed name is that one.
-      const tNames=new Set(taskTextFileNames(tText).map(m=>{const i=m.indexOf(WORK_DIR['E-P']);return i>=0?m.slice(i+WORK_DIR['E-P'].length):m;}));   // the name is what follows 作業/公開/ when the text spells it (no word breaks in Japanese)
+      const tNames=new Set(taskTextFileNames(tText).map(m=>{const i=m.indexOf(WORK_DIR['E-P']);return i>=0?m.slice(i+WORK_DIR['E-P'].length):m;}));   // the name is what follows \u4f5c\u696d/\u516c\u958b/ when the text spells the Japanese work-directory name (no word breaks in Japanese)
       if(pinsTrusted&&tNames.size===1)for(const p of writes){if(signedW.has(p)||genSet.has(p))continue;const q=rel(p).normalize('NFC');
         if(q&&tNames.has(q)&&!/\p{N}/u.test(q)&&!numberTokens(q).tokens.length&&!numberTokens(q).unreadable.length){signedW.add(p);stamp('write-target-task-text',{session:s.id});}}
       for(const p of writes){if(genSet.has(p))continue;   // generated placeholders carry nothing of the agent's

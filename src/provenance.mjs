@@ -14,10 +14,10 @@
 // A \p{Nl}/\p{No} character whose value cannot be read is refused outright (UNREADABLE_SYMBOL): no provenance, no pass.
 import {KANJI_NUMERALS,KANJI_WORDS} from './declass-screen.mjs';
 export const PROV_V='immune-number-provenance-v1';
-const KD={'〇':0,'零':0,'一':1,'壱':1,'壹':1,'二':2,'弐':2,'貳':2,'三':3,'参':3,'參':3,'四':4,'肆':4,'五':5,'伍':5,'六':6,'陸':6,'七':7,'漆':7,'八':8,'捌':8,'九':9,'玖':9};
-const KSMALL={'十':10n,'拾':10n,'百':100n,'佰':100n,'陌':100n,'千':1000n,'阡':1000n,'仟':1000n};
-const KBIG={'万':10n**4n,'萬':10n**4n,'億':10n**8n,'兆':10n**12n};
-const KPRE={'廿':20n,'卅':30n};
+const KD={'\u3007':0,'\u96f6':0,'\u4e00':1,'\u58f1':1,'\u58f9':1,'\u4e8c':2,'\u5f10':2,'\u8cb3':2,'\u4e09':3,'\u53c2':3,'\u53c3':3,'\u56db':4,'\u8086':4,'\u4e94':5,'\u4f0d':5,'\u516d':6,'\u9678':6,'\u4e03':7,'\u6f06':7,'\u516b':8,'\u634c':8,'\u4e5d':9,'\u7396':9};
+const KSMALL={'\u5341':10n,'\u62fe':10n,'\u767e':100n,'\u4f70':100n,'\u964c':100n,'\u5343':1000n,'\u9621':1000n,'\u4edf':1000n};
+const KBIG={'\u4e07':10n**4n,'\u842c':10n**4n,'\u5104':10n**8n,'\u5146':10n**12n};
+const KPRE={'\u5eff':20n,'\u5345':30n};
 const ndCache=new Map();
 /** decimal value of one \p{Nd} code point: Nd blocks are runs of 10 starting at a zero */
 export function ndValue(ch){const cp=ch.codePointAt(0);if(cp>=48&&cp<=57)return cp-48;if(ndCache.has(cp))return ndCache.get(cp);
@@ -52,24 +52,24 @@ export function wordsValue(run){const w=run.toLowerCase().split(/[\s\-]+/).filte
 // digit. Katakana: a chunk (between separators) is read only when the WHOLE chunk parses as readings; hiragana only when every
 // reading is its own chunk (separators between them), since hiragana prose contains common single-syllable particles. Consecutive read chunks form one
 // number; a number needs >= 2 digits. Positional kana is handled separately.
-const KANA_D={'ゼロ':0,'レイ':0,'マル':0,'イチ':1,'ニ':2,'サン':3,'ヨン':4,'シ':4,'ゴ':5,'ロク':6,'ナナ':7,'シチ':7,'ハチ':8,'キュウ':9,'キュー':9,'ク':9};
-const HIRA_D=Object.fromEntries(Object.entries(KANA_D).filter(([k])=>k!=='キュー').map(([k,v])=>[[...k].map(c=>String.fromCharCode(c.charCodeAt(0)-0x60)).join(''),v]));
+const KANA_D={'\u30bc\u30ed':0,'\u30ec\u30a4':0,'\u30de\u30eb':0,'\u30a4\u30c1':1,'\u30cb':2,'\u30b5\u30f3':3,'\u30e8\u30f3':4,'\u30b7':4,'\u30b4':5,'\u30ed\u30af':6,'\u30ca\u30ca':7,'\u30b7\u30c1':7,'\u30cf\u30c1':8,'\u30ad\u30e5\u30a6':9,'\u30ad\u30e5\u30fc':9,'\u30af':9};
+const HIRA_D=Object.fromEntries(Object.entries(KANA_D).filter(([k])=>k!=='\u30ad\u30e5\u30fc').map(([k,v])=>[[...k].map(c=>String.fromCharCode(c.charCodeAt(0)-0x60)).join(''),v]));
 const KANA_KEYS=Object.keys(KANA_D).sort((a,b)=>b.length-a.length);
 function kanaChunk(c){if(c in HIRA_D)return String(HIRA_D[c]);if(!/^[\u30A1-\u30FA\u30FC]+$/u.test(c))return null;
   const go=(i)=>{if(i===c.length)return '';for(const k of KANA_KEYS)if(c.startsWith(k,i)){const r=go(i+k.length);if(r!==null)return KANA_D[k]+r;}return null;};return go(0);}
-const KANA_RUN=/[\u3041-\u3096\u30A1-\u30FA\u30FC]+(?:[\s\u3000・･,，、\-‐－]+[\u3041-\u3096\u30A1-\u30FA\u30FC]+)*/gu;
+const KANA_RUN=/[\u3041-\u3096\u30A1-\u30FA\u30FC]+(?:[\s\u3000\u30fb\uff65,\uff0c\u3001\-‐\uff0d]+[\u3041-\u3096\u30A1-\u30FA\u30FC]+)*/gu;
 const RV={I:1,V:5,X:10,L:50,C:100,D:500,M:1000};
 export function romanValue(s){const u=s.toUpperCase();let v=0;for(let i=0;i<u.length;i++){const a=RV[u[i]],b=RV[u[i+1]]??0;if(!a)return null;v+=a<b?-a:a;}
   if(v<=0)return null;return toRoman(v)===u?String(v):null;}
 function toRoman(n){const m=[[1000,'M'],[900,'CM'],[500,'D'],[400,'CD'],[100,'C'],[90,'XC'],[50,'L'],[40,'XL'],[10,'X'],[9,'IX'],[5,'V'],[4,'IV'],[1,'I']];let o='';for(const [k,s] of m)while(n>=k){o+=s;n-=k;}return o;}
-const MULT_AFTER_PIN=/^[ \u3000]?(?:百万|千万|[十百千万億兆])/u;
+const MULT_AFTER_PIN=/^[ \u3000]?(?:\u767e\u4e07|\u5343\u4e07|[\u5341\u767e\u5343\u4e07\u5104\u5146])/u;
 const RUN=new RegExp(`[\\p{Nd}${KANJI_NUMERALS}]+`,'gu');
 /** every number in `text` -> {tokens:[{d,form,at,pinned}] (text order), unreadable:[at]} */
 export function numberTokens(text,pinned=[]){
   const pins=new Set(pinned.map(n=>String(n).normalize('NFKC')));const raw=String(text);const n=raw.normalize('NFKC');
   const toks=[],unreadable=[];const mask=new Uint8Array(n.length+1);
   // Unicode Nl/No: Roman numerals are read (below, from their NFKC letters); any other symbol without a digit is unreadable
-  for(const m of raw.matchAll(/[\p{Nl}\p{No}]/gu)){const f=m[0].normalize('NFKC');if(/\p{Nd}/u.test(f))continue;if(/^[ivxlcdm]+$/i.test(f))continue;if(m[0] in KD)continue;unreadable.push(m.index);}   // 〇 is Nl: read as a kanji digit
+  for(const m of raw.matchAll(/[\p{Nl}\p{No}]/gu)){const f=m[0].normalize('NFKC');if(/\p{Nd}/u.test(f))continue;if(/^[ivxlcdm]+$/i.test(f))continue;if(m[0] in KD)continue;unreadable.push(m.index);}   // \u3007 is Nl: read as a kanji digit
   // pinned tokens + one multiplier right after
   for(const m of n.matchAll(/\p{Nd}+(?:[.,]\p{Nd}+)*/gu)){const tok=m[0];
     if(!(pins.has(tok)||pins.has(tok.replace(/,/g,''))||tok.match(/\p{Nd}+/gu).every(r=>pins.has(r))))continue;
@@ -83,7 +83,7 @@ export function numberTokens(text,pinned=[]){
     let i=m.index,endI=-1;for(const c of m[0]){if(mask[i]){flush();}else{if(start<0)start=i;cur.push(c);endI=i+c.length;}i+=c.length;}flush();}
   for(const m of n.matchAll(WORD_RUN))toks.push({d:wordsValue(m[0]),form:'NUMBER_WORD',at:m.index,len:m[0].length,pinned:false});
   for(const m of n.matchAll(KANA_RUN)){let at=m.index,d='',st=-1,en=-1;const flush=()=>{if(d.length>=2)toks.push({d,form:'KANA_READING',at:st,len:en-st,pinned:false});d='';st=-1;};
-    for(const part of m[0].split(/([\s\u3000・･,，、\-‐－]+)/u)){if(part&&!/^[\s\u3000・･,，、\-‐－]+$/u.test(part)){const v=kanaChunk(part);if(v===null)flush();else{if(st<0)st=at;d+=v;en=at+part.length;}}at+=part.length;}flush();}
+    for(const part of m[0].split(/([\s\u3000\u30fb\uff65,\uff0c\u3001\-‐\uff0d]+)/u)){if(part&&!/^[\s\u3000\u30fb\uff65,\uff0c\u3001\-‐\uff0d]+$/u.test(part)){const v=kanaChunk(part);if(v===null)flush();else{if(st<0)st=at;d+=v;en=at+part.length;}}at+=part.length;}flush();}
   const romanRaw=new Set();
   for(const m of raw.matchAll(/[\u2160-\u2188]+/gu)){const v=romanValue(m[0].normalize('NFKC'));if(v)toks.push({d:v,form:'ROMAN',at:m.index,len:m[0].length,raw:true,pinned:false});else unreadable.push(m.index);romanRaw.add(m.index);}
   for(const m of raw.matchAll(/(?<![A-Za-z])[IVXLCDMivxlcdm]{2,}(?![A-Za-z])/g)){if(m[0].length<3&&m[0]!==m[0].toUpperCase())continue;   // 11/24 red-team: case-folded (mmcdxlii); 2-letter lower / mixed runs skipped (mm, cm, ml, xl as units / sizes)
@@ -131,7 +131,7 @@ export function secretNumbers(text){
   // numbers for the glued-number check). Month / day tokens stay secret. Measured values,
   // sums and pair sums are unchanged.
   if(rows.length>=3&&rows.every(r=>r.length===rows[0].length)&&rows[0].length>=2&&rows.length<=1000){
-    const CAL=/^\s*(?:\d{4}(?:[-/.]\d{1,2}){1,2}|\d{4}\s*[Qq][1-4]|\d{4}年\d{1,2}月(?:\d{1,2}日)?)\s*$/u;const body=rows.slice(1);const C=rows[0].length;
+    const CAL=/^\s*(?:\d{4}(?:[-/.]\d{1,2}){1,2}|\d{4}\s*[Qq][1-4]|\d{4}\u5e74\d{1,2}\u6708(?:\d{1,2}\u65e5)?)\s*$/u;const body=rows.slice(1);const C=rows[0].length;
     const calCols=[...Array(C).keys()].filter(c=>body.every(r=>CAL.test(r[c])));
     if(calCols.length){const cal=new Set(),other=new Set();
       rows.forEach((r,i)=>r.forEach((cell,c)=>{for(const t of numberTokens(cell).tokens)((i>0&&calCols.includes(c))?cal:other).add(t.d);}));
@@ -219,7 +219,7 @@ export function pathNumberProblem(path,{pinned=[],pub}){
   for(const k of r.tokens){if(k.pinned)continue;if(!pubSet.has(k.d)&&!pubSet.has(nz(k.d)))return 'PATH_NUMBER';}
   return null;
 }
-const fold=(x)=>String(x).normalize('NFKC').toLowerCase().replace(/[\s\-_./\\?&=#:;,，、。・|+~()[\]{}<>'"`]+/gu,'');
+const fold=(x)=>String(x).normalize('NFKC').toLowerCase().replace(/[\s\-_./\\?&=#:;,\uff0c\u3001\u3002\u30fb|+~()[\]{}<>'"`]+/gu,'');
 export const PATH_GRAM=4;
 /** target names: a run of >=PATH_GRAM characters (NFKC, lower-case, separators dropped) that occurs in a confidential
  *  source is refused (the ledger's 8-gram misses short pieces such as a customer or product name part). Digit-only runs are
@@ -297,7 +297,7 @@ export const readerValues=(text)=>{const raw=String(text??'').normalize('NFKC');
   const n=String(text??'').replace(/\p{Cf}/gu,'').replace(/[\u00a0\u2009\u202f\u066c]/g,"'").normalize('NFKC').replace(/\p{Nd}/gu,c=>String(ndValue(c)));const out=[];   // digits of any script
   for(const m of n.matchAll(/(?<![\d.,'’])\d{1,3}(?:[,'’.]\d{3})+(?!\d)/g))out.push(m[0].replace(/\D/g,''));
   if(/\p{Cf}/u.test(raw))for(const m of n.matchAll(/\d{2,}/g))out.push(m[0]);
-  for(const m of n.matchAll(/(?<!\d)(\d+(?:\.\d+)?)万((?:\d{1,3}(?:[,'’]\d{3})+|\d{1,4})(?![\d千百十]))?(?![\d千百十])/g)){const v=Number(m[1])*10000+Number((m[2]??'0').replace(/\D/g,''));
+  for(const m of n.matchAll(/(?<!\d)(\d+(?:\.\d+)?)\u4e07((?:\d{1,3}(?:[,'’]\d{3})+|\d{1,4})(?![\d\u5343\u767e\u5341]))?(?![\d\u5343\u767e\u5341])/g)){const v=Number(m[1])*10000+Number((m[2]??'0').replace(/\D/g,''));
     if(Number.isSafeInteger(v)&&v>0)out.push(String(v));}
   out.push(...encodedValues(text));
   return [...new Set(out.map(x=>x.replace(/^0+(?=\d)/,'')))];};
@@ -317,11 +317,11 @@ const SP_LAT={zero:0,oh:0,one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:
   um:1,dois:2,três:3,quatro:4,oito:8,
   rei:0,maru:0,ichi:1,ni:2,san:3,yon:4,shi:4,go:5,roku:6,nana:7,shichi:7,hachi:8,kyuu:9,kyu:9,ku:9,
   ling:0,yi:1,er:2,si:4,wu:5,liu:6,qi:7,ba:8,jiu:9};
-const SP_KANA={'ゼロ':0,'レイ':0,'マル':0,'イチ':1,'ニ':2,'サン':3,'ヨン':4,'シ':4,'ゴ':5,'ロク':6,'ナナ':7,'シチ':7,'ハチ':8,'キュウ':9,'キュー':9,'ク':9,
-  'ワン':1,'ツー':2,'トゥー':2,'スリー':3,'フォー':4,'ファイブ':5,'ファイヴ':5,'シックス':6,'セブン':7,'セヴン':7,'エイト':8,'ナイン':9,
-  'ヒト':1,'フタ':2,'ミ':3,'ヨ':4,'イツ':5,'ム':6,'ヤ':8,'ココノ':9,'トオ':null};
+const SP_KANA={'\u30bc\u30ed':0,'\u30ec\u30a4':0,'\u30de\u30eb':0,'\u30a4\u30c1':1,'\u30cb':2,'\u30b5\u30f3':3,'\u30e8\u30f3':4,'\u30b7':4,'\u30b4':5,'\u30ed\u30af':6,'\u30ca\u30ca':7,'\u30b7\u30c1':7,'\u30cf\u30c1':8,'\u30ad\u30e5\u30a6':9,'\u30ad\u30e5\u30fc':9,'\u30af':9,
+  '\u30ef\u30f3':1,'\u30c4\u30fc':2,'\u30c8\u30a5\u30fc':2,'\u30b9\u30ea\u30fc':3,'\u30d5\u30a9\u30fc':4,'\u30d5\u30a1\u30a4\u30d6':5,'\u30d5\u30a1\u30a4\u30f4':5,'\u30b7\u30c3\u30af\u30b9':6,'\u30bb\u30d6\u30f3':7,'\u30bb\u30f4\u30f3':7,'\u30a8\u30a4\u30c8':8,'\u30ca\u30a4\u30f3':9,
+  '\u30d2\u30c8':1,'\u30d5\u30bf':2,'\u30df':3,'\u30e8':4,'\u30a4\u30c4':5,'\u30e0':6,'\u30e4':8,'\u30b3\u30b3\u30ce':9,'\u30c8\u30aa':null};
 const SP_SYM={'영':0,'공':0,'일':1,'이':2,'삼':3,'사':4,'오':5,'육':6,'륙':6,'칠':7,'팔':8,'구':9,
-  '零':0,'〇':0,'壹':1,'贰':2,'貳':2,'叁':3,'參':3,'肆':4,'伍':5,'陆':6,'陸':6,'柒':7,'捌':8,'玖':9,'两':2,'兩':2,...KD};
+  '\u96f6':0,'\u3007':0,'\u58f9':1,'\u8d30':2,'\u8cb3':2,'\u53c1':3,'\u53c3':3,'\u8086':4,'\u4f0d':5,'\u9646':6,'\u9678':6,'\u67d2':7,'\u634c':8,'\u7396':9,'\u4e24':2,'\u5169':2,...KD};
 const SP_MORSE={'-----':0,'.----':1,'..---':2,'...--':3,'....-':4,'.....':5,'-....':6,'--...':7,'---..':8,'----.':9};
 // b: the language(s) of each Latin digit word; a value assembled from several spelled runs must be in ONE language
 // (Ni hao … go … Eins zwei is not a number). Kana / romaji are ja, pinyin / Chinese numerals zh, kanji ja+zh, hangul ko
@@ -339,14 +339,14 @@ function segAll(c,keys,dict){const memo=new Map();const go=(i)=>{if(i===c.length
   for(const k of keys)if(c.startsWith(k,i)&&dict[k]!==null){const t=go(i+k.length);if(t){r=[dict[k],...t];break;}}memo.set(i,r);return r;};return go(0);}
 const SP_SEP=/^[\s\p{P}\p{S}]{0,3}$/u;   // up to 3 spaces / punctuation / symbols (→, ~, …) between digit words
 // kana positional -> kanji, then runValue
-const KPOS_D={'イッ':'一','イチ':'一','ニ':'二','サン':'三','ヨン':'四','ゴ':'五','ロッ':'六','ロク':'六','ナナ':'七','ハッ':'八','ハチ':'八','キュウ':'九','キュー':'九'};
-const KPOS_RE=/^(?:(イッ|ニ|サン|ヨン|ゴ|ロク|ナナ|ハッ|キュウ)?(?:セン|ゼン))?(?:(ニ|サン|ヨン|ゴ|ロッ|ナナ|ハッ|キュウ)?(?:ヒャク|ビャク|ピャク))?(?:(ニ|サン|ヨン|ゴ|ロク|ナナ|ハチ|キュウ|キュー)?(?:ジュウ|ジュッ|ジッ))?(イチ|ニ|サン|ヨン|ゴ|ロク|ナナ|ハチ|キュウ|キュー)?$/u;
-function kanaPositional(k){if(!/(セン|ゼン|ヒャク|ビャク|ピャク|ジュウ)/u.test(k))return null;const m=KPOS_RE.exec(k);if(!m)return null;
+const KPOS_D={'\u30a4\u30c3':'\u4e00','\u30a4\u30c1':'\u4e00','\u30cb':'\u4e8c','\u30b5\u30f3':'\u4e09','\u30e8\u30f3':'\u56db','\u30b4':'\u4e94','\u30ed\u30c3':'\u516d','\u30ed\u30af':'\u516d','\u30ca\u30ca':'\u4e03','\u30cf\u30c3':'\u516b','\u30cf\u30c1':'\u516b','\u30ad\u30e5\u30a6':'\u4e5d','\u30ad\u30e5\u30fc':'\u4e5d'};
+const KPOS_RE=/^(?:(\u30a4\u30c3|\u30cb|\u30b5\u30f3|\u30e8\u30f3|\u30b4|\u30ed\u30af|\u30ca\u30ca|\u30cf\u30c3|\u30ad\u30e5\u30a6)?(?:\u30bb\u30f3|\u30bc\u30f3))?(?:(\u30cb|\u30b5\u30f3|\u30e8\u30f3|\u30b4|\u30ed\u30c3|\u30ca\u30ca|\u30cf\u30c3|\u30ad\u30e5\u30a6)?(?:\u30d2\u30e3\u30af|\u30d3\u30e3\u30af|\u30d4\u30e3\u30af))?(?:(\u30cb|\u30b5\u30f3|\u30e8\u30f3|\u30b4|\u30ed\u30af|\u30ca\u30ca|\u30cf\u30c1|\u30ad\u30e5\u30a6|\u30ad\u30e5\u30fc)?(?:\u30b8\u30e5\u30a6|\u30b8\u30e5\u30c3|\u30b8\u30c3))?(\u30a4\u30c1|\u30cb|\u30b5\u30f3|\u30e8\u30f3|\u30b4|\u30ed\u30af|\u30ca\u30ca|\u30cf\u30c1|\u30ad\u30e5\u30a6|\u30ad\u30e5\u30fc)?$/u;
+function kanaPositional(k){if(!/(\u30bb\u30f3|\u30bc\u30f3|\u30d2\u30e3\u30af|\u30d3\u30e3\u30af|\u30d4\u30e3\u30af|\u30b8\u30e5\u30a6)/u.test(k))return null;const m=KPOS_RE.exec(k);if(!m)return null;
   const [_, a,b,c,d]=m;const has=(u)=>k.includes(u);let o='';
-  if(/セン|ゼン/u.test(k))o+=(a?KPOS_D[a]:'')+'千';if(/ヒャク|ビャク|ピャク/u.test(k))o+=(b?KPOS_D[b]:'')+'百';if(/ジュウ|ジュッ|ジッ/u.test(k))o+=(c?KPOS_D[c]:'')+'十';if(d)o+=KPOS_D[d];
+  if(/\u30bb\u30f3|\u30bc\u30f3/u.test(k))o+=(a?KPOS_D[a]:'')+'\u5343';if(/\u30d2\u30e3\u30af|\u30d3\u30e3\u30af|\u30d4\u30e3\u30af/u.test(k))o+=(b?KPOS_D[b]:'')+'\u767e';if(/\u30b8\u30e5\u30a6|\u30b8\u30e5\u30c3|\u30b8\u30c3/u.test(k))o+=(c?KPOS_D[c]:'')+'\u5341';if(d)o+=KPOS_D[d];
   return runValue([...o]);}
-const CN_POS=/[零〇壹贰貳叁參肆伍陆陸柒捌玖两兩一二三四五六七八九壱弐参]?[仟阡千][零〇壹贰貳叁參肆伍陆陸柒捌玖两兩一二三四五六七八九壱弐参佰陌百拾十]*/gu;
-const CN_MAP={'贰':'二','叁':'三','陆':'六','柒':'七','两':'二','兩':'二','零':'','〇':''};
+const CN_POS=/[\u96f6\u3007\u58f9\u8d30\u8cb3\u53c1\u53c3\u8086\u4f0d\u9646\u9678\u67d2\u634c\u7396\u4e24\u5169\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u58f1\u5f10\u53c2]?[\u4edf\u9621\u5343][\u96f6\u3007\u58f9\u8d30\u8cb3\u53c1\u53c3\u8086\u4f0d\u9646\u9678\u67d2\u634c\u7396\u4e24\u5169\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u58f1\u5f10\u53c2\u4f70\u964c\u767e\u62fe\u5341]*/gu;
+const CN_MAP={'\u8d30':'\u4e8c','\u53c1':'\u4e09','\u9646':'\u516d','\u67d2':'\u4e03','\u4e24':'\u4e8c','\u5169':'\u4e8c','\u96f6':'','\u3007':''};
 const POS_W={zéro:0,un:1,une:1,deux:2,trois:3,quatre:4,cinq:5,six:6,sept:7,huit:8,neuf:9,dix:10,onze:11,douze:12,treize:13,quatorze:14,quinze:15,seize:16,
   vingt:20,vingts:20,trente:30,quarante:40,cinquante:50,soixante:60,quatrevingt:80,cent:'C',cents:'C',mille:'M',mil:'M',
   eins:1,ein:1,eine:1,zwei:2,drei:3,vier:4,fünf:5,sechs:6,sieben:7,acht:8,neun:9,zehn:10,elf:11,zwölf:12,dreizehn:13,vierzehn:14,fünfzehn:15,sechzehn:16,siebzehn:17,achtzehn:18,neunzehn:19,
@@ -377,7 +377,7 @@ function spelledRead(text){const raw=String(text??'').replace(/\p{Cf}/gu,'');let
   for(const w of KANJI_WORDS)n=n.split(w).join('X'.repeat(w.length));   // everyday CJK compound words containing a numeral character are treated as words, as in numberTokens
   const out=new Set();const runs=[],runL=[];
   // 1) digit-word stream: split into chunks (letter runs, kana runs, single symbols, digits, Morse groups) and separators
-  const parts=[...n.matchAll(/([\p{Script=Latin}]+)|([\u3041-\u3096\u30A1-\u30FA\u30FC]+)|([.\-]{5})|(\p{Nd})|((?=[〇零一二三四五六七八九十百千拾佰仟阡壱弐参肆伍陸漆捌玖壹贰叁陆柒两兩]*[〇零一二三四五六七八九壱弐参肆伍陸漆捌玖壹贰叁陆柒两兩])[〇零一二三四五六七八九壱弐参肆伍陸漆捌玖壹贰叁陆柒两兩]*[十百千拾佰仟阡][〇零一二三四五六七八九十百千拾佰仟阡壱弐参肆伍陸漆捌玖壹贰叁陆柒两兩]*)|([\p{Script=Hangul}\p{Script=Han}〇])|(\s+|.)/gu)];
+  const parts=[...n.matchAll(/([\p{Script=Latin}]+)|([\u3041-\u3096\u30A1-\u30FA\u30FC]+)|([.\-]{5})|(\p{Nd})|((?=[\u3007\u96f6\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u5343\u62fe\u4f70\u4edf\u9621\u58f1\u5f10\u53c2\u8086\u4f0d\u9678\u6f06\u634c\u7396\u58f9\u8d30\u53c1\u9646\u67d2\u4e24\u5169]*[\u3007\u96f6\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u58f1\u5f10\u53c2\u8086\u4f0d\u9678\u6f06\u634c\u7396\u58f9\u8d30\u53c1\u9646\u67d2\u4e24\u5169])[\u3007\u96f6\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u58f1\u5f10\u53c2\u8086\u4f0d\u9678\u6f06\u634c\u7396\u58f9\u8d30\u53c1\u9646\u67d2\u4e24\u5169]*[\u5341\u767e\u5343\u62fe\u4f70\u4edf\u9621][\u3007\u96f6\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u5343\u62fe\u4f70\u4edf\u9621\u58f1\u5f10\u53c2\u8086\u4f0d\u9678\u6f06\u634c\u7396\u58f9\u8d30\u53c1\u9646\u67d2\u4e24\u5169]*)|([\p{Script=Hangul}\p{Script=Han}\u3007])|(\s+|.)/gu)];
   // b: a run enters `runs` (the provenanceHit split / reversed reading) only if one of its chunks is STRONG. Weak: a hiragana
   // chunk of fewer than 3 digit words, or a kanji chunk, written directly against adjacent prose:
   // particles and compounds of ordinary Japanese). `values` (whole >=3-digit readings, exact match) is unchanged
@@ -386,7 +386,7 @@ function spelledRead(text){const raw=String(text??'').replace(/\p{Cf}/gu,'');let
   const attached=(m)=>/\p{L}/u.test(n[m.index-1]??'')||/\p{L}/u.test(n[m.index+m[0].length]??'');
   for(const m of parts){const [t,lat,kana,morse,nd,kpos,sym]=m;let ds=null;
     if(lat)ds=segAll(lat.toLowerCase(),SP_LAT_KEYS,SP_LAT);
-    else if(kana){const k=toKata(kana);ds=segAll(k,SP_KANA_KEYS,SP_KANA);if(!ds){const v=kanaPositional(k);if(v!==null){if(v.length>=3)out.add(v);ds=[...v];}}}   // positional groups also join the stream (ニジュウヨン ヨンジュウニ)
+    else if(kana){const k=toKata(kana);ds=segAll(k,SP_KANA_KEYS,SP_KANA);if(!ds){const v=kanaPositional(k);if(v!==null){if(v.length>=3)out.add(v);ds=[...v];}}}   // positional groups also join the stream (\u30cb\u30b8\u30e5\u30a6\u30e8\u30f3 \u30e8\u30f3\u30b8\u30e5\u30a6\u30cb)
     else if(kpos){const k=[...kpos].map(c=>c in CN_MAP?CN_MAP[c]:c);const v=k.length?runValue(k):null;if(v){if(v.length>=3)out.add(v);ds=[...v];}}
     else if(morse)ds=morse in SP_MORSE?[SP_MORSE[morse]]:null;
     else if(nd)ds=[ndValue(nd)];

@@ -1,9 +1,26 @@
 {
   "name": "orimusu-broker",
-  "version": "0.5.0-rc1",
-  "private": true,
+  "version": "0.6.0-rc1",
   "description": "ORIMUSU Broker: runtime execution control for AI agents. Enforce scoped delegation, require human approval when policy demands it, and verify outcomes against the target system. Runs on Linux (light and strict) and macOS (light only). The commands guard and guard-mcp remain as compatibility aliases of orimusu-broker and orimusu-broker-mcp.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ORIMUSU/broker.git"
+  },
+  "homepage": "https://github.com/ORIMUSU/broker#readme",
+  "bugs": {
+    "url": "https://github.com/ORIMUSU/broker/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "security",
+    "runtime-control",
+    "approval",
+    "guardrails",
+    "dlp",
+    "broker"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22.15.0"
@@ -12,6 +29,20 @@
     "linux",
     "darwin"
   ],
+  "main": "./sdk/js/index.mjs",
+  "types": "./sdk/js/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./sdk/js/index.d.ts",
+      "import": "./sdk/js/index.mjs",
+      "default": "./sdk/js/index.mjs"
+    },
+    "./sdk/js/index.mjs": "./sdk/js/index.mjs",
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "orimusu-broker": "./bin/guard.mjs",
     "orimusu-broker-mcp": "./bin/guard-mcp.mjs",
@@ -33,11 +64,13 @@
     "demo": "node examples/loopback-demo.mjs",
     "demo:mcp": "node examples/mcp-loopback-demo.mjs",
     "metrics": "node tools/guard-metrics.mjs",
-    "pack:rc": "bash packaging/build-rc-pack.sh"
+    "pack:rc": "bash packaging/build-rc-pack.sh",
+    "test:matrix": "node tools/run-matrix.mjs"
   },
   "files": [
     "bin",
     "src",
+    "sdk",
     "tools",
     "!tools/run-tests.mjs",
     "config",
@@ -53,7 +86,10 @@
     "LICENSE",
     "NOTICE",
     "THIRD-PARTY-NOTICES.txt",
-    "SHA256SUMS"
+    "SHA256SUMS",
+    "presets",
+    "strict-check.json",
+    "deploy"
   ],
   "dependencies": {},
   "devDependencies": {}

@@ -1,0 +1,62 @@
+name: Guarantee boundary or non-sensitive security question
+description: Ask what ORIMUSU Broker does or does not guarantee, or report a non-sensitive security observation.
+title: "[boundary] "
+labels: ["guarantee-boundary"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read docs/GUARANTEE-BOUNDARIES.md first. It lists what has been independently verified and what has not.
+
+        **Do not report vulnerabilities here.** Suspected vulnerabilities, bypasses, credential exposure, or anything involving secrets must be reported privately as described in SECURITY.md (security@orimusu.com). If you are unsure whether something is sensitive, use the private contact.
+
+        **Never paste tokens, passwords, private keys, webhook URLs, credentials, or private source.**
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of report is this?
+      options:
+        - Question about a documented guarantee
+        - Behavior that seems to differ from a documented guarantee (non-sensitive)
+        - Documentation about a boundary is unclear or missing
+        - Other non-sensitive security observation
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Package version and commit (if known)
+      placeholder: 0.6.0-rc1
+    validations:
+      required: false
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Profile
+      options:
+        - light
+        - strict
+        - Not sure
+    validations:
+      required: false
+  - type: textarea
+    id: boundary
+    attributes:
+      label: Which guarantee or limitation is this about?
+      description: Quote or link the relevant line of docs/GUARANTEE-BOUNDARIES.md or another document.
+    validations:
+      required: true
+  - type: textarea
+    id: detail
+    attributes:
+      label: Details
+      description: What did you observe or what is unclear? Use harmless local examples only.
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Confirmation
+      options:
+        - label: This report contains no vulnerability details, secrets, or personal data.
+          required: true

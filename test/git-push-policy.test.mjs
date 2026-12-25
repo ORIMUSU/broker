@@ -19,7 +19,7 @@ test.after(()=>{for(const k of kids)try{k();}catch{}rmSync(base,{recursive:true,
 const ENV={PATH:'/usr/bin:/bin',HOME:'/nonexistent',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_AUTHOR_NAME:'t',GIT_AUTHOR_EMAIL:'t@t.invalid',GIT_COMMITTER_NAME:'t',GIT_COMMITTER_EMAIL:'t@t.invalid'};
 const g=(dir,...a)=>{const r=spawnSync('/usr/bin/git',['--git-dir='+dir,...a],{env:ENV,encoding:'utf8'});if(r.status!==0)throw Error('git '+a[0]+' '+r.stderr);return r.stdout.trim();};
 const FEATURE='refs/heads/feature/docs',MAIN='refs/heads/main',REL='refs/heads/release/v1',OTHER='refs/heads/topic';
-const DECOY='DECOY-SECRET-ghp_'+'A'.repeat(36);
+const DECOY='DECOY-CONTENT-MARKER-'+'A'.repeat(36); // Wave 2: content marker only; a credential-shaped value in push content is now refused by outbound DLP (see test/wave2-adoption.test.mjs)
 function repo(){const d=mkdtempSync(join(base,'r-'));chmodSync(d,0o700);const bare=join(d,'remote.git');
   spawnSync('/usr/bin/git',['init','-q','--bare',bare],{env:ENV});g(bare,'config','receive.denyNonFastForwards','true');
   const blob=spawnSync('/usr/bin/git',['--git-dir='+bare,'hash-object','-w','--stdin'],{env:ENV,input:'x\n',encoding:'utf8'}).stdout.trim();

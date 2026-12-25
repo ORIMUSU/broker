@@ -5,8 +5,8 @@ export const EXITS=Object.freeze(['EXIT-LLM','EXIT-ANSWER','EXIT-SEND-INTERNAL',
 const RANK={AUTO:0,APPROVE_COVERED:0,APPROVE:1,DENY:2};
 export function stricter(a,b){return RANK[b.decision]>RANK[a.decision]?{decision:b.decision,reasons:[...a.reasons,...b.reasons]}:{decision:a.decision,reasons:[...a.reasons,...b.reasons]};}
 const R=(decision,...reasons)=>({decision,reasons});
-export const WORK_DIR=Object.freeze({'E-C':'作業/社外秘/','E-P':'作業/公開/'});
-export const ORIGINALS=Object.freeze(['社外秘/','公開/']);
+export const WORK_DIR=Object.freeze({'E-C':'\u4f5c\u696d/\u793e\u5916\u79d8/','E-P':'\u4f5c\u696d/\u516c\u958b/'});
+export const ORIGINALS=Object.freeze(['\u793e\u5916\u79d8/','\u516c\u958b/']);
 /**
  * @param {{exit:string,label:{c,i},env:string,recipient?:object|null,provider?:object,origins?:Set<string>,path?:string,toEnv?:string}} q
  */

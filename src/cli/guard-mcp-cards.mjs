@@ -1,3 +1,4 @@
+import {buildThreeSecondSummary,formatThreeSecondSummaryBlock} from '../security/approval-ux.mjs';
 // IMMUNE Guard: shared pieces of the generic MCP gate's owner commands (show, approve, deny, pin): the card display with an ISO
 // timestamp (milliseconds) on every line that reports a result, the acting OS user and command name, and the gate's policy journal
 // (DIR/mcp-gate/policy-journal.jsonl, sha256-chained; src/mcp/gate-core.mjs chainAppend). The journal names the OS user and the command,
@@ -20,6 +21,8 @@ export function cardState(P,c){return readDenial(P,c.card_id)?'denied':existsSyn
 /** print one card completely: header, the definition change of a review card (every changed field before and after), the arguments */
 export function showCard(P,c,say){
   say(ts()+'  card '+c.card_id+'  '+reviewText(c.server)+' / '+reviewText(c.tool)+'  state '+cardState(P,c)+'  (issued '+c.issued_at+', expires '+c.expires_at+')');
+  const sum3=c.summary_3s||buildThreeSecondSummary({server:c.server,tool:c.tool,risk:c.policy?.risk??c.risk??'normal',review:Boolean(c.review)});
+  for(const line of formatThreeSecondSummaryBlock(sum3).split('\n'))say(reviewText(line));
   const r=c.review;
   if(r&&typeof r==='object'){
     say('  REVIEW: this tool definition is not one the owner has decided; the earlier level is not carried over to it');

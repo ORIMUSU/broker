@@ -46,13 +46,13 @@ export function pinnedPresent(text,pinned=[]){
 // NUMERIC_SYMBOL = \p{Nl}/\p{No} whose NFKC has no digit (Roman numerals, Aegean, …); KANJI = a kanji numeral not inside an
 // allow-listed word (below); NUMBER_WORD = English number words. A digit token is allowed when it equals a pinned number
 // (NFKC; with or without its , separators) or every digit run in it is pinned.
-export const KANJI_NUMERALS='〇零一二三四五六七八九十百千万萬億兆壱壹弐貳参參肆伍陸漆捌玖拾佰陌阡仟廿卅';
+export const KANJI_NUMERALS='\u3007\u96f6\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u5343\u4e07\u842c\u5104\u5146\u58f1\u58f9\u5f10\u8cb3\u53c2\u53c3\u8086\u4f0d\u9678\u6f06\u634c\u7396\u62fe\u4f70\u964c\u9621\u4edf\u5eff\u5345';
 const KANJI_RE=new RegExp(`[${KANJI_NUMERALS}]`,'gu');
 /** kanji false-positive bound: ONLY these fixed words (the numeral there is not a quantity) mask their numerals; nothing
  *  else does. A word carries no value (presence only). Ordinals/counters stay numbers. */
-export const KANJI_WORDS=Object.freeze(['一般','一部','一緒','一覧','一方','一致','一括','一連','一環','一貫','一応','一層','一体','一切','一旦','一斉','一定','一時','一律','一新','一同','同一','統一','唯一','均一','単一','画一','万一','十分','四半期']);
+export const KANJI_WORDS=Object.freeze(['\u4e00\u822c','\u4e00\u90e8','\u4e00\u7dd2','\u4e00\u89a7','\u4e00\u65b9','\u4e00\u81f4','\u4e00\u62ec','\u4e00\u9023','\u4e00\u74b0','\u4e00\u8cab','\u4e00\u5fdc','\u4e00\u5c64','\u4e00\u4f53','\u4e00\u5207','\u4e00\u65e6','\u4e00\u6589','\u4e00\u5b9a','\u4e00\u6642','\u4e00\u5f8b','\u4e00\u65b0','\u4e00\u540c','\u540c\u4e00','\u7d71\u4e00','\u552f\u4e00','\u5747\u4e00','\u5358\u4e00','\u753b\u4e00','\u4e07\u4e00','\u5341\u5206','\u56db\u534a\u671f']);
 /** CJK multiplier written right after an ALLOWED (pinned) digit token: one of these, at most one space between */
-const MULT_AFTER_PIN=/^[ \u3000]?(?:百万|千万|[十百千万億兆])/u;
+const MULT_AFTER_PIN=/^[ \u3000]?(?:\u767e\u4e07|\u5343\u4e07|[\u5341\u767e\u5343\u4e07\u5104\u5146])/u;
 const NUMBER_WORD=/\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion)\b/giu;
 export function unpinnedNumbers(text,pinned=[]){
   const pins=new Set(pinned.map(n=>String(n).normalize('NFKC')));const out=[];const raw=String(text);
@@ -101,7 +101,7 @@ export const asciiForm=(shown)=>/^[0-9](?:[0-9,.' ]*[0-9])?$/.test(String(shown)
 // kind throughout, nothing else next to the run that continues it, whose concatenated value permits() and every piece noOther().
 // ASCII single tokens are left to the rule (asciiForm && permits) unchanged; a run whose pieces that rule already marks all is left as it is.
 const KSEP_SP=new Set([' ','\u3000']),KSEP_HY=new Set(['-','\u2010','\u2011','\u2012','\u2013','\u2212','\uFF0D']);
-const KNUM='0-9\uFF10-\uFF19〇一二三四五六七八九十百千万';
+const KNUM='0-9\uFF10-\uFF19\u3007\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u5343\u4e07';
 const KCONT_BEFORE=new RegExp('['+KNUM+'][ \u3000\\-\u2010-\u2013\u2212\uFF0D]$'),KCONT_AFTER=new RegExp('^[ \u3000\\-\u2010-\u2013\u2212\uFF0D]['+KNUM+']');
 export function knownVariants(text,list,{permits,noOther,marked=()=>false}){   // marked(i): already marked by the ASCII rule
   const raw=String(text);const marks=list.map(()=>null);const groups=[];

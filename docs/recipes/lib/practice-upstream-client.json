@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "payments": {
+      "command": "node",
+      "args": [
+        "<PATH_TO_ORIMUSU_BROKER>/docs/recipes/lib/practice-payments-mcp.mjs"
+      ]
+    }
+  }
+}

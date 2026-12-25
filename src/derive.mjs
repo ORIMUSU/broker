@@ -17,7 +17,7 @@ export const DERIVE_V='immune-derive-v2';   // v2 = approved bytes written verba
 export const MIN_PART_CHARS=8;
 export const MAX_CSV_ROWS=1000, MAX_CSV_COLS=64;
 export const WS_LIST=Object.freeze(['TAB','LF','CR','SP','U+3000']);
-export const MARKER_LIST=Object.freeze(['# ～ ###### ','> ','- ','* ','+ ']);
+export const MARKER_LIST=Object.freeze(['# \uff5e ###### ','> ','- ','* ','+ ']);
 // defaults ON — closed width fold,
 // CSV projections, policy (B) 'declared'. (A) 'once' and the 'free' behaviour stay available as default-OFF options.
 export const DEFAULT_OPTS=Object.freeze({fold:'ascii-fw',csv:true,policy:'declared',unit:'sentence'});
@@ -25,8 +25,8 @@ export const R8_OPTS=Object.freeze({fold:'none',csv:false,policy:'free',unit:'se
 export const FOLDS=Object.freeze(['none','ascii-fw']), POLICIES=Object.freeze(['free','once','declared']), UNITS=Object.freeze(['sentence','clause']);
 const WS=new Set(['\t','\n','\r',' ','\u3000']);
 const MARKER=/^[\t \u3000]*(?:#{1,6}|>|[-*+])[\t \u3000]+/;
-const TERM=new Set(['。','．','！','？','!','?']);
-const CLAUSE=new Set(['、','，',',',';','；','：',':']);
+const TERM=new Set(['\u3002','\uff0e','\uff01','\uff1f','!','?']);
+const CLAUSE=new Set(['\u3001','\uff0c',',',';','\uff1b','\uff1a',':']);
 /** the ONLY width fold: fullwidth ASCII block, 1:1, single code unit -> single code unit (positions are preserved) */
 export function foldFw(ch){const c=ch.charCodeAt(0);return ch.length===1&&c>=0xFF01&&c<=0xFF5E?String.fromCharCode(c-0xFEE0):ch;}
 const fch=(ch,o)=>o?.fold==='ascii-fw'?foldFw(ch):ch;
@@ -167,8 +167,8 @@ export function validateParts(A,parts,o={}){
 // a NON-LEAKING map of what declared parts write and drop.
 // Per segment (or CSV cell grid): its length and which target writes it; for the dropped remainder only counts —
 // segments/chars, numeric tokens, and negation-like tokens (a closed, heuristic list, shown as a hint). No content.
-export const NEG_JA=/ない|なかっ|ません|ず[、。，．]|不|非|無|未|否/g, NEG_EN=/\b(?:not|no|never)\b|n't/gi;
-export const NEGATION_LIST=Object.freeze(['ない','なかっ','ません','ず＋句読点','不','非','無','未','否','not','no','never',"n't"]);
+export const NEG_JA=/\u306a\u3044|\u306a\u304b\u3063|\u307e\u305b\u3093|\u305a[\u3001\u3002\uff0c\uff0e]|\u4e0d|\u975e|\u7121|\u672a|\u5426/g, NEG_EN=/\b(?:not|no|never)\b|n't/gi;
+export const NEGATION_LIST=Object.freeze(['\u306a\u3044','\u306a\u304b\u3063','\u307e\u305b\u3093','\u305a\uff0b\u53e5\u8aad\u70b9','\u4e0d','\u975e','\u7121','\u672a','\u5426','not','no','never',"n't"]);
 const countIn=(x)=>({numeric_tokens:(String(x).normalize('NFKC').match(/\d+/g)??[]).length,negation_like:(String(x).match(NEG_JA)??[]).length+(String(x).match(NEG_EN)??[]).length});
 /** returns {map, texts:{to->part text}} ; map has no content */
 export function partMap(A,parts,o={}){

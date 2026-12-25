@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "payments": {
+      "command": "/usr/local/lib/nodejs/node",
+      "args": [
+        "<PATH_TO_ORIMUSU_BROKER>/bin/guard.mjs",
+        "mcp",
+        "serve",
+        "--dir",
+        "<HOME>/.local/state/orimusu-recipe-claude/guard-ws",
+        "--server",
+        "payments"
+      ]
+    }
+  }
+}
