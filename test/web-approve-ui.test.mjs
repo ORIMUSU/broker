@@ -2377,10 +2377,10 @@ test('Phase 3f: live --web server dedups active cards across many polls and the 
 test('Phase 4 brand: package name orimusu-broker, primary bin entries plus guard / guard-mcp compatibility aliases', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'orimusu-broker');
-  assert.equal(pkg.bin['orimusu-broker'], './bin/guard.mjs');
-  assert.equal(pkg.bin['orimusu-broker-mcp'], './bin/guard-mcp.mjs');
-  assert.equal(pkg.bin.guard, './bin/guard.mjs');
-  assert.equal(pkg.bin['guard-mcp'], './bin/guard-mcp.mjs');
+  assert.equal(pkg.bin['orimusu-broker'], 'bin/guard.mjs');
+  assert.equal(pkg.bin['orimusu-broker-mcp'], 'bin/guard-mcp.mjs');
+  assert.equal(pkg.bin.guard, 'bin/guard.mjs');
+  assert.equal(pkg.bin['guard-mcp'], 'bin/guard-mcp.mjs');
   assert.match(pkg.description, /^ORIMUSU Broker: runtime execution control for AI agents\./);
   assert.doesNotMatch(JSON.stringify(pkg), /GROUND IMMUNE Guard|IMMUNE Guard|ground-immune-guard-broker-mcp/);
   for (const b of ['bin/guard.mjs', 'bin/guard-mcp.mjs']) assert.ok(lstatSync(join(ROOT, b)).mode & 0o111, b + ' executable');

@@ -41,3 +41,5 @@ Each report is labeled and sorted:
 ## 5. Close the loop
 
 Reporters are told what happened to their report: fixed, documented, scheduled, or declined with a reason. Repeated friction on the same step is treated as a signal that the step itself should change, not only its documentation.
+
+For offline local friction and boundary logging before filing an issue, see [FEEDBACK-TRIAGE-TEMPLATE.md](FEEDBACK-TRIAGE-TEMPLATE.md).

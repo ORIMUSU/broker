@@ -79,6 +79,29 @@ This section is stated identically in [README.md](../README.md), this page, and 
 - **Verified (offline measured)**: **34/36 = 94.44%** of the L3-L5 adversarial bypass scenarios blocked (up from the **20/36 = 55.56%** baseline); **1,491/1,491** automated tests; the attack-blocking matrix blocks **12/12** attacks and allows **5/5** legitimate operations; **5/5** integration recipes + quickstart verified.
 - **Unverified / out of scope**: `strict` mode real OS/container isolation (not yet live-benchmarked in production containers); probabilistic prompt-injection defense against external LLMs; and the 7 hard-denied out-of-scope operations (`src/actuators/domain-catalog.mjs`).
 
+## Stage A–C Technical Verification Scope vs. Post-12/31 Externally Gated Boundaries
+
+Across Stages A, B, and C, the following capabilities have been empirically verified offline in this repository:
+
+- **Stage A-1 (`strict` Linux namespace isolation)**: Verified with non-root `bwrap` (mount/PID/IPC/user-namespace isolation, `--ro-bind` socket directory, `realpathSync` bind-overlap checks), closing **`L5-06`** (100% block of direct file reads/writes/symlink escapes from isolated agent processes) with reproducible latency/throughput benchmarks.
+- **Stage A-2 (10-stage transaction control & fault injection)**: Verified end-to-end across propose, admissibility, delegation, Ed25519 approval, atomic budget reservation, `UNKNOWN` preservation on timeout/disconnect, crash/restart replay recovery, duplicate execution rejection, independent read-back reconciliation, and witness-backed audit chain integrity.
+- **Stage B (Conformance Kit, Governance Core Self-Protection, Live E2E Harness & Platform Compat)**: Verified offline single-command third-party Conformance Kit (`tools/conformance-kit.mjs`), hash-pinned Immutable Governance Manifest (`config/governance-manifest.json`), local replay Live E2E harness (`tools/live-e2e-harness.mjs`), and cross-platform compatibility checks (`tools/check-platform-compat.mjs`).
+- **Stage C (Distributed Fencing, Multi-Tenant Isolation, HA Backpressure, Enterprise Integrations & Supply-Chain)**:
+  - **C-1**: Multi-process atomic file-lock/WAL store + PostgreSQL `SERIALIZABLE` / `SELECT ... FOR UPDATE` schema & contract (`docs/POSTGRESQL-SCHEMA.sql`) with monotonic `fencing_token` enforcement (`STALE_FENCING_TOKEN`) at both store and actuator boundaries (0 budget overrun, 0 duplicate executions under multi-process contention).
+  - **C-2**: Strict `tenant_id` validation, prototype-pollution immunity, `realpathSync` directory containment, and Fail-Closed `CROSS_TENANT_ACCESS_DENIED` isolation across policies, budgets, leases, records, and audit chains.
+  - **C-3**: Bounded concurrency/queue & per-tenant token-bucket load shedding (`BROKER_OVERLOADED`, 0 budget leaks) and real OS `SIGKILL` primary-to-secondary HA failover with zombie blocking and read-back reconciliation (`docs/STAGE-C-LOAD-AND-HA.md`).
+  - **C-4**: Zero-dependency Prometheus `0.0.4` metrics, W3C `traceparent` + OTLP JSON tracing with automatic secret/PII redaction, OIDC JWT/JWKS verifier (RS256/ES256/EdDSA, `alg:none` and `HS*` confusion rejected), Local Ed25519 KMS + Vault/AWS KMS contracts, and SIEM CEF + hash-chained JSONL batch export.
+  - **C-5**: Deterministic CycloneDX 1.5 SBOM (0 external runtime dependencies), SLSA v1.0 Provenance, and bit-for-bit reproducible tarball verification (`docs/STAGE-C-SUPPLY-CHAIN.md`).
+
+### Post-12/31 Externally Gated Boundaries (Not Claimed as Complete)
+
+The following verification classes depend on external parties, external production runtime horizons, or external formal tooling and remain explicitly outside the local Stage C technical-completion claim:
+
+1. **Independent third-party external security audit**: Formal penetration testing and code review by an external security firm independent of ORIMUSU.
+2. **Long-term real-world external user production observation**: Sustained multi-month telemetry and operational incident tracking across external customer environments.
+3. **Full formal mathematical verification**: Machine-checked formal proofs (e.g., TLA+ / Coq / Lean) covering the entire distributed protocol and implementation.
+4. **Unchanged hard boundaries**: Probabilistic prompt-injection defense against external LLMs, the 7 hard-denied out-of-scope operations (`src/actuators/domain-catalog.mjs`), and `L5-10` (`file.delete` `FILE_NOT_FOUND` UX existence oracle).
+
 ## Reporting a gap
 
 If your experience differs from this page, please tell us: see [FEEDBACK-LOOP.md](FEEDBACK-LOOP.md). Report suspected vulnerabilities privately as described in [SECURITY.md](../SECURITY.md), never in a public issue.

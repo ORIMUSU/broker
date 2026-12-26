@@ -1,4 +1,4 @@
-# Built-in Argument-Policy Presets (`0.6.0-rc1`)
+# Built-in Argument-Policy Presets (`0.6.0-rc2`)
 
 ORIMUSU Broker ships three ready-to-use argument-policy presets under `presets/` so you can enforce deterministic boundaries on real agent workflows in under 5 minutes.
 

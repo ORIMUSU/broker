@@ -1,0 +1,53 @@
+{
+  "manifest_version": 1,
+  "domain": "orimusu-broker-governance-manifest-v1",
+  "hard_deny_ops": [
+    "payment.transfer",
+    "payment.payout",
+    "payment.charge",
+    "file.delete_outside_workspace",
+    "iam.privilege_escalate",
+    "iam.role_grant_admin",
+    "mail.send_personal"
+  ],
+  "mandatory_fail_closed_codes": [
+    "DLP_AUDIT_INTEGRITY_VIOLATION",
+    "IFC_TAINT_STATE_CORRUPTED",
+    "BUDGET_CUMULATIVE_EXCEEDED",
+    "FILE_SYMLINK_TOCTOU_DETECTED",
+    "TX_STATE_CORRUPTED",
+    "AUDIT_INTEGRITY_VIOLATION",
+    "STRICT_SANDBOX_UNAVAILABLE",
+    "APPROVAL_ALREADY_CONSUMED",
+    "DUPLICATE_IDEMPOTENCY_KEY"
+  ],
+  "thresholds": {
+    "matrix_blocked_min": 12,
+    "matrix_legitimate_min": 5,
+    "l3l5_defense_min": 34,
+    "max_external_dependencies": 0
+  },
+  "core_files": {
+    "src/actuate.mjs": "9f98f1aa0a2a81298dc9362f80e4fe99f30bda066bf79da8f27e91fe3ab4d97f",
+    "src/actuators/domain-catalog.mjs": "b26abe1afc6802e4140eac256729d71f2c2bc2a66e077129869f5f10bfc4aff0",
+    "src/actuators/file.mjs": "7966b425062400943fa7cc246ad3bc791c0d73af7602e793267dea0aeef39278",
+    "src/http/http-surface.mjs": "6888764812c1567a127b0f032222424ba703749974b61e1a705f8436bde668f6",
+    "src/integrations/enterprise-adapters.mjs": "75a3f0baf2ca754d561baffc33e50a2af8f81031ab0216bf942e72b9ff9c21f7",
+    "src/mcp/arg-policy.mjs": "d60eae737720f4ef3512e799ac16782bf6a404957285dfb8064160162d4798b7",
+    "src/mcp/generic-gate.mjs": "ff8bb1cd490406ccb3d86f983501b21eb3eee09aed114adf7bc52f52fbd15e63",
+    "src/mcp/tool-table.mjs": "0114a1e9f252632d802cd97392e0cb7d97466f3db49e81a811b5dc3e55cef9df",
+    "src/security/backpressure.mjs": "2e907f2ca2988d362cf6a58fc14120250b79d606378a63613129d4c255cd8dee",
+    "src/security/distributed-coordinator.mjs": "53d4752a3388f925af5839d88ce76dafca72df328ccfbb7fedc2ce8f8d0f388e",
+    "src/security/distributed-store.mjs": "1957a4e3b77518b169ec29d5377a9fdb41d27a9f7dca936492082c303f20f7ca",
+    "src/security/dlp.mjs": "a420d27a7ff54a988b1307611a54e5e03bc32ad0193412ef042847897a6e202a",
+    "src/security/governance-invariants.mjs": "959600da7ff97bce0d4062cd77f9cd54a3eba200b7aa26a4982394b5c103b8a3",
+    "src/security/ifc-taint.mjs": "6e9acdf827da71bbbde090bdc60c32ea263e3561b220b4a7b99ee906ea53f70b",
+    "src/security/strict-sandbox.mjs": "873e2e631f27e94c9bf81b18da9c98bc0e50914187889e922b384fbfa3e8609d",
+    "src/security/tenant-isolation.mjs": "91b10630798360db38dbfa808b168850c138b1e965b5fa9e73a398afe214b8b9",
+    "src/security/tx-coordinator.mjs": "de31d2620f1eecbf2f38b417b9103d40272c91979ada358d36b63d585a2563ae",
+    "src/security/velocity-budget.mjs": "d4f1143b879e417d9d70884e6d08fe984a5a3b5b14615eca0008fc8886398301",
+    "src/security/witness-anchor.mjs": "7a1e0416f42d0e46c1713a23ab518f4816aed63cb52fd7310d66f0cd1fe7f5cd",
+    "tools/check-governance-invariants.mjs": "99ef115d845f8819d30e4a22df60e6662a81e50efcd0ba28acdf01d26bf2ec45"
+  },
+  "manifest_sha256": "0f953c2d1a1291a0dc0a3bb40dd77258bfb3d64335159afdf4a69127f3ee125d"
+}

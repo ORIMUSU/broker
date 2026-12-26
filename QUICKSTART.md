@@ -1,4 +1,4 @@
-# Quickstart: ORIMUSU Broker `0.6.0-rc1`
+# Quickstart: ORIMUSU Broker `0.6.0-rc2`
 
 **Runtime execution control for AI agents.** Enforce scoped delegation, require human approval when policy demands it, and verify outcomes against the target system.
 
@@ -9,12 +9,12 @@ Supported systems: Linux (`light` and `strict`), macOS (`light` only) and Window
 ## 1. Extract the release archive and verify it
 
 ```sh
-tar xzf orimusu-broker-0.6.0-rc1.tar.gz
-cd orimusu-broker-0.6.0-rc1
+tar xzf orimusu-broker-0.6.0-rc2.tar.gz
+cd orimusu-broker-0.6.0-rc2
 sha256sum -c SHA256SUMS          # macOS: shasum -a 256 -c SHA256SUMS
 ```
 
-Every listed file must report `OK`. If you received a `.sha256` file for the archive, check it first with `sha256sum -c orimusu-broker-0.6.0-rc1.tar.gz.sha256`.
+Every listed file must report `OK`. If you received a `.sha256` file for the archive, check it first with `sha256sum -c orimusu-broker-0.6.0-rc2.tar.gz.sha256`.
 
 All commands below run from this directory, written as `node bin/guard.mjs ...`.
 

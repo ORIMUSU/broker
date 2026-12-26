@@ -1,4 +1,4 @@
-# Documentation index (`0.6.0-rc1`)
+# Documentation index (`0.6.0-rc2`)
 
 Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.md). Supported systems: Linux (`light` and `strict`), macOS (`light` only), Windows via WSL2 on the Linux filesystem.
 

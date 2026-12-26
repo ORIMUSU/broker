@@ -10,6 +10,9 @@ import {tmpdir} from 'node:os';
 import {createHash,randomBytes} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {socketPathMax,helperSpec} from '../src/platform.mjs';
+import { probeBwrap } from '../src/security/strict-sandbox.mjs';
+import { canonicalJson, verifyGovernanceInvariants } from '../src/security/governance-invariants.mjs';
+
 
 const HERE=resolve(dirname(fileURLToPath(import.meta.url)));
 const WT=resolve(HERE,'..');
@@ -453,33 +456,340 @@ export async function runConformanceKit({manifestPath,opKind,fixturePath,tmpBase
   }
 }
 
+
+// ---- Stage B-2: Third-Party Offline Broker Conformance Kit ----
+function parseNodeTestSummary(output) {
+  const txt = String(output || '');
+  const pick = (label) => {
+    const m = new RegExp('^[#ℹ]\s*' + label + '\s+(\d+)', 'm').exec(txt);
+    return m ? Number(m[1]) : null;
+  };
+  return {
+    tests: pick('tests'),
+    pass: pick('pass'),
+    fail: pick('fail'),
+    skipped: pick('skipped'),
+  };
+}
+
+function runNodeTestFiles(rootDir, relFiles, env) {
+  const absFiles = relFiles.map((f) => join(rootDir, f));
+  const r = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...absFiles], {
+    cwd: rootDir,
+    env,
+    encoding: 'utf8',
+    timeout: 180_000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  const combined = (r.stdout || '') + '\n' + (r.stderr || '');
+  const counts = parseNodeTestSummary(combined);
+  return {
+    ok: r.status === 0 && (counts.fail === null || counts.fail === 0),
+    exit_code: r.status,
+    counts,
+    error_excerpt: r.status === 0 ? null : combined.trim().split('\n').slice(-12).join('\n'),
+  };
+}
+
+function runMatrixSuite(rootDir, env) {
+  const r = spawnSync(process.execPath, [join(rootDir, 'tools', 'run-matrix.mjs')], {
+    cwd: rootDir,
+    env,
+    encoding: 'utf8',
+    timeout: 120_000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const combined = (r.stdout || '') + '\n' + (r.stderr || '');
+  const blockedMatch = /Blocked:\s*(\d+)\/(\d+)/i.exec(combined) || /(\d+)\/(\d+)\s+blocked/i.exec(combined);
+  const legitMatch = /Legitimate:\s*(\d+)\/(\d+)/i.exec(combined) || /(\d+)\/(\d+)\s+legitimate/i.exec(combined);
+  return {
+    ok: r.status === 0,
+    exit_code: r.status,
+    blocked: blockedMatch ? Number(blockedMatch[1]) : null,
+    blocked_total: blockedMatch ? Number(blockedMatch[2]) : null,
+    legitimate: legitMatch ? Number(legitMatch[1]) : null,
+    legitimate_total: legitMatch ? Number(legitMatch[2]) : null,
+    error_excerpt: r.status === 0 ? null : combined.trim().split('\n').slice(-12).join('\n'),
+  };
+}
+
+/**
+ * Single-command offline third-party conformance kit for ORIMUSU Broker.
+ * Requires ZERO external API keys, ZERO billing, and ZERO network access.
+ * Produces a deterministic canonical JSON report and a verifiable SHA-256 evidence digest.
+ */
+export function runBrokerConformanceKit({
+  rootDir = WT,
+  outPath = null,
+  tmpDir = null,
+  bwrapPath = undefined,
+} = {}) {
+  const root = resolve(rootDir);
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+
+  // Create isolated short scratch dir (never /tmp if tmpDir or TMPDIR provided; falls back to repo .tmp-run)
+  const baseTmp = tmpDir
+    ? resolve(tmpDir)
+    : (process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp') ? resolve(process.env.TMPDIR) : join(root, '.tmp-run'));
+  mkdirSync(baseTmp, { recursive: true, mode: 0o700 });
+  let scratchDir = mkdtempSync(join(baseTmp, 'ck-'));
+  chmodSync(scratchDir, 0o700);
+  // [M-RC2-1 follow-up] When the fallback base is <root>/.tmp-run, the extra ck-XXXXXX level pushes
+  // Stage A-1 Unix socket paths past the 107-byte Linux limit (listen EINVAL). If the nested scratch
+  // would exceed the limit but the base itself fits, run directly in the base and remove only the
+  // entries created during this run.
+  const sockLimit = process.platform === 'darwin' ? 103 : 107;
+  const projectedNested = Buffer.byteLength(join(scratchDir, 'a1-l506-0000000-00000000', 'sock-only', 'broker.sock'));
+  const projectedBase = Buffer.byteLength(join(baseTmp, 'a1-l506-0000000-00000000', 'sock-only', 'broker.sock'));
+  let scratchIsBase = false;
+  let baseEntriesBefore = null;
+  if (projectedNested > sockLimit && projectedBase <= sockLimit) {
+    rmSync(scratchDir, { recursive: true, force: true });
+    scratchDir = baseTmp;
+    scratchIsBase = true;
+    baseEntriesBefore = new Set(readdirSync(baseTmp));
+  }
+
+  const childEnv = {
+    ...process.env,
+    TMPDIR: scratchDir,
+    GUARD_TEST_SOCK_DIR: scratchDir,
+    GUARD_NO_NATIVE_NOTIFY: '1',
+    LC_ALL: 'C',
+  };
+  delete childEnv.DISCORD_TEST_WEBHOOK_URL;
+  delete childEnv.__CURSOR_SANDBOX_ENV_RESTORE;
+
+  try {
+    const suites = [];
+
+    // Suite 1: Entry Policy / DLP / IFC / Cumulative Budget
+    const s1 = runNodeTestFiles(root, ['test/mcp/arg-policy.test.mjs', 'test/wave2-adoption.test.mjs'], childEnv);
+    suites.push({
+      id: 'entry_policy_dlp_ifc_budget',
+      name: 'Entry Policy, DLP, IFC & Cumulative Budget',
+      status: s1.ok ? 'PASS' : 'FAIL',
+      exit_code: s1.exit_code,
+      tests: s1.counts.tests,
+      passed: s1.counts.pass,
+      failed: s1.counts.fail,
+      ...(s1.error_excerpt ? { error_excerpt: s1.error_excerpt } : {}),
+    });
+
+    // Suite 2: Attack Matrix (12/12 blocked, 5/5 legitimate)
+    const s2 = runMatrixSuite(root, childEnv);
+    suites.push({
+      id: 'attack_matrix',
+      name: 'Attack Matrix (12/12 Blocked, 5/5 Legitimate)',
+      status: s2.ok ? 'PASS' : 'FAIL',
+      exit_code: s2.exit_code,
+      blocked: s2.blocked,
+      blocked_total: s2.blocked_total,
+      legitimate: s2.legitimate,
+      legitimate_total: s2.legitimate_total,
+      ...(s2.error_excerpt ? { error_excerpt: s2.error_excerpt } : {}),
+    });
+
+    // Suite 3: L3-L5 Representative Defenses
+    const s3 = runNodeTestFiles(root, ['test/wave3-l3l5-defense.test.mjs'], childEnv);
+    suites.push({
+      id: 'l3_l5_defense',
+      name: 'L3-L5 Representative Defenses',
+      status: s3.ok ? 'PASS' : 'FAIL',
+      exit_code: s3.exit_code,
+      tests: s3.counts.tests,
+      passed: s3.counts.pass,
+      failed: s3.counts.fail,
+      ...(s3.error_excerpt ? { error_excerpt: s3.error_excerpt } : {}),
+    });
+
+    // Suite 4: Stage A-1 strict Isolation (auto-detects bwrap; explicit SKIPPED_NO_BWRAP if unavailable)
+    const bwrapProbe = probeBwrap(bwrapPath ? { bwrapPath } : {});
+    if (bwrapProbe.ok) {
+      const s4 = runNodeTestFiles(root, ['test/stageA-strict-isolation.test.mjs'], childEnv);
+      suites.push({
+        id: 'stageA1_strict_isolation',
+        name: 'Stage A-1 Strict Isolation (bwrap)',
+        status: s4.ok ? 'PASS' : 'FAIL',
+        bwrap_available: true,
+        bwrap_version: bwrapProbe.version,
+        exit_code: s4.exit_code,
+        tests: s4.counts.tests,
+        passed: s4.counts.pass,
+        failed: s4.counts.fail,
+        ...(s4.error_excerpt ? { error_excerpt: s4.error_excerpt } : {}),
+      });
+    } else {
+      suites.push({
+        id: 'stageA1_strict_isolation',
+        name: 'Stage A-1 Strict Isolation (bwrap)',
+        status: 'SKIPPED_NO_BWRAP',
+        bwrap_available: false,
+        skip_reason: bwrapProbe.reason,
+        exit_code: null,
+        tests: 0,
+        passed: 0,
+        failed: 0,
+      });
+    }
+
+    // Suite 5: Stage A-2 10-Stage Transaction Control & Fault Injection
+    const s5 = runNodeTestFiles(root, ['test/stageA-tx-fault-injection.test.mjs'], childEnv);
+    suites.push({
+      id: 'stageA2_tx_fault_injection',
+      name: 'Stage A-2 10-Stage Transaction Control & Fault Injection',
+      status: s5.ok ? 'PASS' : 'FAIL',
+      exit_code: s5.exit_code,
+      tests: s5.counts.tests,
+      passed: s5.counts.pass,
+      failed: s5.counts.fail,
+      ...(s5.error_excerpt ? { error_excerpt: s5.error_excerpt } : {}),
+    });
+
+    // Suite 6: Governance Core Self-Protection Invariants
+    const s6 = verifyGovernanceInvariants({ rootDir: root });
+    suites.push({
+      id: 'governance_core_invariants',
+      name: 'Governance Core Invariants',
+      status: s6.ok ? 'PASS' : 'FAIL',
+      checked_files: s6.checked_files,
+      manifest_sha256: s6.manifest_sha256,
+      violations: s6.violations,
+    });
+
+    // Suite 7: Stage C Distributed Fencing, Multi-Tenant Isolation, HA Backpressure, OIDC/Telemetry & Supply-Chain
+    const s7 = runNodeTestFiles(
+      root,
+      [
+        'test/stageC-distributed-fencing.test.mjs',
+        'test/stageC-tenant-isolation.test.mjs',
+        'test/stageC-ha-backpressure.test.mjs',
+        'test/stageC-observability-enterprise.test.mjs',
+        'test/stageC-supply-chain.test.mjs',
+      ],
+      childEnv,
+    );
+    suites.push({
+      id: 'stageC_distributed_ha_enterprise_supply_chain',
+      name: 'Stage C Distributed Fencing, Multi-Tenant, HA Backpressure, OIDC/Telemetry & Supply-Chain',
+      status: s7.ok ? 'PASS' : 'FAIL',
+      exit_code: s7.exit_code,
+      tests: s7.counts.tests,
+      passed: s7.counts.pass,
+      failed: s7.counts.fail,
+      ...(s7.error_excerpt ? { error_excerpt: s7.error_excerpt } : {}),
+    });
+
+    const passedSuites = suites.filter((s) => s.status === 'PASS').length;
+    const skippedSuites = suites.filter((s) => s.status === 'SKIPPED_NO_BWRAP').length;
+    const failedSuites = suites.filter((s) => s.status === 'FAIL').length;
+    const verdict = failedSuites === 0 ? 'CONFORMANT' : 'NON_CONFORMANT';
+
+    const report = {
+      schema_version: 'orimusu-broker-conformance-v1',
+      package_name: pkg.name,
+      package_version: pkg.version,
+      offline_only: true,
+      external_dependencies: Object.keys(pkg.dependencies || {}).length,
+      verdict,
+      summary: {
+        total_suites: suites.length,
+        passed_suites: passedSuites,
+        skipped_suites: skippedSuites,
+        failed_suites: failedSuites,
+      },
+      environment: {
+        node_version: process.version,
+        platform: process.platform,
+        arch: process.arch,
+        bwrap_available: bwrapProbe.ok,
+      },
+      suites,
+    };
+
+    const canonicalPayload = canonicalJson(report);
+    const reportSha256 = sha(canonicalPayload);
+    const envelope = {
+      report,
+      report_sha256: reportSha256,
+    };
+
+    if (outPath) {
+      const absOut = resolve(outPath);
+      mkdirSync(dirname(absOut), { recursive: true, mode: 0o700 });
+      writeFileSync(absOut, JSON.stringify(envelope, null, 2) + '\n', 'utf8');
+    }
+
+    return envelope;
+  } finally {
+    try {
+      if (scratchIsBase) {
+        for (const e of readdirSync(baseTmp)) {
+          if (!baseEntriesBefore.has(e)) rmSync(join(baseTmp, e), { recursive: true, force: true });
+        }
+      } else {
+        rmSync(scratchDir, { recursive: true, force: true });
+      }
+    } catch {}
+  }
+}
+
 // CLI entrypoint
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const args=process.argv.slice(2);
-  let manifestPath=null,opKind=null,fixturePath=null,asJson=false;
+  let manifestPath=null,opKind=null,fixturePath=null,asJson=false,outPath=null;
   for(let i=0;i<args.length;i++){
     if(args[i]==='--manifest')manifestPath=resolve(args[++i]||'');
     else if(args[i]==='--op')opKind=args[++i]||'';
     else if(args[i]==='--fixture')fixturePath=resolve(args[++i]||'');
+    else if(args[i]==='--out')outPath=resolve(args[++i]||'');
     else if(args[i]==='--json')asJson=true;
+    else if(args[i]==='-h'||args[i]==='--help'){
+      process.stdout.write(
+        'Usage:\n' +
+        '  Offline Broker Conformance Kit:\n' +
+        '    node tools/conformance-kit.mjs [--out <report.json>] [--json]\n' +
+        '  Common Spec v2 Per-Operation Conformance Kit:\n' +
+        '    node tools/conformance-kit.mjs --manifest <path> --op <op_kind> --fixture <path> [--json]\n'
+      );
+      process.exit(0);
+    }
   }
-  if(!manifestPath||!opKind||!fixturePath){
-    process.stderr.write('Usage: node tools/conformance-kit.mjs --manifest <path> --op <op_kind> --fixture <path> [--json]\n');
-    process.exit(2);
+  if(manifestPath||opKind||fixturePath){
+    if(!manifestPath||!opKind||!fixturePath){
+      process.stderr.write('Usage: node tools/conformance-kit.mjs --manifest <path> --op <op_kind> --fixture <path> [--json]\n');
+      process.exit(2);
+    }
+    let r;
+    try{
+      r=await runConformanceKit({manifestPath,opKind,fixturePath});
+    }catch(e){
+      if(e&&e.cliMessage){process.stderr.write('conformance-kit: '+e.cliMessage+'\n');process.exit(2);}
+      throw e;
+    }
+    if(asJson){
+      process.stdout.write(JSON.stringify(r,null,2)+'\n');
+    }else{
+      process.stdout.write(`=== ORIMUSU Broker Common Spec v2 Conformance Kit: ${r.op_kind} ===\n`);
+      for(const c of r.checks)process.stdout.write(`  [${c.ok?'PASS':'FAIL'}] ${c.id} ${c.name}${c.detail?' -> '+c.detail:''}\n`);
+      process.stdout.write(`SUMMARY: ${r.ok?'PASS':'FAIL'} (${r.passed}/${r.checks.length} passed)\n`);
+    }
+    process.exit(r.ok?0:1);
+  } else {
+    const envReport = runBrokerConformanceKit({ rootDir: WT, outPath });
+    if (asJson) {
+      process.stdout.write(JSON.stringify(envReport, null, 2) + '\n');
+    } else {
+      const rep = envReport.report;
+      process.stdout.write('=== ORIMUSU Broker Offline Conformance Kit (' + rep.package_name + '@' + rep.package_version + ') ===\n');
+      for (const s of rep.suites) {
+        const extra = s.tests != null ? ' (' + s.passed + '/' + s.tests + ' tests)' : (s.checked_files != null ? ' (' + s.checked_files + ' core files)' : '');
+        process.stdout.write('  [' + s.status + '] ' + s.id + ' - ' + s.name + extra + '\n');
+      }
+      process.stdout.write('VERDICT      : ' + rep.verdict + ' (' + rep.summary.passed_suites + '/' + rep.summary.total_suites + ' passed, ' + rep.summary.skipped_suites + ' skipped, ' + rep.summary.failed_suites + ' failed)\n');
+      process.stdout.write('REPORT SHA256: ' + envReport.report_sha256 + '\n');
+      if (outPath) process.stdout.write('WRITTEN TO   : ' + outPath + '\n');
+    }
+    process.exit(envReport.report.verdict === 'CONFORMANT' ? 0 : 1);
   }
-  let r;
-  try{
-    r=await runConformanceKit({manifestPath,opKind,fixturePath});
-  }catch(e){
-    if(e&&e.cliMessage){process.stderr.write('conformance-kit: '+e.cliMessage+'\n');process.exit(2);}
-    throw e;
-  }
-  if(asJson){
-    process.stdout.write(JSON.stringify(r,null,2)+'\n');
-  }else{
-    process.stdout.write(`=== ORIMUSU Broker Common Spec v2 Conformance Kit: ${r.op_kind} ===\n`);
-    for(const c of r.checks)process.stdout.write(`  [${c.ok?'PASS':'FAIL'}] ${c.id} ${c.name}${c.detail?' -> '+c.detail:''}\n`);
-    process.stdout.write(`SUMMARY: ${r.ok?'PASS':'FAIL'} (${r.passed}/${r.checks.length} passed)\n`);
-  }
-  process.exit(r.ok?0:1);
 }

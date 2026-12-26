@@ -1,4 +1,4 @@
-# MCP quickstart (`0.6.0-rc1`): Guard-gated tools for MCP clients (Linux `light`/`strict`, macOS `light`, Windows via WSL2)
+# MCP quickstart (`0.6.0-rc2`): Guard-gated tools for MCP clients (Linux `light`/`strict`, macOS `light`, Windows via WSL2)
 
 `bin/guard-mcp.mjs` is a stdio MCP server (JSON-RPC 2.0, MCP protocol `2025-11-25`) that offers an AI agent a **fixed, pinned table of tools**. Every tool that acts on the outside world goes through the Guard in `src/` and the Broker in `tools/guard-broker.mjs`: the agent gets a card back, and nothing happens until the owner approves and signs that exact card; a gated tool is never decided `AUTO` in the MCP shell, except an opt-in `git_push` to a logged branch that the Broker runs and journals without a card (section 9). Guard-side reads (`read_file`, `read_web`, `read_mail`, `read_task`) are not MCP tools: they are decided automatically on the host side and each one is written to the tamper-evident evidence chain (section 2).
 
@@ -287,7 +287,7 @@ In a directory, a `*.jsonl` or `*.json` file is read only when it holds Guard ro
 Example output:
 
 ```text
-guard-metrics 0.6.0-rc1: 15 rows (11 actuator journal, 4 Guard evidence)
+guard-metrics 0.6.0-rc2: 15 rows (11 actuator journal, 4 Guard evidence)
 
 Owner cards
   total                                4

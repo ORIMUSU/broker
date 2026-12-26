@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "stage": "A-1",
+  "environment": {
+    "timestamp_utc": "2026-12-26T00:47:10.351Z",
+    "node_version": "v24.22.1",
+    "platform": "linux",
+    "release": "6.12.113+",
+    "arch": "x64",
+    "cpu_model": "Intel(R) Xeon(R) Processor",
+    "cpu_count": 8,
+    "bwrap_version": "bubblewrap 0.12.0"
+  },
+  "config": {
+    "warmup": 20,
+    "iterations": 200,
+    "spawn_iterations": 25
+  },
+  "results": {
+    "light": {
+      "allow": {
+        "samples": 200,
+        "totalMs": 371.77,
+        "opsPerSec": 538,
+        "meanMs": 1.854,
+        "p50Ms": 1.467,
+        "p95Ms": 3.46,
+        "p99Ms": 3.916,
+        "minMs": 1.174,
+        "maxMs": 4.883
+      },
+      "deny": {
+        "samples": 200,
+        "totalMs": 250,
+        "opsPerSec": 800,
+        "meanMs": 1.247,
+        "p50Ms": 1.135,
+        "p95Ms": 1.598,
+        "p99Ms": 3.111,
+        "minMs": 1.024,
+        "maxMs": 5.544
+      },
+      "dlp_ifc": {
+        "samples": 200,
+        "totalMs": 262.51,
+        "opsPerSec": 761.9,
+        "meanMs": 1.311,
+        "p50Ms": 1.201,
+        "p95Ms": 1.668,
+        "p99Ms": 3.86,
+        "minMs": 1.041,
+        "maxMs": 4.38
+      },
+      "budget_reserve": {
+        "samples": 200,
+        "totalMs": 307.33,
+        "opsPerSec": 650.8,
+        "meanMs": 1.535,
+        "p50Ms": 1.435,
+        "p95Ms": 1.899,
+        "p99Ms": 3.982,
+        "minMs": 1.315,
+        "maxMs": 4.214
+      }
+    },
+    "strict": {
+      "allow": {
+        "samples": 200,
+        "totalMs": 413.24,
+        "opsPerSec": 484,
+        "meanMs": 2.065,
+        "p50Ms": 1.945,
+        "p95Ms": 2.863,
+        "p99Ms": 4.967,
+        "minMs": 1.435,
+        "maxMs": 6.428
+      },
+      "deny": {
+        "samples": 200,
+        "totalMs": 329.46,
+        "opsPerSec": 607.1,
+        "meanMs": 1.646,
+        "p50Ms": 1.476,
+        "p95Ms": 2.245,
+        "p99Ms": 3.809,
+        "minMs": 1.148,
+        "maxMs": 4.421
+      },
+      "dlp_ifc": {
+        "samples": 200,
+        "totalMs": 354.65,
+        "opsPerSec": 563.9,
+        "meanMs": 1.772,
+        "p50Ms": 1.666,
+        "p95Ms": 2.156,
+        "p99Ms": 4.219,
+        "minMs": 1.381,
+        "maxMs": 5.711
+      },
+      "budget_reserve": {
+        "samples": 200,
+        "totalMs": 426.55,
+        "opsPerSec": 468.9,
+        "meanMs": 2.132,
+        "p50Ms": 2.017,
+        "p95Ms": 2.61,
+        "p99Ms": 4.763,
+        "minMs": 1.663,
+        "maxMs": 5.042
+      },
+      "strict_cold_spawn": {
+        "samples": 25,
+        "totalMs": 1039.32,
+        "opsPerSec": 24.1,
+        "meanMs": 36.745,
+        "p50Ms": 35.411,
+        "p95Ms": 43.57,
+        "p99Ms": 45.619,
+        "minMs": 31.086,
+        "maxMs": 45.619
+      }
+    }
+  }
+}

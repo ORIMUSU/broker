@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0-rc2 — 2026-12-26 — Stage A–C Technical Completion Release Candidate
+
+### Added
+- **Stage A (Execution Semantics & Policy Hardening):** Canonical policy schema and fail-closed validator, idempotency and two-phase budget reservation, UNKNOWN reconciliation via independent read-back, and strict fail-closed argument/domain policy enforcement.
+- **Stage B (Verification, Governance & Conformance):** Live external API E2E harness (`tools/live-e2e-harness.mjs`), Governance Core Invariant Checker (`src/security/governance-invariants.mjs`, `config/governance-manifest.json`), and self-contained Conformance Kit (`tools/conformance-kit.mjs`, 7/7 `CONFORMANT`).
+- **Stage C (Distributed Coordination, Multi-Tenant Isolation, HA, Observability & Supply Chain):** Atomic distributed store/coordinator with monotonic fencing tokens (`STALE_FENCING_TOKEN`), PostgreSQL schema specification (`docs/POSTGRESQL-SCHEMA.sql`), strict multi-tenant namespace isolation, bounded backpressure & SIGKILL HA failover verification, Prometheus + OTLP telemetry (`src/observability/telemetry.mjs`), OIDC/Vault-KMS/SIEM enterprise adapters (`src/integrations/enterprise-adapters.mjs`), deterministic CycloneDX 1.5 SBOM & SLSA v1.0 Provenance generator (`tools/generate-supply-chain.mjs`), and explicit guarantee boundaries (`docs/GUARANTEE-BOUNDARIES.md`).
+
+### Changed
+- **Version:** Bumped package version and current-version headings/defaults from `0.6.0-rc1` to `0.6.0-rc2`. The frozen MCP shell version (`src/mcp/tool-table.mjs`, `69eb0828`) remains `0.4.0-rc1` byte-identical.
 ## 0.6.0-rc1 — 2026-12-24 — v0.6 Offline Audit Polish (Presets, Version, Packaging)
 
 ### Added

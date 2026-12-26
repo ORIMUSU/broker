@@ -1,6 +1,6 @@
 {
   "name": "orimusu-broker",
-  "version": "0.6.0-rc1",
+  "version": "0.6.0-rc2",
   "description": "ORIMUSU Broker: runtime execution control for AI agents. Enforce scoped delegation, require human approval when policy demands it, and verify outcomes against the target system. Runs on Linux (light and strict) and macOS (light only). The commands guard and guard-mcp remain as compatibility aliases of orimusu-broker and orimusu-broker-mcp.",
   "license": "Apache-2.0",
   "repository": {
@@ -44,18 +44,18 @@
     "access": "public"
   },
   "bin": {
-    "orimusu-broker": "./bin/guard.mjs",
-    "orimusu-broker-mcp": "./bin/guard-mcp.mjs",
-    "guard": "./bin/guard.mjs",
-    "guard-mcp": "./bin/guard-mcp.mjs",
-    "mcp-shell-admin": "./bin/mcp-shell-admin.mjs",
-    "guard-broker": "./tools/guard-broker.mjs",
-    "guard-webhook-owner": "./tools/guard-webhook-owner.mjs",
-    "guard-metrics": "./tools/guard-metrics.mjs",
-    "guard-approve-mcp": "./tools/guard-approve-mcp.mjs",
-    "guard-anchor": "./tools/guard-anchor.mjs",
-    "guard-anchor-witness": "./tools/guard-anchor-witness.mjs",
-    "guard-charter": "./tools/guard-charter.mjs"
+    "orimusu-broker": "bin/guard.mjs",
+    "orimusu-broker-mcp": "bin/guard-mcp.mjs",
+    "guard": "bin/guard.mjs",
+    "guard-mcp": "bin/guard-mcp.mjs",
+    "mcp-shell-admin": "bin/mcp-shell-admin.mjs",
+    "guard-broker": "tools/guard-broker.mjs",
+    "guard-webhook-owner": "tools/guard-webhook-owner.mjs",
+    "guard-metrics": "tools/guard-metrics.mjs",
+    "guard-approve-mcp": "tools/guard-approve-mcp.mjs",
+    "guard-anchor": "tools/guard-anchor.mjs",
+    "guard-anchor-witness": "tools/guard-anchor-witness.mjs",
+    "guard-charter": "tools/guard-charter.mjs"
   },
   "scripts": {
     "test": "node tools/run-tests.mjs",

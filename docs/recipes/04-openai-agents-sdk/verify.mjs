@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Local end-to-end verification: OpenAI Agents SDK-style function tool -> ORIMUSU Broker v0.6.0-rc1 loopback HTTP API.
+// Local end-to-end verification: OpenAI Agents SDK-style function tool -> ORIMUSU Broker v0.6.0-rc2 loopback HTTP API.
 // Deterministic stand-in runner (fixed script of function calls). No @openai/agents package, no LLM, no API key, no network.
 import { rmSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -20,7 +20,7 @@ try {
   lines.push('ORIMUSU Broker: ' + b.version + ' at ' + b.root);
   lines.push('Recipe: 04 OpenAI Agents SDK-style function tool over loopback HTTP ' + b.url);
   const health = await b.client.health();
-  check('HTTP health: loopback surface, version 0.6.0-rc1, HMAC journal on', health.version === '0.6.0-rc1' && health.bind === '127.0.0.1' && health.hmac_journal === true, JSON.stringify(health));
+  check('HTTP health: loopback surface, version 0.6.0-rc2, HMAC journal on', health.version === '0.6.0-rc2' && health.bind === '127.0.0.1' && health.hmac_journal === true, JSON.stringify(health));
   check('startup stdout does not contain the bearer token', !b.startupStdout.includes(JSON.parse(readFileSync(b.tokenFileModeNote, 'utf8')).token));
 
   const refund = brokerFunctionTool({

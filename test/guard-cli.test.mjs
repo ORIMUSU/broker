@@ -20,7 +20,7 @@ test('guard --help / --version / no command / unknown command',()=>{
   const h=guard('--help');assert.equal(h.rc,0);for(const s of ['guard init','guard doctor','guard try','guard up','guard down','guard anchor verify'])assert.ok(h.out.includes(s),s);
   const pkg=JSON.parse(readFileSync(join(ROOT,'package.json'),'utf8'));assert.equal(guard('--version').out.trim(),'guard '+pkg.version);
   assert.equal(guard().rc,2);const u=guard('frobnicate');assert.equal(u.rc,2);assert.match(u.err,/GUARD_USAGE/);assert.match(u.err,/Next step:/);
-  assert.equal(pkg.bin.guard,'./bin/guard.mjs');assert.ok(statSync(join(ROOT,'bin','guard.mjs')).mode&0o100,'executable');
+  assert.equal(pkg.bin.guard,'bin/guard.mjs');assert.ok(statSync(join(ROOT,'bin','guard.mjs')).mode&0o100,'executable');
 });
 test('first run: guard init (nothing to edit) -> guard try (card, owner signature, push, journal) -> guard doctor -> guard anchor verify',()=>{
   const d=join(base,'ws1');const i=guard('init','--dir',d,'--client','cursor');assert.equal(i.rc,0,i.err);

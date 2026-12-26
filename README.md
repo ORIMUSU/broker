@@ -1,4 +1,4 @@
-# ORIMUSU Broker (`0.6.0-rc1`)
+# ORIMUSU Broker (`0.6.0-rc2`)
 
 **Runtime execution control for AI agents.**
 
@@ -23,7 +23,7 @@ The CLI approval terminal needs a terminal; without one (scripts, pipes, CI) it 
 
 ORIMUSU Broker is a technical preview for local evaluation, not a production-qualified product. See [Limitations](docs/LIMITATIONS.md).
 
-## Try it in 5 minutes (`0.6.0-rc1` presets & integration surfaces)
+## Try it in 5 minutes (`0.6.0-rc2` presets & integration surfaces)
 
 Start from one of three ready-to-use argument-policy presets under `presets/` ([docs/PRESETS.md](docs/PRESETS.md)), or try the 1-minute local practice run below.
 

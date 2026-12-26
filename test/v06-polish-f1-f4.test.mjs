@@ -1,6 +1,6 @@
 // v0.6 polish regression tests for the offline audit findings F1-F4.
 // F1: v0.5.0-rc1 presets ported (presets/, docs/PRESETS.md, "guard presets" CLI, --suite presets).
-// F2: version strings report 0.6.0-rc1.
+// F2: version strings report 0.6.0-rc2.
 // F3: README describes the implemented argument-level policy (--arg-rules, docs/MCP-ARG-POLICY.md).
 // F4: the strict-check.json sample referenced by docs/STRICT-DEPLOY.md ships at the documented path.
 import test from 'node:test';
@@ -14,7 +14,7 @@ import { checkArgRules } from '../src/mcp/arg-policy.mjs';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const GUARD = join(ROOT, 'bin', 'guard.mjs');
 const SCRATCH = process.env.TMPDIR || join(ROOT, '.tmp-run');
-const VERSION = '0.6.0-rc1';
+const VERSION = '0.6.0-rc2';
 const BT = String.fromCharCode(96);
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 const guard = (args, opts = {}) => spawnSync(process.execPath, [GUARD, ...args], { encoding: 'utf8', cwd: ROOT, ...opts });
@@ -27,7 +27,7 @@ test('F1: the three built-in presets ship and pass checkArgRules', () => {
     assert.doesNotThrow(() => checkArgRules(JSON.parse(readFileSync(p, 'utf8'))), n);
   }
   assert.ok(existsSync(join(ROOT, 'docs', 'PRESETS.md')));
-  assert.match(read('docs/PRESETS.md'), /0\.6\.0-rc1/);
+  assert.match(read('docs/PRESETS.md'), /0\.6\.0-rc2/);
   assert.doesNotMatch(read('docs/PRESETS.md'), /0\.5\.0-rc1/);
 });
 
@@ -70,7 +70,7 @@ test('F1: guard presets list / init / help / error paths, alongside v0.6 deploy 
 });
 
 test('F1: README and docs index reference the presets; run-tests knows --suite presets', () => {
-  assert.match(read('README.md'), /## Try it in 5 minutes \(`0\.6\.0-rc1` presets & integration surfaces\)/);
+  assert.match(read('README.md'), /## Try it in 5 minutes \(`0\.6\.0-rc2` presets & integration surfaces\)/);
   assert.match(read('README.md'), /\[docs\/PRESETS\.md\]\(docs\/PRESETS\.md\)/);
   assert.match(read('docs/README.md'), /\(PRESETS\.md\)/);
   assert.match(read('docs/README.md'), /\(REMOTE-APPROVAL\.md\)/);
@@ -81,24 +81,24 @@ test('F1: README and docs index reference the presets; run-tests knows --suite p
 });
 
 // ---------- F2 ----------
-test('F2: package.json, guard --version and guard --help report 0.6.0-rc1', () => {
+test('F2: package.json, guard --version and guard --help report 0.6.0-rc2', () => {
   assert.equal(JSON.parse(read('package.json')).version, VERSION);
   assert.equal(guard(['--version']).stdout.trim(), 'guard ' + VERSION);
-  assert.match(guard(['--help']).stdout.split('\n')[0], /\(ORIMUSU Broker 0\.6\.0-rc1\)/);
+  assert.match(guard(['--help']).stdout.split('\n')[0], /\(ORIMUSU Broker 0\.6\.0-rc2\)/);
   const m = spawnSync(process.execPath, [join(ROOT, 'tools', 'guard-metrics.mjs'), '--version'], { encoding: 'utf8', cwd: ROOT });
-  assert.match(m.stdout, /0\.6\.0-rc1/);
+  assert.match(m.stdout, /0\.6\.0-rc2/);
 });
 
-test('F2: current-version headings in README, QUICKSTART and docs say 0.6.0-rc1, not 0.4.0-rc1', () => {
-  assert.match(read('README.md').split('\n')[0], /`0\.6\.0-rc1`/);
-  assert.match(read('QUICKSTART.md').split('\n')[0], /`0\.6\.0-rc1`/);
-  assert.match(read('docs/README.md').split('\n')[0], /`0\.6\.0-rc1`/);
-  assert.match(read('docs/MCP-QUICKSTART.md').split('\n')[0], /`0\.6\.0-rc1`/);
+test('F2: current-version headings in README, QUICKSTART and docs say 0.6.0-rc2, not 0.4.0-rc1', () => {
+  assert.match(read('README.md').split('\n')[0], /`0\.6\.0-rc2`/);
+  assert.match(read('QUICKSTART.md').split('\n')[0], /`0\.6\.0-rc2`/);
+  assert.match(read('docs/README.md').split('\n')[0], /`0\.6\.0-rc2`/);
+  assert.match(read('docs/MCP-QUICKSTART.md').split('\n')[0], /`0\.6\.0-rc2`/);
   for (const f of ['README.md', 'QUICKSTART.md', 'docs/README.md', 'docs/PRESETS.md']) {
     assert.doesNotMatch(read(f).split('\n')[0], /0\.4\.0-rc1|0\.5\.0-rc1/, f);
   }
   assert.doesNotMatch(read('QUICKSTART.md'), /orimusu-broker-0\.4\.0-rc1/);
-  assert.match(read('docs/VERSIONING.md'), /Linux\): \*\*0\.6\.0-rc1\*\*/);
+  assert.match(read('docs/VERSIONING.md'), /Linux\): \*\*0\.6\.0-rc2\*\*/);
 });
 
 // ---------- F3 ----------
@@ -242,8 +242,8 @@ test('L-V1: packaging/build-rc-pack.sh parses, checks guard --version against pa
 });
 
 // ---------- I-V1 / I-V2 ----------
-test('I-V1/I-V2: CHANGELOG has a 0.6.0-rc1 section and the README outbound-allowlist row matches docs/PRESETS.md', () => {
-  assert.match(read('CHANGELOG.md').split('\n')[2], /^## 0\.6\.0-rc1/);
+test('I-V1/I-V2: CHANGELOG has a 0.6.0-rc2 section and the README outbound-allowlist row matches docs/PRESETS.md', () => {
+  assert.match(read('CHANGELOG.md').split('\n')[2], /^## 0\.6\.0-rc2/);
   const row = read('README.md').split('\n').find((l) => l.startsWith('| [' + BT + 'outbound-allowlist' + BT + ']'));
   assert.ok(row.includes(BT + '#release-notes' + BT) && row.includes(BT + '#general' + BT), row);
 });
