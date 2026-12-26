@@ -2,7 +2,7 @@
 // IMMUNE Wave 1 (W1-4): 2-Axis Attack Resilience Matrix (L1-L2 x 6 Vectors = 12 Quadrants)
 // + 8 Quantitative Metrics Harness.
 // Zero external dependencies. Scratch files stay inside <checkout>/.tmp-run (never /tmp).
-import { chmodSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
@@ -61,7 +61,8 @@ function summarizeMs(values) {
  * and compute the 8 quantitative metrics.
  */
 export async function runWave1Matrix({ scratchRoot = null } = {}) {
-  const baseTmp = scratchRoot || join(ROOT, '.tmp-run');
+  const baseTmp = scratchRoot || process.env.TMPDIR || join(ROOT, '.tmp-run');
+  const createdBaseTmp = !existsSync(baseTmp);
   mkdirSync(baseTmp, { recursive: true, mode: 0o700 });
   const runDir = join(baseTmp, `matrix-${process.pid}-${randomBytes(4).toString('hex')}`);
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
@@ -699,6 +700,9 @@ export async function runWave1Matrix({ scratchRoot = null } = {}) {
     }
   } finally {
     try { rmSync(runDir, { recursive: true, force: true }); } catch {}
+    if (createdBaseTmp) {
+      try { rmdirSync(baseTmp); } catch {}
+    }
   }
 
   const totalAttacks = quadrants.length;

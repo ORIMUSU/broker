@@ -1,4 +1,4 @@
-# Quickstart: put the Guard in front of a Discord webhook (delegated path)
+# Quickstart: put ORIMUSU Broker in front of a Discord webhook (delegated path)
 
 For one developer, one Discord channel, one Linux machine. Every send goes through the Broker's **actuate** operation with a registered delegation. The agent holds **no webhook URL and no key**. A send needs the **owner's approval and signature**; the Broker verifies that same statement before it posts.
 

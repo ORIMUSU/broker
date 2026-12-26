@@ -1,7 +1,7 @@
 // End-to-end local verification for the MCP-client recipes (Claude Desktop / Cursor).
 // Acts as the MCP client: it launches EXACTLY the command/args written in the wrapped client config,
 // performs the MCP handshake, discovers tools, and drives policy-gated calls against the real
-// ORIMUSU Broker v0.6.0-rc1 gate. Claude Desktop / Cursor themselves are NOT launched.
+// ORIMUSU Broker v0.6.0-rc2 gate. Claude Desktop / Cursor themselves are NOT launched.
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -30,7 +30,7 @@ async function verifyMcpRecipeInner({ recipeDir, variant, clientLabel, t0, lines
   const entry = wrapped.mcpServers.payments;
   lines.push('Wrapped client config (' + s.clientCfg + '):\n' + s.wrapped.trimEnd());
 
-  // 1. The wrapped entry must be exactly the v0.6.0-rc1 gate command.
+  // 1. The wrapped entry must be exactly the v0.6.0-rc2 gate command.
   check('wrapped entry command is the Node binary', entry.command === process.execPath, entry.command);
   check('wrapped entry runs bin/guard.mjs mcp serve --dir <ws> --server payments',
     JSON.stringify(entry.args) === JSON.stringify([join(root, 'bin', 'guard.mjs'), 'mcp', 'serve', '--dir', s.ws, '--server', 'payments']),

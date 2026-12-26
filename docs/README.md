@@ -1,4 +1,4 @@
-# Documentation index (`0.6.0-rc2`)
+# Documentation index (`0.7.0-rc1`)
 
 Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.md). Supported systems: Linux (`light` and `strict`), macOS (`light` only), Windows via WSL2 on the Linux filesystem.
 
@@ -37,6 +37,10 @@ Start with the top-level [README](../README.md) and [Quickstart](../QUICKSTART.m
 | Security model and threat model | [Security Model](SECURITY-MODEL.md), [Threat Model](THREAT-MODEL.md) |
 | Wave 1 safety controls (Kill Switch, 3-Axis Manifest, Tool Integrity, 12-Quadrant Matrix) | [Wave 1 Safety](WAVE1-SAFETY.md), [Wave 1 Matrix Report](WAVE1-MATRIX-REPORT.md) |
 | What Guard does not protect, and known limits | [Limitations](LIMITATIONS.md) |
+| v0.9 operational contracts (copy-pasteable local verification guides) | [v0.9 Operations](V09-OPERATIONS.md) |
+| Verified local guarantees vs. unverified external boundaries | [Guarantee Boundaries](GUARANTEE-BOUNDARIES.md) |
+| 19-domain Broker capability gap audit (Category A / B) | [19-Domain Gap Audit](DOMAIN-19-GAP-AUDIT-20261226.md) |
+| Empirical verification playbook, offline dry-run & Category B checklist | [Empirical Verification Checklist](EMPIRICAL-VERIFICATION-CHECKLIST.md) |
 | What was verified, and how | [Verification](VERIFICATION.md), [Metrics](METRICS.md) |
 | Data handling | [Privacy](PRIVACY.md) |
 | Report a vulnerability | [Security policy](../SECURITY.md) |

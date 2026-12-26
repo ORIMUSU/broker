@@ -1,4 +1,4 @@
-# Beyond the default Guard
+# Beyond the default ORIMUSU Broker
 
 The default product exposes a small operation boundary: intent, admission, Broker binding, evidence and Shadow.
 

@@ -1,4 +1,4 @@
-// LangGraph-style tool node that routes every tool call through ORIMUSU Broker v0.6.0-rc1
+// LangGraph-style tool node that routes every tool call through ORIMUSU Broker v0.6.0-rc2
 // (loopback HTTP API via the zero-dependency JS SDK). Zero external dependencies.
 //
 // LangGraph's prebuilt ToolNode calls each tool with the arguments of an AIMessage tool_call and

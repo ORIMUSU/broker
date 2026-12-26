@@ -4,6 +4,8 @@ The Conformance Kit (`tools/conformance-kit.mjs`) lets any third-party evaluator
 
 ## 1. Quick Start (Single Command)
 
+> **Note:** Full suite execution requires a source checkout containing `test/`. For npm tarball-only verification commands, see [EMPIRICAL-VERIFICATION-CHECKLIST.md](EMPIRICAL-VERIFICATION-CHECKLIST.md).
+
 ```bash
 # Run all 6 offline conformance pillars and print summary + SHA-256 digest
 node tools/conformance-kit.mjs

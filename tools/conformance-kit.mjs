@@ -6,7 +6,7 @@
 import {spawn,spawnSync} from 'node:child_process';
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,chmodSync,existsSync,unlinkSync,rmSync,lstatSync,readdirSync,readlinkSync} from 'node:fs';
 import {join,resolve,dirname,relative,isAbsolute} from 'node:path';
-import {tmpdir} from 'node:os';
+import {homedir,tmpdir} from 'node:os';
 import {createHash,randomBytes} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {socketPathMax,helperSpec} from '../src/platform.mjs';
@@ -528,9 +528,13 @@ export function runBrokerConformanceKit({
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 
   // Create isolated short scratch dir (never /tmp if tmpDir or TMPDIR provided; falls back to repo .tmp-run)
+  const isRepoTmpRun = !tmpDir && !(process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp'));
   const baseTmp = tmpDir
     ? resolve(tmpDir)
     : (process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp') ? resolve(process.env.TMPDIR) : join(root, '.tmp-run'));
+  const repoTmpRunPath = join(root, '.tmp-run');
+  const repoTmpRunExisted = existsSync(repoTmpRunPath);
+  const baseTmpExisted = existsSync(baseTmp);
   mkdirSync(baseTmp, { recursive: true, mode: 0o700 });
   let scratchDir = mkdtempSync(join(baseTmp, 'ck-'));
   chmodSync(scratchDir, 0o700);
@@ -542,12 +546,27 @@ export function runBrokerConformanceKit({
   const projectedNested = Buffer.byteLength(join(scratchDir, 'a1-l506-0000000-00000000', 'sock-only', 'broker.sock'));
   const projectedBase = Buffer.byteLength(join(baseTmp, 'a1-l506-0000000-00000000', 'sock-only', 'broker.sock'));
   let scratchIsBase = false;
+  let homeFallbackBase = null;
   let baseEntriesBefore = null;
   if (projectedNested > sockLimit && projectedBase <= sockLimit) {
     rmSync(scratchDir, { recursive: true, force: true });
     scratchDir = baseTmp;
     scratchIsBase = true;
     baseEntriesBefore = new Set(readdirSync(baseTmp));
+  } else if (projectedNested > sockLimit && projectedBase > sockLimit && !tmpDir && !(process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp'))) {
+    // [v0.9 Wave 3] Deep checkout paths make <root>/.tmp-run itself too long for Stage A-1 Unix
+    // sockets (listen EINVAL) when TMPDIR is unset or under /tmp. Fall back to a short private
+    // directory under the user's home (never /tmp or /dev/shm) and remove it afterwards.
+    const homeBase = join(homedir(), '.orimusu-ck');
+    const projectedHome = Buffer.byteLength(join(homeBase, 'ck-XXXXXX', 'a1-l506-0000000-00000000', 'sock-only', 'broker.sock'));
+    if (isAbsolute(homeBase) && !homeBase.startsWith('/tmp') && projectedHome <= sockLimit) {
+      rmSync(scratchDir, { recursive: true, force: true });
+      mkdirSync(homeBase, { recursive: true, mode: 0o700 });
+      chmodSync(homeBase, 0o700);
+      scratchDir = mkdtempSync(join(homeBase, 'ck-'));
+      chmodSync(scratchDir, 0o700);
+      homeFallbackBase = homeBase;
+    }
   }
 
   const childEnv = {
@@ -714,8 +733,8 @@ export function runBrokerConformanceKit({
       report_sha256: reportSha256,
     };
 
-    if (outPath) {
-      const absOut = resolve(outPath);
+    const absOut = outPath ? resolve(outPath) : null;
+    if (absOut) {
       mkdirSync(dirname(absOut), { recursive: true, mode: 0o700 });
       writeFileSync(absOut, JSON.stringify(envelope, null, 2) + '\n', 'utf8');
     }
@@ -723,12 +742,24 @@ export function runBrokerConformanceKit({
     return envelope;
   } finally {
     try {
+      const absOutKeep = outPath ? resolve(outPath) : null;
       if (scratchIsBase) {
         for (const e of readdirSync(baseTmp)) {
-          if (!baseEntriesBefore.has(e)) rmSync(join(baseTmp, e), { recursive: true, force: true });
+          const full = join(baseTmp, e);
+          if (absOutKeep && (full === absOutKeep || absOutKeep.startsWith(full + '/'))) continue;
+          if (!baseEntriesBefore.has(e)) rmSync(full, { recursive: true, force: true });
         }
       } else {
         rmSync(scratchDir, { recursive: true, force: true });
+      }
+      if (homeFallbackBase) {
+        try { if (readdirSync(homeFallbackBase).length === 0) rmSync(homeFallbackBase, { recursive: true, force: true }); } catch {}
+      }
+      if (isRepoTmpRun && !baseTmpExisted) {
+        try { if (existsSync(baseTmp) && readdirSync(baseTmp).length === 0) rmSync(baseTmp, { recursive: true, force: true }); } catch {}
+      }
+      if (!repoTmpRunExisted) {
+        try { if (existsSync(repoTmpRunPath) && readdirSync(repoTmpRunPath).length === 0) rmSync(repoTmpRunPath, { recursive: true, force: true }); } catch {}
       }
     } catch {}
   }

@@ -30,17 +30,34 @@ Every request through the HTTP surface passes through the **same Broker trust bo
 
 ## Starting the Local HTTP Server
 
+`http-serve` reads the MCP gate policy at `<DIR>/mcp-gate/gate.json`, so initialize a workspace and run `mcp wrap-config` first. The commands below use only files shipped in the package (including the bundled `docs/recipes/lib/practice-executor.mjs`):
+
 ```bash
+WS="$HOME/orimusu-http-ws"   # use a shorter private path if your $HOME is long (GUARD_DIR_TOO_LONG); never /tmp
+mkdir -p "$WS"
+
+# 1. Initialize the workspace
+node bin/guard.mjs init --dir "$WS/guard-ws"
+
+# 2. Generate mcp-gate/gate.json from the bundled practice upstream config and refund-cap rules
+cp docs/recipes/lib/practice-upstream-client.json "$WS/upstream.json"
+node -e "const fs=require('fs');const p=process.argv[1];fs.writeFileSync(p,fs.readFileSync(p,'utf8').split('<PATH_TO_ORIMUSU_BROKER>').join(process.cwd()))" "$WS/upstream.json"
+node bin/guard.mjs mcp wrap-config --config "$WS/upstream.json" --dir "$WS/guard-ws" --arg-rules docs/recipes/lib/refund-cap-logged.json
+
+# 3. Classify payments/stripe_refund in gate.json (fallback APPROVE; arg-rules allow USD <= 5000 as LOGGED)
+node -e "const fs=require('fs');const p=process.argv[1];const g=JSON.parse(fs.readFileSync(p,'utf8'));g.classes={...(g.classes||{}),'payments/stripe_refund':'APPROVE'};fs.writeFileSync(p,JSON.stringify(g,null,2)+'\n')" "$WS/guard-ws/mcp-gate/gate.json"
+
+# 4. Start the loopback-only HTTP server with the bundled practice executor
 node bin/guard.mjs http-serve \
-  --dir ~/guard-ws \
+  --dir "$WS/guard-ws" \
   --host 127.0.0.1 \
   --port 0 \
-  --token-file ~/guard-ws/http-token.json \
-  --executor ./my-executor.mjs \
+  --token-file "$WS/http-token.json" \
+  --executor docs/recipes/lib/practice-executor.mjs \
   --json
 ```
 
-The executor module exports an async `execute({ server, tool, args, card_id, grant_id })` function (and optionally an async `readback({ server, tool, args, execResult, card_id, grant_id })` function returning `{ status: 'MATCH' | 'MISMATCH' | 'UNVERIFIED', ... }`).
+Replace `docs/recipes/lib/practice-executor.mjs` with your own executor module when integrating a real backend. An executor module exports an async `execute({ server, tool, args, card_id, grant_id })` function (and optionally an async `readback({ server, tool, args, execResult, card_id, grant_id })` function returning `{ status: 'MATCH' | 'MISMATCH' | 'UNVERIFIED', ... }`).
 
 ---
 
@@ -61,6 +78,8 @@ All endpoints require `Authorization: Bearer <256-bit-token>` and exact `Host: 1
 
 ## Thin Zero-Dependency SDK Clients
 
+> **Connecting to `--port 0` / `--token-file`:** Starting `http-serve` with `--port 0` prints the bound ephemeral loopback port (`port` / `url`) in its startup JSON, and `--token-file` writes the generated 256-bit Bearer token (`token`). Pass that actual port and token (for example via `BROKER_HTTP_TOKEN`) into the examples below; `43123` is an illustrative port.
+
 ### TypeScript / JavaScript (ESM) — `sdk/js/index.mjs` (`sdk/js/index.d.ts`)
 
 Uses Node built-in `node:http` only (zero external dependencies).
@@ -74,9 +93,9 @@ const client = new OrimusuBrokerClient({
 });
 
 const outcome = await client.runGuardedAction({
-  server: 'pay',
-  tool: 'refund',
-  args: { target: 'cust_ok_1', amount: 300, currency: 'USD' },
+  server: 'payments',
+  tool: 'stripe_refund',
+  args: { customer_id: 'cust_ok_1', amount: 300, currency: 'USD' },
   waitForApproval: true,
   timeoutMs: 30000,
 });
@@ -92,9 +111,9 @@ from sdk.python.orimusu_broker import OrimusuBrokerClient, BrokerDeniedError
 
 client = OrimusuBrokerClient("http://127.0.0.1:43123", token)
 outcome = client.run_guarded_action(
-    "pay",
-    "refund",
-    {"target": "cust_ok_1", "amount": 300, "currency": "USD"},
+    "payments",
+    "stripe_refund",
+    {"customer_id": "cust_ok_1", "amount": 300, "currency": "USD"},
     wait_for_approval=True,
     timeout_s=30.0,
 )

@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join , resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import {
@@ -21,7 +21,7 @@ import {
   signTxApproval,
 } from '../src/security/tx-coordinator.mjs';
 
-const SCRATCH_BASE = join(process.cwd(), '.tmp-run');
+const SCRATCH_BASE = process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp') ? resolve(process.env.TMPDIR) : join(process.cwd(), '.tmp-run');
 
 function makeScratchDir(prefix) {
   const dir = join(SCRATCH_BASE, prefix + '-' + process.pid + '-' + randomBytes(4).toString('hex'));

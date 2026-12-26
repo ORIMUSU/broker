@@ -1,4 +1,4 @@
-# Quickstart: ORIMUSU Broker `0.6.0-rc2`
+# Quickstart: ORIMUSU Broker `0.7.0-rc1`
 
 **Runtime execution control for AI agents.** Enforce scoped delegation, require human approval when policy demands it, and verify outcomes against the target system.
 
@@ -8,13 +8,25 @@ Supported systems: Linux (`light` and `strict`), macOS (`light` only) and Window
 
 ## 1. Extract the release archive and verify it
 
+**From a full source release archive (`.tar.gz`) or git checkout:**
+
 ```sh
-tar xzf orimusu-broker-0.6.0-rc2.tar.gz
-cd orimusu-broker-0.6.0-rc2
+tar xzf orimusu-broker-0.7.0-rc1.tar.gz
+cd orimusu-broker-0.7.0-rc1
 sha256sum -c SHA256SUMS          # macOS: shasum -a 256 -c SHA256SUMS
 ```
 
-Every listed file must report `OK`. If you received a `.sha256` file for the archive, check it first with `sha256sum -c orimusu-broker-0.6.0-rc2.tar.gz.sha256`.
+Every listed file must report `OK`. If you received a `.sha256` file for the archive, check it first with `sha256sum -c orimusu-broker-0.7.0-rc1.tar.gz.sha256`.
+
+**From an npm package tarball (`npm pack` / `.tgz`, which extracts to `package/`):**
+
+```sh
+tar xzf orimusu-broker-0.7.0-rc1.tgz
+cd package
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+The npm tarball intentionally omits repository-only files (`test/`, `.github/`, `packaging/`, etc.), so `--ignore-missing` verifies every shipped file without failing on omitted repository files.
 
 All commands below run from this directory, written as `node bin/guard.mjs ...`.
 

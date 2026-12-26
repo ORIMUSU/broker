@@ -19,6 +19,7 @@ import {NS} from '../src/approval.mjs';
 import {safeMkdirSync,checkMkdirTarget} from '../src/safe-mkdir.mjs';
 import {createSshVerifier} from '../src/sshsig.mjs';
 import * as tasks from '../src/tasks.mjs';
+if(process.argv.slice(2).some((x)=>x==='--help'||x==='-h')){process.stdout.write('Usage: guard-charter <init|sign|verify> --dir /abs/charter [command options]\n');process.exit(0);}
 const out=(o,code)=>{process.stdout.write(JSON.stringify(o)+'\n');process.exit(code);};
 const usage=(why)=>out({ok:false,code:'USAGE',detail:why},2);
 const sha=(b)=>createHash('sha256').update(b).digest('hex');

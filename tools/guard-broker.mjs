@@ -87,6 +87,7 @@ for(const k of REMOVED_ENV)if(Object.prototype.hasOwnProperty.call(process.env,k
 if(process.argv.slice(2).some(a=>/^--(evidence-key-path|config)(=|$)/.test(a)))
   die(2,'BROKER_KEY_PATH_ARGV_REMOVED: the key path is read only from ./guard-broker.json (0600) in the working directory');
 const CONFIG_NAME='guard-broker.json';
+if(process.argv.slice(2).length===1&&['--version','-v','-V'].includes(process.argv[2])){const pkg=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));process.stdout.write(String(pkg.version)+'\n');process.exit(0);}
 const {values}=parseArgs({options:{
   socket:{type:'string'},
   'socket-mode':{type:'string',default:'0600'},

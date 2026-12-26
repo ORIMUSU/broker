@@ -1,19 +1,21 @@
-# Claude Desktop + ORIMUSU Broker v0.6.0-rc1 — 5-minute recipe
+# Claude Desktop + ORIMUSU Broker v0.6.0-rc2 — 5-minute recipe
 
 Put a local practice "payments" MCP server behind ORIMUSU Broker, connect Claude Desktop to the Broker gate, and see one refund run, one refund wait for your approval, and invalid refunds get blocked. Everything runs locally. The practice server only writes to a local file; no payment provider, network or credentials are involved.
 
 ## What you need
 - Node.js 22.15 or newer, git, /usr/bin/ssh-keygen, a C compiler (cc) — the same requirements as the Broker quickstart.
-- The extracted orimusu-broker-0.6.0-rc1 release (check it with sha256sum -c SHA256SUMS).
+- The extracted orimusu-broker-0.6.0-rc2 release (check it with sha256sum -c SHA256SUMS).
 - Claude Desktop (only needed for the manual step 2; the automated verification does not launch it).
 
 Set these once (absolute paths; $HOME expands to your home directory):
 
 ```bash
-export BROKER=/absolute/path/to/orimusu-broker-0.6.0-rc1
+export BROKER=/absolute/path/to/orimusu-broker-0.6.0-rc2
 export RECIPE=/absolute/path/to/docs/recipes
 export PRACTICE="$HOME/.local/state/orimusu-recipe-claude"     # private directory; the Broker refuses /tmp, /var/tmp, /dev/shm
 ```
+> **Long `$HOME` path?** If `guard init` reports `GUARD_DIR_TOO_LONG` (Unix socket path length limit), use a shorter private `--dir` such as `$HOME/orimusu-ws/guard-ws` (never `/tmp`, `/var/tmp`, or `/dev/shm`).
+
 
 ## 1. Create the practice workspace and wrap the server (about 1 minute)
 
@@ -21,7 +23,7 @@ export PRACTICE="$HOME/.local/state/orimusu-recipe-claude"     # private directo
 node $RECIPE/lib/setup-mcp-recipe.mjs --variant claude --dir $PRACTICE
 ```
 
-This runs the real v0.6.0-rc1 commands: guard init, then guard mcp wrap-config --config <client>/claude_desktop_config.json --dir <ws> --arg-rules ../lib/refund-cap-logged.json, classifies payments/stripe_refund as APPROVE (the fallback level; the argument rules decide each call), and runs guard pin mcp. It prints the wrapped client config.
+This runs the real v0.6.0-rc2 commands: guard init, then guard mcp wrap-config --config <client>/claude_desktop_config.json --dir <ws> --arg-rules ../lib/refund-cap-logged.json, classifies payments/stripe_refund as APPROVE (the fallback level; the argument rules decide each call), and runs guard pin mcp. It prints the wrapped client config.
 
 ## 2. Copy the config into Claude Desktop (about 1 minute)
 

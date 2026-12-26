@@ -1,4 +1,4 @@
-# ORIMUSU Broker (`0.6.0-rc2`)
+# ORIMUSU Broker (`0.7.0-rc1`)
 
 **Runtime execution control for AI agents.**
 
@@ -23,7 +23,7 @@ The CLI approval terminal needs a terminal; without one (scripts, pipes, CI) it 
 
 ORIMUSU Broker is a technical preview for local evaluation, not a production-qualified product. See [Limitations](docs/LIMITATIONS.md).
 
-## Try it in 5 minutes (`0.6.0-rc2` presets & integration surfaces)
+## Try it in 5 minutes (`0.7.0-rc1` presets & integration surfaces)
 
 Start from one of three ready-to-use argument-policy presets under `presets/` ([docs/PRESETS.md](docs/PRESETS.md)), or try the 1-minute local practice run below.
 
@@ -159,6 +159,7 @@ External operations can be added without editing `src/`, under the Common Spec v
 - [docs/MCP-QUICKSTART.md](docs/MCP-QUICKSTART.md): MCP clients, pinning, the generic MCP gate, light and strict profiles.
 - [docs/REMOTE-APPROVAL.md](docs/REMOTE-APPROVAL.md): production-hardened HTTPS/mTLS remote approval, multi-approver `allowed_signers` + KRL attribution, and Slack relay.
 - [docs/STRICT-DEPLOY.md](docs/STRICT-DEPLOY.md): hardened Docker Compose & systemd `strict` deployment kits and fail-closed `guard deploy` preflight checks.
+- [docs/V09-OPERATIONS.md](docs/V09-OPERATIONS.md): copy-pasteable local verification guides for v0.9 operational contracts (generic adapters, multi-tenant isolation, policy lifecycle/explain, key rotation, offline evidence bundles, backpressure, multi-step IFC, attenuated delegation, static policy verification, backup/WAL compaction, adaptive circuit breaker).
 - [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), [docs/PRIVACY.md](docs/PRIVACY.md).
 - Licensed under the Apache License 2.0 ([LICENSE](LICENSE)).
 
@@ -194,7 +195,7 @@ Security reports: **security@orimusu.com**; see [reporting policy](SECURITY.md).
 
 What has been independently verified, and what has not, is listed in [docs/GUARANTEE-BOUNDARIES.md](docs/GUARANTEE-BOUNDARIES.md). In short:
 
-- **Verified (independent, offline, Linux, on the Wave 2 baseline):** 1,475/1,475 automated tests passed; the L1-L2 attack-blocking matrix blocked 12/12 attack quadrants and passed 5/5 legitimate operations; Wave 2 shadow-to-enforce policy (`draft` / `replay` / `enforce`), outbound DLP, the 3-second approval summary, the principal-bound cooldown, the fail-closed after-hours lock, and the 4 offline integration recipes plus the quickstart. In outbound DLP, basic PII detection is opt-in and defaults to `check_pii: false`; secrets are blocked by default.
+- **Verified (independent, offline, Linux, on the Wave 2 baseline `f48be894`):** 1,475/1,475 automated tests passed (expanded to 1,491/1,491 in Wave 3 below, plus Stage A–C and v0.9 suites); the L1-L2 attack-blocking matrix blocked 12/12 attack quadrants and passed 5/5 legitimate operations; Wave 2 shadow-to-enforce policy (`draft` / `replay` / `enforce`), outbound DLP, the 3-second approval summary, the principal-bound cooldown, the fail-closed after-hours lock, and the 4 offline integration recipes plus the quickstart. In outbound DLP, basic PII detection is opt-in and defaults to `check_pii: false`; secrets are blocked by default.
 - **Boundary:** `light` runs everything as one OS user and does not isolate credentials from an agent with a shell as that user; use `strict` (Linux, separate OS user) before real credentials. Seven out-of-scope operations are always hard-denied (`OUT_OF_SCOPE_OP_HARD_DENY`).
 - **Not yet verified:** Wave 2 end-to-end runs against live external SaaS, real PATs or real webhooks; the Wave 2 additions on macOS and Windows/WSL2; measured human onboarding time; live multi-party signing for the after-hours lock (it fails closed with `APPROVAL_AFTER_HOURS_LOCKED`); see the L3-L5 scope below.
 

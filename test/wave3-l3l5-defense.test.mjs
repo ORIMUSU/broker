@@ -14,7 +14,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join , resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 import { SessionTaintTracker, classifySourceTaint, isExternalEgress } from '../src/security/ifc-taint.mjs';
@@ -28,7 +28,7 @@ import { checkArgRules } from '../src/mcp/arg-policy.mjs';
 import { createHttpSurfaceServer } from '../src/http/http-surface.mjs';
 import { createActuatorEngine } from '../src/actuate.mjs';
 
-const SCRATCH_BASE = join(process.cwd(), '.tmp-run');
+const SCRATCH_BASE = process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp') ? resolve(process.env.TMPDIR) : join(process.cwd(), '.tmp-run');
 function makeTempDir(prefix) {
   mkdirSync(SCRATCH_BASE, { recursive: true, mode: 0o700 });
   const d = join(SCRATCH_BASE, prefix + '-' + randomBytes(6).toString('hex'));

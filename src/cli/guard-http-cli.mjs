@@ -1,5 +1,6 @@
 // ORIMUSU Broker CLI: "orimusu-broker http-serve" / "guard http-serve"
 // Starts the local loopback-only HTTP API surface backed by the shared Broker trust boundary.
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -47,6 +48,9 @@ export async function httpServeCmd(argv, { fail, say, wsDir, VERSION }) {
   let readback = null;
   if (v.executor) {
     const modPath = resolve(v.executor);
+    if (!existsSync(modPath)) {
+      fail('HTTP_EXECUTOR_NOT_FOUND', 'executor module not found: ' + modPath + ' (for local practice, pass --executor docs/recipes/lib/practice-executor.mjs)');
+    }
     const mod = await import(pathToFileURL(modPath).href);
     if (typeof mod.execute !== 'function') {
       fail('HTTP_EXECUTOR_BAD', 'executor module must export an async execute({ server, tool, args, card_id, grant_id }) function');

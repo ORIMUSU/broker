@@ -1,5 +1,5 @@
 // Local runtime shared by the LangGraph-style (03) and OpenAI Agents SDK-style (04) recipes.
-// Starts the real ORIMUSU Broker v0.6.0-rc1 loopback HTTP API ("guard http-serve") on 127.0.0.1 with a
+// Starts the real ORIMUSU Broker v0.6.0-rc2 loopback HTTP API ("guard http-serve") on 127.0.0.1 with a
 // practice workspace, and loads the real zero-dependency JS SDK from the Broker tree (read-only import).
 // The executor is a SIMULATED payments ledger on local disk (lib/practice-executor.mjs).
 import { spawn } from 'node:child_process';

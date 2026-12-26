@@ -9,10 +9,20 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
+  lstatSync, realpathSync,
   writeFileSync,
 } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { atomicWriteFsync } from './process-lock.mjs';
+import { TxCoordinator } from './tx-coordinator.mjs';
+import { explainPolicyDecision } from './policy-migration.mjs';
+import {
+  appendSignedWitnessEntry,
+  defaultRotationLogPath,
+  extractPublicWitnessKeyring,
+  initSignedWitnessKeyring,
+  verifySignedWitnessChainOffline,
+} from './witness-anchor.mjs';
 
 export const TENANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -99,25 +109,66 @@ export function assertTenantBoundary(callerTenantId, targetTenantId, context = '
  * Resolve and verify a tenant's isolated state directory using realpathSync containment.
  * Prevents symlink escapes or path traversal outside <baseDir>/tenants/<tenantId>.
  */
+function ensureSafeSubdir(realParent, childName, detail = {}) {
+  const candidate = join(realParent, childName);
+  let st = null;
+  try {
+    st = lstatSync(candidate);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw makeTenantError(
+        'TENANT_PATH_ESCAPE',
+        `Containment path segment must be a real directory (not symlink): ${childName}`,
+        { ...detail, segment: childName, path: candidate },
+      );
+    }
+  } else {
+    mkdirSync(candidate, { recursive: false, mode: 0o700 });
+  }
+  const realCandidate = realpathSync(candidate);
+  const expected = join(realParent, childName);
+  const expectedPrefix = realParent.endsWith(sep) ? realParent : realParent + sep;
+  if (!realCandidate.startsWith(expectedPrefix) || realCandidate !== expected) {
+    throw makeTenantError(
+      'TENANT_PATH_ESCAPE',
+      'Directory escaped containment boundary (possible symlink attack)',
+      { ...detail, segment: childName, real_dir: realCandidate, expected_dir: expected },
+    );
+  }
+  return realCandidate;
+}
+
 export function verifyTenantDirNoEscape(baseDir, tenantId) {
   const tid = validateTenantId(tenantId);
   const absBase = resolve(baseDir);
-  const tenantsRoot = join(absBase, 'tenants');
-  mkdirSync(tenantsRoot, { recursive: true, mode: 0o700 });
-  const realTenantsRoot = realpathSync(tenantsRoot);
-
-  const candidateDir = join(realTenantsRoot, tid);
-  if (!existsSync(candidateDir)) {
-    mkdirSync(candidateDir, { recursive: false, mode: 0o700 });
+  let baseSt = null;
+  try {
+    baseSt = lstatSync(absBase);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
   }
-  const realTenantDir = realpathSync(candidateDir);
-
-  const expectedPrefix = realTenantsRoot.endsWith(sep) ? realTenantsRoot : realTenantsRoot + sep;
-  if (!realTenantDir.startsWith(expectedPrefix) || realTenantDir !== join(realTenantsRoot, tid)) {
+  if (baseSt) {
+    if (baseSt.isSymbolicLink() || !baseSt.isDirectory()) {
+      throw makeTenantError(
+        'TENANT_PATH_ESCAPE',
+        'Base directory must be a real directory (not symlink)',
+        { tenant_id: tid, base_dir: absBase },
+      );
+    }
+  } else {
+    mkdirSync(absBase, { recursive: true, mode: 0o700 });
+  }
+  const realBase = realpathSync(absBase);
+  const realTenantsRoot = ensureSafeSubdir(realBase, 'tenants', { tenant_id: tid, stage: 'tenants_root' });
+  const realTenantDir = ensureSafeSubdir(realTenantsRoot, tid, { tenant_id: tid, stage: 'tenant_dir' });
+  if (realTenantDir !== join(realBase, 'tenants', tid)) {
     throw makeTenantError(
       'TENANT_PATH_ESCAPE',
-      'Tenant directory escaped containment boundary (possible symlink attack)',
-      { tenant_id: tid, real_dir: realTenantDir, expected_root: realTenantsRoot },
+      'Tenant directory escaped baseDir containment boundary',
+      { tenant_id: tid, real_dir: realTenantDir, expected_root: join(realBase, 'tenants') },
     );
   }
   return realTenantDir;
@@ -377,6 +428,427 @@ export class TenantIsolationManager {
       getStateDir(targetTenantId = tid) {
         assertTenantBoundary(tid, targetTenantId, 'state_dir');
         return verifyTenantDirNoEscape(mgr.baseDir, tid);
+      },
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v0.9 Wave 4: Multi-Tenant / Multi-Workspace / Multi-Principal Broker Host
+// Strict Fail-Closed isolation over TxCoordinator, Policy, Budget,
+// Idempotency Key Space, and Ed25519 Signed Witness Chains.
+// ---------------------------------------------------------------------------
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function validateScopeIdentifier(value, fieldName) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 64) {
+    throw makeTenantError(
+      'INVALID_TENANT_SCOPE',
+      `${fieldName} must be a non-empty string (1..64 chars)`,
+      { field: fieldName, value: typeof value === 'string' ? value.slice(0, 80) : typeof value },
+    );
+  }
+  if (
+    value.includes('..') ||
+    value.includes('/') ||
+    value.includes('\\') ||
+    value.includes('%') ||
+    CONTROL_CHAR_RE.test(value)
+  ) {
+    throw makeTenantError(
+      'INVALID_TENANT_SCOPE',
+      `${fieldName} contains forbidden path, encoding, or control characters`,
+      { field: fieldName, value: value.slice(0, 80) },
+    );
+  }
+  if (FORBIDDEN_TENANT_KEYS.has(value.toLowerCase())) {
+    throw makeTenantError(
+      'INVALID_TENANT_SCOPE',
+      `${fieldName} is a forbidden prototype key`,
+      { field: fieldName, value },
+    );
+  }
+  if (!TENANT_ID_RE.test(value)) {
+    throw makeTenantError(
+      'INVALID_TENANT_SCOPE',
+      `${fieldName} must match ^[a-z0-9][a-z0-9_-]{0,63}$`,
+      { field: fieldName, value },
+    );
+  }
+  return value;
+}
+
+/**
+ * Validate a full { tenantId, workspaceId, principalId } scope tuple fail-closed.
+ */
+export function validateTenantScope(scope) {
+  if (!scope || typeof scope !== 'object') {
+    throw makeTenantError('INVALID_TENANT_SCOPE', 'Tenant scope object is required');
+  }
+  const tenantId = validateScopeIdentifier(scope.tenantId, 'tenantId');
+  const workspaceId = validateScopeIdentifier(scope.workspaceId, 'workspaceId');
+  const principalId =
+    scope.principalId !== undefined && scope.principalId !== null
+      ? validateScopeIdentifier(scope.principalId, 'principalId')
+      : null;
+  return { tenantId, workspaceId, principalId };
+}
+
+/**
+ * Assert that a target scope matches the caller's tenantId and workspaceId.
+ * Fails closed with CROSS_TENANT_ACCESS_DENIED on any mismatch.
+ */
+export function assertScopeBoundary(callerScope, targetScope, context = 'operation') {
+  const caller = validateTenantScope(callerScope);
+  if (!targetScope) return caller;
+  const target = validateTenantScope(targetScope);
+  if (caller.tenantId !== target.tenantId || caller.workspaceId !== target.workspaceId) {
+    throw makeTenantError(
+      'CROSS_TENANT_ACCESS_DENIED',
+      `Cross-tenant/workspace ${context} denied: caller=${caller.tenantId}:${caller.workspaceId} target=${target.tenantId}:${target.workspaceId}`,
+      {
+        caller_tenant_id: caller.tenantId,
+        caller_workspace_id: caller.workspaceId,
+        target_tenant_id: target.tenantId,
+        target_workspace_id: target.workspaceId,
+        context,
+      },
+    );
+  }
+  return caller;
+}
+
+/**
+ * Construct a strictly namespaced idempotency key: "<tenantId>:<workspaceId>:<idempotencyKey>".
+ * Rejects keys attempting to embed foreign tenant/workspace prefixes or control characters.
+ */
+export function scopedIdempotencyKey({ tenantId, workspaceId, idempotencyKey }) {
+  const scope = validateTenantScope({ tenantId, workspaceId });
+  if (
+    typeof idempotencyKey !== 'string' ||
+    idempotencyKey.length === 0 ||
+    idempotencyKey.length > 256 ||
+    CONTROL_CHAR_RE.test(idempotencyKey)
+  ) {
+    throw makeTenantError('INVALID_TENANT_SCOPE', 'idempotencyKey must be a non-empty string (1..256 chars, no control chars)');
+  }
+  // Reject attempts to smuggle another tenant/workspace prefix via colon-separated spoofing
+  const colonParts = idempotencyKey.split(':');
+  if (colonParts.length >= 3 && (colonParts[0] !== scope.tenantId || colonParts[1] !== scope.workspaceId)) {
+    throw makeTenantError(
+      'CROSS_TENANT_ACCESS_DENIED',
+      'Idempotency key contains foreign tenant/workspace namespace prefix',
+      { caller_tenant_id: scope.tenantId, caller_workspace_id: scope.workspaceId },
+    );
+  }
+  const prefix = `${scope.tenantId}:${scope.workspaceId}:`;
+  return idempotencyKey.startsWith(prefix) ? idempotencyKey : prefix + idempotencyKey;
+}
+
+/**
+ * Create and verify an isolated 0700 workspace directory under <baseDir>/tenants/<tenantId>/workspaces/<workspaceId>.
+ */
+export function verifyWorkspaceDirNoEscape(baseDir, tenantId, workspaceId) {
+  const scope = validateTenantScope({ tenantId, workspaceId });
+  const realTenantDir = verifyTenantDirNoEscape(baseDir, scope.tenantId);
+  const realWorkspacesRoot = ensureSafeSubdir(realTenantDir, 'workspaces', {
+    tenant_id: scope.tenantId,
+    workspace_id: scope.workspaceId,
+    stage: 'workspaces_root',
+  });
+  const realWorkspaceDir = ensureSafeSubdir(realWorkspacesRoot, scope.workspaceId, {
+    tenant_id: scope.tenantId,
+    workspace_id: scope.workspaceId,
+    stage: 'workspace_dir',
+  });
+  if (realWorkspaceDir !== join(realTenantDir, 'workspaces', scope.workspaceId)) {
+    throw makeTenantError(
+      'TENANT_PATH_ESCAPE',
+      'Workspace directory escaped tenant containment boundary',
+      { tenant_id: scope.tenantId, workspace_id: scope.workspaceId, real_dir: realWorkspaceDir },
+    );
+  }
+  return realWorkspaceDir;
+}
+
+/**
+ * Multi-Tenant / Multi-Workspace Broker Host.
+ * Isolates each (tenantId, workspaceId) into its own physical 0700 directory with independent
+ * TxCoordinator (budget, idempotency ledger, process lock), policy bundle, principal allowlist,
+ * and Ed25519 signed witness chain.
+ */
+export class MultiTenantBrokerHost {
+  constructor({ baseDir }) {
+    if (!baseDir || typeof baseDir !== 'string') {
+      throw makeTenantError('INVALID_CONFIG', 'baseDir is required for MultiTenantBrokerHost');
+    }
+    this.baseDir = resolve(baseDir);
+    mkdirSync(this.baseDir, { recursive: true, mode: 0o700 });
+    this._partitions = new Map();
+  }
+
+  _partitionKey(tenantId, workspaceId) {
+    const scope = validateTenantScope({ tenantId, workspaceId });
+    return `${scope.tenantId}:${scope.workspaceId}`;
+  }
+
+  registerWorkspace({
+    tenantId,
+    workspaceId,
+    policy = { default_decision: 'DENY', rules: {} },
+    budgetLimit = 1000,
+    approverPublicKeyPem,
+    adapter,
+    principals = null,
+    delegations = null,
+    argRules = {},
+    dlpConfig = { enabled: true, mode: 'block', check_secrets: true, check_pii: false },
+    ifcEnabled = true,
+  }) {
+    const scope = validateTenantScope({ tenantId, workspaceId });
+    const pKey = `${scope.tenantId}:${scope.workspaceId}`;
+    if (this._partitions.has(pKey)) {
+      throw makeTenantError('WORKSPACE_ALREADY_EXISTS', `Workspace already registered: ${pKey}`, scope);
+    }
+    if (!approverPublicKeyPem || !adapter) {
+      throw makeTenantError('INVALID_CONFIG', 'approverPublicKeyPem and adapter are required');
+    }
+    let allowedPrincipals = null;
+    if (Array.isArray(principals)) {
+      allowedPrincipals = new Set(principals.map((p) => validateScopeIdentifier(p, 'principalId')));
+    }
+
+    const wsDir = verifyWorkspaceDirNoEscape(this.baseDir, scope.tenantId, scope.workspaceId);
+    const txDir = join(wsDir, 'tx');
+    const witnessDir = join(wsDir, 'witness');
+    mkdirSync(txDir, { recursive: true, mode: 0o700 });
+    mkdirSync(witnessDir, { recursive: true, mode: 0o700 });
+
+    const policyCopy = JSON.parse(JSON.stringify(policy || { default_decision: 'DENY', rules: {} }));
+    const policyPath = join(wsDir, 'policy.json');
+    atomicWriteFsync(policyPath, JSON.stringify(policyCopy, null, 2) + '\n', { mode: 0o600 });
+
+    const keyringPath = join(witnessDir, 'signed-keyring.json');
+    const rotationLogPath = defaultRotationLogPath(keyringPath);
+    const witnessLogPath = join(witnessDir, 'signed-chain.jsonl');
+    if (!existsSync(keyringPath)) {
+      initSignedWitnessKeyring(keyringPath, { rotationLogPath });
+    }
+
+    let resolvedDelegations = delegations;
+    if (!resolvedDelegations && allowedPrincipals) {
+      resolvedDelegations = {};
+      for (const p of allowedPrincipals) {
+        resolvedDelegations[p] = { allowed_tools: ['*'], max_single_cost: Number(budgetLimit) };
+      }
+    }
+    const coordinator = new TxCoordinator({
+      stateDir: txDir,
+      witnessDir: join(witnessDir, 'tx-witness'),
+      approverPublicKeyPem,
+      budgetLimit,
+      argRules,
+      dlpConfig,
+      ifcEnabled,
+      delegations: resolvedDelegations || {},
+      adapter,
+    });
+
+    const partition = {
+      tenantId: scope.tenantId,
+      workspaceId: scope.workspaceId,
+      wsDir,
+      txDir,
+      witnessDir,
+      policyPath,
+      policy: policyCopy,
+      allowedPrincipals,
+      keyringPath,
+      rotationLogPath,
+      witnessLogPath,
+      coordinator,
+    };
+    this._partitions.set(pKey, partition);
+    appendSignedWitnessEntry(
+      witnessLogPath,
+      keyringPath,
+      { event: 'WORKSPACE_REGISTERED', tenant_id: scope.tenantId, workspace_id: scope.workspaceId, budget_limit: Number(budgetLimit) },
+      { rotationLogPath },
+    );
+
+    return {
+      tenantId: scope.tenantId,
+      workspaceId: scope.workspaceId,
+      workspaceDir: wsDir,
+      policyPath,
+      keyringPath,
+      witnessLogPath,
+    };
+  }
+
+  _requirePartition(tenantId, workspaceId) {
+    const pKey = this._partitionKey(tenantId, workspaceId);
+    const part = this._partitions.get(pKey);
+    if (!part) {
+      throw makeTenantError('TENANT_NOT_FOUND', `Workspace partition not registered: ${pKey}`);
+    }
+    return part;
+  }
+
+  forScope({ tenantId, workspaceId, principalId }) {
+    const scope = validateTenantScope({ tenantId, workspaceId, principalId });
+    if (!scope.principalId) {
+      throw makeTenantError('INVALID_TENANT_SCOPE', 'principalId is required for scoped broker handle');
+    }
+    const part = this._requirePartition(scope.tenantId, scope.workspaceId);
+    if (part.allowedPrincipals && !part.allowedPrincipals.has(scope.principalId)) {
+      throw makeTenantError(
+        'CROSS_TENANT_ACCESS_DENIED',
+        `Principal '${scope.principalId}' is not authorized for ${scope.tenantId}:${scope.workspaceId}`,
+        { tenant_id: scope.tenantId, workspace_id: scope.workspaceId, principal_id: scope.principalId },
+      );
+    }
+
+    const callerScope = Object.freeze({
+      tenantId: scope.tenantId,
+      workspaceId: scope.workspaceId,
+      principalId: scope.principalId,
+    });
+
+    return Object.freeze({
+      scope: callerScope,
+
+      getWorkspaceDir(targetScope = null) {
+        assertScopeBoundary(callerScope, targetScope, 'workspace_dir');
+        return part.wsDir;
+      },
+
+      getPolicy(targetScope = null) {
+        assertScopeBoundary(callerScope, targetScope, 'policy_read');
+        return JSON.parse(JSON.stringify(part.policy));
+      },
+
+      getBudget(targetScope = null) {
+        assertScopeBoundary(callerScope, targetScope, 'budget_read');
+        return part.coordinator._withLock(() => {
+          part.coordinator._verifyAndLoadLocked();
+          const b = part.coordinator.ledger.budget;
+          return {
+            limit: b.total_limit,
+            reserved: b.reserved,
+            spent: b.committed,
+            committed: b.committed,
+            available: b.total_limit - b.reserved - b.committed,
+          };
+        });
+      },
+
+      explainAction(action, targetScope = null) {
+        assertScopeBoundary(callerScope, targetScope, 'policy_explain');
+        const budget = this.getBudget();
+        return explainPolicyDecision(part.policy, action, {
+          tenantId: callerScope.tenantId,
+          workspaceId: callerScope.workspaceId,
+          principalId: callerScope.principalId,
+          budgetRemaining: budget.available,
+        });
+      },
+
+      async executeAction({
+        idempotencyKey,
+        server = 'broker',
+        tool,
+        target = '',
+        args = {},
+        cost = 0,
+        approval,
+        targetScope = null,
+      }) {
+        assertScopeBoundary(callerScope, targetScope, 'action_execute');
+        const scopedKey = scopedIdempotencyKey({
+          tenantId: callerScope.tenantId,
+          workspaceId: callerScope.workspaceId,
+          idempotencyKey,
+        });
+
+        const budget = this.getBudget();
+        const explained = explainPolicyDecision(
+          part.policy,
+          { op: tool, args, cost },
+          {
+            tenantId: callerScope.tenantId,
+            workspaceId: callerScope.workspaceId,
+            principalId: callerScope.principalId,
+            budgetRemaining: budget.available,
+          },
+        );
+        if (explained.decision === 'DENY') {
+          const isBudget = explained.reasons.some((r) => r.code === 'BUDGET_EXCEEDED' || r.code === 'BUDGET_LIMIT_EXCEEDED');
+          const errCode = isBudget ? 'TENANT_QUOTA_EXCEEDED' : (explained.reasons[0]?.code || 'POLICY_DENIED');
+          return {
+            ok: false,
+            code: errCode,
+            decision: 'DENY',
+            explanation: explained,
+          };
+        }
+
+        const res = await part.coordinator.executeTransaction({
+          idempotency_key: scopedKey,
+          server,
+          tool,
+          target,
+          args,
+          cost,
+          principal_id: callerScope.principalId,
+          approval,
+        });
+
+        if (!res.ok && res.code === 'BUDGET_EXCEEDED') {
+          return { ...res, code: 'TENANT_QUOTA_EXCEEDED', tx_code: 'BUDGET_EXCEEDED' };
+        }
+
+        appendSignedWitnessEntry(
+          part.witnessLogPath,
+          part.keyringPath,
+          {
+            event: res.ok ? 'ACTION_COMMITTED' : 'ACTION_REJECTED',
+            tenant_id: callerScope.tenantId,
+            workspace_id: callerScope.workspaceId,
+            principal_id: callerScope.principalId,
+            scoped_idempotency_key: scopedKey,
+            tool,
+            cost,
+            ok: Boolean(res.ok),
+            code: res.code || null,
+          },
+          { rotationLogPath: part.rotationLogPath },
+        );
+
+        return { ...res, scoped_idempotency_key: scopedKey, explanation: explained };
+      },
+
+      readReceipt(idempotencyKey, targetScope = null) {
+        assertScopeBoundary(callerScope, targetScope, 'receipt_read');
+        const scopedKey = scopedIdempotencyKey({
+          tenantId: callerScope.tenantId,
+          workspaceId: callerScope.workspaceId,
+          idempotencyKey,
+        });
+        const tx = part.coordinator.getTransaction(scopedKey);
+        if (!tx) return null;
+        return { ...tx, tenant_id: callerScope.tenantId, workspace_id: callerScope.workspaceId };
+      },
+
+      verifyWitness(targetScope = null) {
+        assertScopeBoundary(callerScope, targetScope, 'witness_verify');
+        const pubKr = extractPublicWitnessKeyring(part.keyringPath);
+        const rotLines = readFileSync(part.rotationLogPath, 'utf8').split('\n').filter(Boolean);
+        const logLines = existsSync(part.witnessLogPath)
+          ? readFileSync(part.witnessLogPath, 'utf8').split('\n').filter(Boolean)
+          : [];
+        return verifySignedWitnessChainOffline(logLines, pubKr, rotLines);
       },
     });
   }

@@ -164,7 +164,7 @@ function initSteps(v,d,P,profile,client){
   say('  client snippet    '+join(P.client,snippet.file)+'  ('+client+'; nothing outside the workspace was changed)');
   say('  practice repo     '+bare);
   say('');say(profile==='light'?LAYER1_NOTICE:strictSteps(w,P));say('');
-  say('Next: node bin/guard.mjs try --dir '+d+'   (then: node bin/guard.mjs doctor --dir '+d+')');
+  say('Next: node bin/guard.mjs try --dir '+d+'   (add --yes in non-TTY shells; then: node bin/guard.mjs doctor --dir '+d+')');
   say('MCP client: start the Broker with  node bin/guard.mjs up --dir '+d+'  and add '+join(P.client,snippet.file)+' to your client'+(profile==='light'?'':' (after the strict-profile steps above)')+'.');
   return 0;
 }

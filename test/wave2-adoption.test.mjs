@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, chmodSync } from 'node:fs';
-import { join } from 'node:path';
+import { join , resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   parseShadowLog,
@@ -32,7 +32,7 @@ import { createHttpSurfaceServer } from '../src/http/http-surface.mjs';
 import { createActuatorEngine } from '../src/actuate.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
-const TMP_BASE = join(ROOT, '.tmp-run');
+const TMP_BASE = process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp') ? resolve(process.env.TMPDIR) : join(ROOT, '.tmp-run');
 
 function makeTempDir(prefix) {
   mkdirSync(TMP_BASE, { recursive: true, mode: 0o700 });

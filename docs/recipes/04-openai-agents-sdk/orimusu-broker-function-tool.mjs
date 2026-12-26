@@ -1,4 +1,4 @@
-// OpenAI Agents SDK-style function tool that routes every call through ORIMUSU Broker v0.6.0-rc1
+// OpenAI Agents SDK-style function tool that routes every call through ORIMUSU Broker v0.6.0-rc2
 // (loopback HTTP API via the zero-dependency JS SDK). Zero external dependencies.
 //
 // The OpenAI Agents SDK defines a function tool with { name, description, parameters, execute } and

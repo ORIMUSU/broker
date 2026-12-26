@@ -7,20 +7,20 @@
 //    SELECT ... FOR UPDATE adapter matching docs/POSTGRESQL-SCHEMA.sql.
 import { createHash } from 'node:crypto';
 import {
-  appendFileSync,
   closeSync,
   existsSync,
   fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
   writeSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import {
+  atomicWriteFsync,
+  cleanupDeadTmpFiles,
+  withProcessLock,
+} from './process-lock.mjs';
 import { validateTenantId } from './tenant-isolation.mjs';
 
 function makeStoreError(code, message, detail = {}) {
@@ -32,22 +32,6 @@ function makeStoreError(code, message, detail = {}) {
 
 function sha256Hex(data) {
   return createHash('sha256').update(data).digest('hex');
-}
-
-function sleepSyncMs(ms) {
-  const sab = new SharedArrayBuffer(4);
-  const ia = new Int32Array(sab);
-  Atomics.wait(ia, 0, 0, ms);
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e && e.code === 'EPERM';
-  }
 }
 
 export function isStrictFencingToken(tok) {
@@ -114,66 +98,92 @@ export class FileAtomicDistributedStore extends DistributedStore {
     this.lockPath = join(this.stateDir, 'store.lock');
     this.statePath = join(this.stateDir, 'store-state.json');
     this.walPath = join(this.stateDir, 'store-wal.jsonl');
+    this._recoveryDiagnostics = {
+      stale_locks_reclaimed: 0,
+      torn_wal_tails_recovered: 0,
+      dead_tmp_files_cleaned: 0,
+    };
+  }
+
+  getRecoveryDiagnostics() {
+    return { ...this._recoveryDiagnostics };
   }
 
   _withExclusiveLock(fn) {
-    const deadline = Date.now() + this.lockTimeoutMs;
-    let acquired = false;
-    let fd = null;
+    return withProcessLock(
+      this.lockPath,
+      ({ staleReclaimed }) => {
+        if (staleReclaimed) {
+          this._recoveryDiagnostics.stale_locks_reclaimed += 1;
+        }
+        return fn();
+      },
+      {
+        timeoutMs: this.lockTimeoutMs,
+        corruptGraceMs: Math.min(250, Math.max(50, Math.floor(this.staleLockMs / 20))),
+        timeoutCode: 'STORE_LOCK_TIMEOUT',
+      },
+    );
+  }
 
-    while (!acquired) {
-      try {
-        fd = openSync(this.lockPath, 'wx', 0o600);
-        const payload = JSON.stringify({ pid: process.pid, acquired_at_ms: Date.now() }) + '\n';
-        writeSync(fd, payload);
-        fsyncSync(fd);
-        closeSync(fd);
-        fd = null;
-        acquired = true;
-      } catch (err) {
-        if (fd !== null) {
-          try { closeSync(fd); } catch {}
-          fd = null;
+  _verifyAndRecoverWalLocked() {
+    if (!existsSync(this.walPath)) return;
+    const raw = readFileSync(this.walPath, 'utf8');
+    if (raw.length === 0) return;
+
+    const endsWithNewline = raw.endsWith('\n');
+    const parts = raw.split('\n');
+    // If file ends with '\n', trailing split element is '' -> drop it.
+    if (endsWithNewline) parts.pop();
+    if (parts.length === 0) return;
+
+    const validLines = [];
+    for (let i = 0; i < parts.length; i++) {
+      const line = parts[i];
+      const isLast = i === parts.length - 1;
+      if (line.trim() === '') {
+        if (!isLast) {
+          throw makeStoreError('STORE_WAL_CORRUPTED', `Blank/corrupted WAL line at index ${i + 1}`, { line_index: i + 1 });
         }
-        if (err && err.code === 'EEXIST') {
-          // Check stale lock (dead process or expired lock)
-          try {
-            const raw = readFileSync(this.lockPath, 'utf8');
-            const info = JSON.parse(raw);
-            const age = Date.now() - Number(info.acquired_at_ms || 0);
-            if ((info.pid && !isPidAlive(info.pid)) || age > this.staleLockMs) {
-              try { unlinkSync(this.lockPath); } catch {}
-              continue;
-            }
-          } catch {
-            try {
-              const st = statSync(this.lockPath);
-              if (Date.now() - st.mtimeMs > this.staleLockMs) {
-                try { unlinkSync(this.lockPath); } catch {}
-                continue;
-              }
-            } catch {}
-          }
-          if (Date.now() >= deadline) {
-            throw makeStoreError('STORE_LOCK_TIMEOUT', 'Timed out acquiring exclusive distributed store lock');
-          }
-          sleepSyncMs(3 + (process.pid % 7));
-        } else {
-          throw err;
-        }
+        continue;
       }
-    }
-
-    try {
-      return fn();
-    } finally {
       try {
-        unlinkSync(this.lockPath);
-      } catch {}
+        JSON.parse(line);
+        validLines.push(line);
+      } catch {
+        if (!isLast || endsWithNewline) {
+          // Middle-of-WAL corruption OR newline-terminated trailing corruption is NEVER silently hidden -> Fail-Closed!
+          throw makeStoreError(
+            'STORE_WAL_CORRUPTED',
+            !isLast
+              ? `Corrupted WAL JSON at non-trailing line ${i + 1}`
+              : `Corrupted newline-terminated trailing WAL JSON at line ${i + 1}`,
+            { line_index: i + 1, ends_with_newline: endsWithNewline },
+          );
+        }
+        // Trailing partial/torn line (e.g. SIGKILL mid-writeSync before state rename):
+        // Recover cleanly while appending an explicit audited recovery record (never hide data loss).
+        const discardedBytes = Buffer.byteLength(line, 'utf8');
+        const discardedSha = sha256Hex(line);
+        const recoveryEntry = JSON.stringify({
+          ts_ms: Date.now(),
+          pid: process.pid,
+          op: 'WAL_TORN_TAIL_RECOVERED',
+          discarded_bytes: discardedBytes,
+          discarded_sha256: discardedSha,
+        });
+        const repaired = [...validLines, recoveryEntry].join('\n') + '\n';
+        atomicWriteFsync(this.walPath, repaired, { mode: 0o600, tmpPrefix: '.wal-tmp-' });
+        this._recoveryDiagnostics.torn_wal_tails_recovered += 1;
+      }
     }
   }
 
   _loadStateLocked() {
+    this._recoveryDiagnostics.dead_tmp_files_cleaned += cleanupDeadTmpFiles(this.stateDir, [
+      'store-state.tmp.',
+      '.wal-tmp-',
+    ]);
     if (!existsSync(this.statePath)) {
       // [H-C1-1] A surviving WAL means this store was initialized. Missing state is corruption,
       // not a fresh empty store. Resetting fencing_seq to 0 would fail open.
@@ -204,6 +214,7 @@ export class FileAtomicDistributedStore extends DistributedStore {
     if (computed !== envelope.state_sha256) {
       throw makeStoreError('STORE_STATE_CORRUPTED', 'Distributed store state SHA-256 mismatch');
     }
+    this._verifyAndRecoverWalLocked();
     const s = envelope.state;
     return {
       schema_version: s.schema_version || 1,
@@ -225,7 +236,7 @@ export class FileAtomicDistributedStore extends DistributedStore {
       closeSync(walFd);
     }
 
-    // 2. Write state to temp file + fsync + atomic rename
+    // 2. Write state to temp file + fsync + atomic rename + dir fsync
     const plainState = {
       schema_version: state.schema_version,
       fencing_seq: state.fencing_seq,
@@ -237,15 +248,10 @@ export class FileAtomicDistributedStore extends DistributedStore {
       state: plainState,
       state_sha256: sha256Hex(JSON.stringify(plainState)),
     };
-    const tmpPath = join(this.stateDir, `store-state.tmp.${process.pid}.${Date.now()}`);
-    const tmpFd = openSync(tmpPath, 'w', 0o600);
-    try {
-      writeSync(tmpFd, JSON.stringify(envelope, null, 2) + '\n');
-      fsyncSync(tmpFd);
-    } finally {
-      closeSync(tmpFd);
-    }
-    renameSync(tmpPath, this.statePath);
+    atomicWriteFsync(this.statePath, JSON.stringify(envelope, null, 2) + '\n', {
+      mode: 0o600,
+      tmpPrefix: 'store-state.tmp.',
+    });
   }
 
   _assertFencingLocked(state, tenantId, resourceKey, fencingToken) {

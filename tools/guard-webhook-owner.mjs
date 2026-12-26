@@ -12,7 +12,8 @@
 import {connect} from 'node:net';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
-const a=process.argv.slice(2);const i=a.indexOf('--socket');if(i<0||!a[i+1])fail('need --socket /abs/sock');
+const a=process.argv.slice(2);if(a.includes('--help')||a.includes('-h')){process.stdout.write('Usage: guard-webhook-owner --socket /abs/sock <health | unknown | resolve <attempt_id> delivered|not_delivered | verify-screen <file> <screen_k> | actuate-pending>\n');process.exit(0);}
+const i=a.indexOf('--socket');if(i<0||!a[i+1])fail('need --socket /abs/sock');
 const sock=a[i+1];const rest=a.filter((_,k)=>k!==i&&k!==i+1);
 function fail(m){process.stderr.write(m+'\n');process.exit(2);}
 function rpc(req){return new Promise((res,rej)=>{const c=connect(sock);let b='';c.setEncoding('utf8');

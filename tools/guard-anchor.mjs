@@ -26,6 +26,7 @@ import {anchorPathOf} from '../src/actuator-journal.mjs';
 import {createWitnessAnchorSink} from '../src/anchor/witness.mjs';
 import {compareWithLocal} from '../src/anchor/sink.mjs';
 import {verifyWitnessDir,verifyGitAnchor,claimsOf} from '../src/anchor/tier2-verify.mjs';
+if(process.argv.slice(2).some((x)=>x==='--help'||x==='-h')){process.stdout.write('Usage: guard-anchor verify --journal /abs/actuator-journal.jsonl --key /abs/evidence.key [--witness-dir /abs/dir --witness-key /abs/witness.key] [--git-dir /abs/anchor.git] [--json]\n');process.exit(0);}
 let json=false;
 const out=(o,code)=>{process.stdout.write(json?JSON.stringify(o)+'\n':(o.ok?'OK':'FAILED')+' '+Object.entries(o).filter(([k])=>k!=='ok').map(([k,v])=>k+'='+(typeof v==='object'?JSON.stringify(v):v)).join(' ')+'\n');process.exit(code);};
 const bad=(code)=>out({ok:false,code},2);

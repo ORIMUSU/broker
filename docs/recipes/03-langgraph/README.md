@@ -1,15 +1,15 @@
-# LangGraph-style tool node + ORIMUSU Broker v0.6.0-rc1 — 5-minute recipe
+# LangGraph-style tool node + ORIMUSU Broker v0.6.0-rc2 — 5-minute recipe
 
 Route a LangGraph agent's tool calls through ORIMUSU Broker's loopback HTTP API, so each call is checked against policy before it runs, and every result comes back as a receipt with the decision and the read-back status.
 
 **Honesty note:** @langchain/langgraph is not installed on the verification machine and no dependency was added. [orimusu-broker-tool-node.mjs](orimusu-broker-tool-node.mjs) is a **local stand-in that follows the LangGraph ToolNode contract**: it reads tool_calls from the last message ({ id, name, args }) and returns ToolMessage objects ({ content, tool_call_id, name, status }). The agent loop in the test is a **deterministic script of tool calls: no LLM and no API key**. It has not been run inside a real LangGraph graph.
 
 ## What you need
-- Node.js 22.15 or newer and the extracted orimusu-broker-0.6.0-rc1 release.
+- Node.js 22.15 or newer and the extracted orimusu-broker-0.6.0-rc2 release.
 - Nothing else: the Broker JS SDK (sdk/js/index.mjs) has zero dependencies.
 
 ```bash
-export BROKER=/absolute/path/to/orimusu-broker-0.6.0-rc1
+export BROKER=/absolute/path/to/orimusu-broker-0.6.0-rc2
 export RECIPE=/absolute/path/to/docs/recipes
 ```
 
@@ -32,6 +32,8 @@ node $BROKER/bin/guard.mjs http-serve --dir $HOME/.local/state/orimusu-recipe-lg
   --token-file $HOME/.local/state/orimusu-recipe-lg/http-token.json \
   --executor $RECIPE/lib/practice-executor.mjs --json
 ```
+> **Long `$HOME` path?** If `guard init` reports `GUARD_DIR_TOO_LONG` (Unix socket path length limit), use a shorter private `--dir` such as `$HOME/orimusu-ws/guard-ws` (never `/tmp`, `/var/tmp`, or `/dev/shm`).
+
 
 The server binds 127.0.0.1 only and writes a per-start 256-bit bearer token to the token file (mode 0600). The token is not printed to stdout. The executor is a **simulated** payments ledger on local disk; readback() re-reads that ledger and reports MATCH or MISMATCH.
 
@@ -43,7 +45,7 @@ Notes observed locally:
 
 ```js
 import { readFileSync } from 'node:fs';
-import * as sdk from '/absolute/path/to/orimusu-broker-0.6.0-rc1/sdk/js/index.mjs';
+import * as sdk from '/absolute/path/to/orimusu-broker-0.6.0-rc2/sdk/js/index.mjs';
 import { OrimusuBrokerToolNode } from './orimusu-broker-tool-node.mjs';
 
 const tok = JSON.parse(readFileSync(process.env.HOME + '/.local/state/orimusu-recipe-lg/http-token.json', 'utf8'));

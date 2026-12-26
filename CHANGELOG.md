@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0-rc1 — 2026-12-27 — v0.9 Hardening & Empirical Verification Release Candidate
+
+- **Hardening & Operations (Waves 1–6):** Multi-process crash recovery and lock safety, operational contracts, zero-base install & `0.6.0-rc2` state upgrade continuity, tenant isolation, policy migration, offline audit evidence bundles, long-term hardening (backup compaction, multi-step IFC flow guard, static policy invariant verifier, adaptive circuit breaker, Ed25519 delegation attenuation), and CLI `--help` / `--version` polish across all five `bin/` helpers.
+- **Empirical Verification:** Multi-process soak/fault-injection testing, offline loopback dry-run suite, and live Stripe Test Mode `COMMITTED` end-to-end verification (zero real spend, independent GET read-back, signed witness & offline evidence bundle verification, zero secret leakage).
+- **Version:** Bumped package version and current-version headings/defaults from `0.6.0-rc2` to `0.7.0-rc1`. The frozen MCP shell version (`src/mcp/tool-table.mjs`, `69eb0828`) remains `0.4.0-rc1` byte-identical.
+
 ## 0.6.0-rc2 — 2026-12-26 — Stage A–C Technical Completion Release Candidate
 
 ### Added

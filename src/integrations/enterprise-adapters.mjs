@@ -13,6 +13,8 @@ import {
   sign as cryptoSign,
   verify as cryptoVerify,
 } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 import { redactAttributes, redactString } from '../observability/telemetry.mjs';
 
 function makeEnterpriseError(code, message, detail = {}) {
@@ -312,7 +314,7 @@ export function formatCefEvent({
   name = 'BrokerAuditEvent',
   severity = 5,
   extensions = {},
-  version = '0.6.0-rc2',
+  version = '0.7.0-rc1',
 }) {
   const safeExt = redactAttributes(extensions);
   const extStr = Object.entries(safeExt)
@@ -404,4 +406,126 @@ export function verifySiemBatch(batch, { expectedPrevHash = '0'.repeat(64) } = {
     return { ok: false, code: 'SIEM_HEAD_HASH_MISMATCH' };
   }
   return { ok: true, count: lines.length, head_hash: cursor };
+}
+
+
+/**
+ * Non-fatal HTTP delivery of an exported SIEM batch (JSONL or CEF) to a local or remote SIEM collector.
+ * Enforces hard timeout and bounded retry; never throws an unhandled error into the Broker core path.
+ */
+export async function deliverSiemBatchHttp(
+  batch,
+  {
+    endpointUrl,
+    format = 'jsonl',
+    timeoutMs = 3000,
+    maxRetries = 1,
+    retryDelayMs = 30,
+    headers = {},
+    metrics = null,
+  }
+) {
+  if (!batch || typeof batch.jsonl !== 'string' || typeof batch.cef !== 'string') {
+    return { ok: false, statusCode: 0, attempts: 0, format, batch_sha256: null, errorCode: 'SIEM_BATCH_MALFORMED', errorMessage: 'Invalid SIEM batch' };
+  }
+  const fmt = format === 'cef' ? 'cef' : 'jsonl';
+  const bodyStr = fmt === 'cef' ? batch.cef : batch.jsonl;
+  const contentType = fmt === 'cef' ? 'text/plain; charset=utf-8' : 'application/x-ndjson; charset=utf-8';
+  const totalAttempts = Math.max(1, 1 + (Number(maxRetries) || 0));
+
+  let lastStatus = 0;
+  let lastErrCode = null;
+  let lastErrMsg = null;
+
+  for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+    try {
+      const res = await new Promise((resolvePromise, rejectPromise) => {
+        let parsed;
+        try {
+          parsed = new URL(endpointUrl);
+        } catch {
+          const e = new Error('Invalid SIEM endpoint URL');
+          e.code = 'SIEM_INVALID_URL';
+          rejectPromise(e);
+          return;
+        }
+        const mod = parsed.protocol === 'https:' ? https : http;
+        let settled = false;
+        const done = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          fn(val);
+        };
+        const req = mod.request(
+          {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname,
+            port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+            path: parsed.pathname + parsed.search,
+            method: 'POST',
+            headers: {
+              'content-type': contentType,
+              'content-length': String(Buffer.byteLength(bodyStr, 'utf8')),
+              'x-orimusu-batch-sha256': String(batch.batch_sha256 || ''),
+              'x-orimusu-head-hash': String(batch.head_hash || ''),
+              ...headers,
+            },
+          },
+          (resStream) => {
+            const chunks = [];
+            resStream.on('data', (c) => chunks.push(c));
+            resStream.on('end', () => done(resolvePromise, { statusCode: resStream.statusCode || 0, body: Buffer.concat(chunks).toString('utf8') }));
+            resStream.on('error', (err) => done(rejectPromise, err));
+          }
+        );
+        req.setTimeout(Math.max(10, Number(timeoutMs) || 3000), () => {
+          const err = new Error('SIEM HTTP export timed out after ' + timeoutMs + 'ms');
+          err.code = 'SIEM_TIMEOUT';
+          req.destroy(err);
+        });
+        req.on('error', (err) => done(rejectPromise, err));
+        req.write(bodyStr);
+        req.end();
+      });
+
+      lastStatus = res.statusCode;
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        if (metrics) {
+          metrics.incCounter('orimusu_siem_export_total', 'Total SIEM HTTP exports', { format: fmt, outcome: 'ok' }, 1);
+        }
+        return {
+          ok: true,
+          statusCode: res.statusCode,
+          attempts: attempt,
+          format: fmt,
+          batch_sha256: batch.batch_sha256,
+          errorCode: null,
+          errorMessage: null,
+        };
+      }
+      lastErrCode = 'SIEM_HTTP_' + res.statusCode;
+      lastErrMsg = 'SIEM collector returned HTTP ' + res.statusCode;
+      if (res.statusCode < 500 && res.statusCode !== 429) break;
+    } catch (err) {
+      lastErrCode = err?.code || 'SIEM_NETWORK_ERROR';
+      lastErrMsg = redactString(err?.message || 'SIEM network error');
+    }
+    if (attempt < totalAttempts) {
+      await new Promise((r) => setTimeout(r, Math.max(1, Number(retryDelayMs) || 30)));
+    }
+  }
+
+  if (metrics) {
+    metrics.incCounter('orimusu_siem_export_total', 'Total SIEM HTTP exports', { format: fmt, outcome: 'error' }, 1);
+    metrics.incCounter('orimusu_siem_export_errors_total', 'Total SIEM HTTP export errors', { format: fmt, code: lastErrCode || 'UNKNOWN' }, 1);
+  }
+  return {
+    ok: false,
+    statusCode: lastStatus,
+    attempts: totalAttempts,
+    format: fmt,
+    batch_sha256: batch.batch_sha256,
+    errorCode: lastErrCode,
+    errorMessage: lastErrMsg,
+  };
 }

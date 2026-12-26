@@ -15,6 +15,7 @@ import {isAbsolute,normalize} from 'node:path';
 import {lstatSync,readFileSync,writeFileSync,chmodSync} from 'node:fs';
 import {initWitness,openWitness,serveWitness} from '../src/anchor/witness-server.mjs';
 import {socketPathMax,darwinCoreZero} from '../src/platform.mjs';
+if(process.argv.slice(2).some((x)=>x==='--help'||x==='-h')){process.stdout.write('Usage: guard-anchor-witness <init|check|key-id|serve> --dir /abs/witness-dir [--socket /abs/witness.sock]\n');process.exit(0);}
 const say=(o)=>process.stdout.write(JSON.stringify(o)+'\n');
 const die=(rc,code)=>{say({ok:false,code});process.exit(rc);};
 let a;try{a=parseArgs({allowPositionals:true,options:{dir:{type:'string'},socket:{type:'string'},'allowed-uid':{type:'string'},'peercred-helper':{type:'string'},

@@ -1,14 +1,14 @@
-# OpenAI Agents SDK-style function tool + ORIMUSU Broker v0.6.0-rc1 — 5-minute recipe
+# OpenAI Agents SDK-style function tool + ORIMUSU Broker v0.6.0-rc2 — 5-minute recipe
 
 Wrap a refund function tool so every call goes through ORIMUSU Broker's loopback HTTP API. The Broker checks policy before anything runs, and the tool returns a receipt with the decision and the read-back status.
 
 **Honesty note:** @openai/agents is not installed on the verification machine and no dependency was added. [orimusu-broker-function-tool.mjs](orimusu-broker-function-tool.mjs) is a **local stand-in that follows the Agents SDK function-tool contract**: { type: "function", name, description, parameters, strict, execute }, with arguments passed as a JSON string. The runner in the test is a **deterministic script of function calls: no LLM and no API key**. It has not been run inside a real Agents SDK Runner.
 
 ## What you need
-- Node.js 22.15 or newer and the extracted orimusu-broker-0.6.0-rc1 release. The Broker JS SDK has zero dependencies.
+- Node.js 22.15 or newer and the extracted orimusu-broker-0.6.0-rc2 release. The Broker JS SDK has zero dependencies.
 
 ```bash
-export BROKER=/absolute/path/to/orimusu-broker-0.6.0-rc1
+export BROKER=/absolute/path/to/orimusu-broker-0.6.0-rc2
 export RECIPE=/absolute/path/to/docs/recipes
 ```
 
@@ -21,6 +21,8 @@ node $BROKER/bin/guard.mjs http-serve --dir $HOME/.local/state/orimusu-recipe-oa
   --token-file $HOME/.local/state/orimusu-recipe-oa/http-token.json \
   --executor $RECIPE/lib/practice-executor.mjs --json
 ```
+> **Long `$HOME` path?** If `guard init` reports `GUARD_DIR_TOO_LONG` (Unix socket path length limit), use a shorter private `--dir` such as `$HOME/orimusu-ws/guard-ws` (never `/tmp`, `/var/tmp`, or `/dev/shm`).
+
 
 [../lib/http-broker-runtime.mjs](../lib/http-broker-runtime.mjs) performs these steps with the real CLI during verification. The executor is a **simulated** payments ledger on local disk. The HTTP server reads gate.json only at startup, so restart it after policy changes.
 
@@ -28,7 +30,7 @@ node $BROKER/bin/guard.mjs http-serve --dir $HOME/.local/state/orimusu-recipe-oa
 
 ```js
 import { readFileSync } from 'node:fs';
-import * as sdk from '/absolute/path/to/orimusu-broker-0.6.0-rc1/sdk/js/index.mjs';
+import * as sdk from '/absolute/path/to/orimusu-broker-0.6.0-rc2/sdk/js/index.mjs';
 import { brokerFunctionTool } from './orimusu-broker-function-tool.mjs';
 
 const tok = JSON.parse(readFileSync(process.env.HOME + '/.local/state/orimusu-recipe-oa/http-token.json', 'utf8'));
