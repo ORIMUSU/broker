@@ -2,6 +2,25 @@
 
 **Runtime execution control for AI agents.**
 
+## 5-Minute Quickstart
+
+From a clean directory to a verified, owner-approved execution. Needs Node.js 22.15 or newer, `git`, `/usr/bin/ssh-keygen` and a C compiler (`cc`). No account, no sudo, and no runtime npm dependencies. The install step downloads `orimusu-broker@next` (`0.7.0-rc1`, Apache-2.0).
+
+```bash
+mkdir broker-quickstart && cd broker-quickstart
+npm init -y
+npm install orimusu-broker@next
+npx orimusu-broker init --dir ./guard-ws
+npx orimusu-broker try --dir ./guard-ws --yes
+npx orimusu-broker doctor --dir ./guard-ws
+```
+
+- `init` creates `./guard-ws`: a practice owner SSH key, the Broker state, a signed charter, and a practice git repository. The directory must not exist yet.
+- `try --yes` runs one protected push to that practice repository: the Broker issues an approval card, the owner key signs that exact card, the push runs, and the result is read back and checked in the journal. `--yes` signs the practice card without a prompt, so the commands also work in scripts and CI.
+- `doctor` prints `PASS`, `WARN` or `FAIL` with one next step each. It never prints a key or a token.
+
+This path uses the local `light` profile and practice data only. Before real credentials, read [QUICKSTART.md](QUICKSTART.md) and [Limitations](docs/LIMITATIONS.md). To approve from a browser instead, run `npx orimusu-broker approve --web --dir ./guard-ws`.
+
 Enforce scoped delegation before an agent acts. Require human approval where policy demands it. Verify supported outcomes directly against the target system — while the Broker holds the credentials, not the agent. In the strict profile on Linux, the Broker runs as a separate OS user to isolate service credentials from the agent.
 
 Verified against real services in recorded runs: a push and a pull request to real GitHub on 2026-12-14 ([recorded runs](docs/LIMITATIONS.md#linux-broker-pack-and-mcp-shell-040-rc1)) and a Slack post read back as `MATCH` on 2026-12-15 ([CHANGELOG.md](CHANGELOG.md)). Beyond these, on 2026-12-19 the same delegation, approval and verification engine was verified end to end against live APIs across all four action archetypes: a GitHub Issues state change, a Discord send, a Stripe Test Mode refund and an AWS S3 versioned delete ([four-archetype live API verification](docs/VERIFICATION.md#live-api-verification-of-the-four-archetypes-2026-12-19)).
