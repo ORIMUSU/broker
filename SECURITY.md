@@ -42,3 +42,11 @@ ORIMUSU Broker is a technical preview for local evaluation and is not production
 - Known limits are listed in [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/GUARANTEE-BOUNDARIES.md](docs/GUARANTEE-BOUNDARIES.md).
 
 Never include a real webhook URL in a report: a webhook URL is a bearer secret.
+
+## Known issue: concurrent use of a signed statement
+
+- Affected versions: 0.4.0-rc1 through 0.7.0-rc1.
+- Fixed in: 0.8.0-rc1.
+- Description: Concurrent actuate requests presenting the same valid owner-signed statement could execute an external v2 operation from an owner manifest more than once. This applied to operations that resolved their target synchronously. The effect was repeated execution of an operation that the owner had approved once.
+- Testing: On 0.7.0-rc1, the issue reproduced in 5 of 5 trials using an immediate test verifier. It was not observed in 20 trials using the real SSH verifier or in 10 trials through the Broker socket. These results do not prove that it cannot occur on those paths.
+- Recommendation: Upgrade to 0.8.0-rc1. Until then, send requests for affected external operations one at a time and avoid parallel retries with the same statement.
