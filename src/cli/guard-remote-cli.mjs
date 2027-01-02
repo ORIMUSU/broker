@@ -3,6 +3,7 @@
 import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
+import { gateAnchorLaunch } from '../mcp/gate-anchor.mjs';
 import { createRemoteApproveServer, isLoopbackHost, DEFAULT_REMOTE_MAX_BODY_BYTES } from '../remote/remote-approve-server.mjs';
 
 export async function remoteApproveCmd(argv, { fail, say, wsDir }) {
@@ -27,6 +28,8 @@ export async function remoteApproveCmd(argv, { fail, say, wsDir }) {
         'token-file': { type: 'string' },
         'slack-signing-secret-file': { type: 'string' },
         'max-body-bytes': { type: 'string' },
+        'anchor-config': { type: 'string' },
+        'no-anchor': { type: 'boolean' },
         json: { type: 'boolean' },
       },
     });
@@ -55,7 +58,11 @@ export async function remoteApproveCmd(argv, { fail, say, wsDir }) {
     slackSigningSecret = readFileSync(resolve(v['slack-signing-secret-file']), 'utf8').trim();
   }
 
-  const srv = createRemoteApproveServer({
+  let anchorLaunch;
+  try { anchorLaunch = gateAnchorLaunch(v); } catch (e) { fail(e.code, e.detail); }
+  let srv;
+  try { srv = createRemoteApproveServer({
+    anchorLaunch,
     dir,
     host,
     port,
@@ -71,9 +78,10 @@ export async function remoteApproveCmd(argv, { fail, say, wsDir }) {
     tokenFile: v['token-file'] ? resolve(v['token-file']) : null,
     slackSigningSecret,
     maxBodyBytes,
-  });
+  }); } catch (e) { if (typeof e?.code === 'string' && /^(MCP_|REMOTE_SIGNERS_MISMATCH|REMOTE_REVOCATION_UNPINNED)/.test(e.code) && !e.code.startsWith('MCP_PIN_')) fail(e.code, e.detail || 'check ' + dir); if (typeof e?.code === 'string' && /^(ANCHOR_|WITNESS_|GIT_|MCP_PIN_)/.test(e.code)) fail(e.code, e.detail || 'check the external anchor in broker/guard-broker.json'); throw e; }
 
-  const info = await srv.start();
+  let info;
+  try { info = await srv.start(); } catch (e) { if (typeof e?.code === 'string' && /^(ANCHOR_|MCP_HMAC_|MCP_PIN_)/.test(e.code)) fail(e.code, e.detail || 'check the external anchor in broker/guard-broker.json'); throw e; }
   if (v.json) {
     say(JSON.stringify({
       ok: true,
@@ -82,10 +90,12 @@ export async function remoteApproveCmd(argv, { fail, say, wsDir }) {
       port: info.port,
       tls: info.tls,
       mtls: info.mtls,
+      executable: info.executable,
       ...(v['token-file'] ? { token_file: resolve(v['token-file']) } : {}),
     }));
   } else {
     say('ORIMUSU Broker Remote Approval server listening on ' + info.url + (info.mtls ? ' (mTLS)' : info.tls ? ' (HTTPS)' : ''));
+    say(info.executable ? 'Approvals signed with the owner key let the MCP gate and HTTP run the card.' : 'Approvals are only recorded; set remote_approval in mcp-gate/gate.json and pin again for cards to run.');
   }
 
   await new Promise((resolveStop) => {

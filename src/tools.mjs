@@ -24,7 +24,7 @@ export const BASE_TOOLS=deepFreezeTools({
 });
 // hand-written entries above win; actuator meta adds the rest (src/tools-derived.mjs).
 // RC (MCP fixed tool table): two Broker-ONLY card tools for operations whose existing Guard tool also has an in-process path.
-//   discord_post        -> Broker discord.post. (http_send keeps its own handler and its in-process / webhook-sink paths; discord_post has NO handler,
+//   discord_post        -> Broker discord.post. (http_send keeps its own handler and its in-process / Discord webhook sink paths; discord_post has NO handler,
 //                          so the Guard's generic Broker-only handler below EXTERNAL_SEND_TOOLS is the only way it can run: actuate_prepare -> owner card
 //                          -> Broker actuate. Without a branded actuatorSink it is refused ACTUATE_VIA_BROKER_ONLY.)
 //   broker_file_delete  -> Broker file.delete (the file actuator moves the file to <root>/.trash). Same generic handler; judged like an outside send

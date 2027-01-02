@@ -20,6 +20,8 @@ export function buildStatement(f){
   // (it would need the Broker's resolveTarget before the card is issued). When present, the Broker requires it to match.
   if(typeof f.bind_sha256==='string')obj.bind_sha256=f.bind_sha256;
   if(typeof f.preview_sha256==='string')obj.preview_sha256=f.preview_sha256;
+  // the structured operation fields behind preview_sha256, so the approval views show them without reading the body text
+  if(typeof f.preview_sha256==='string'&&f.preview_obj&&typeof f.preview_obj==='object')obj.preview_obj=f.preview_obj;
   // optional op_kind: the Broker operation kind a Broker card is for (set by the Guard for every Broker operation). When present, the
   // Broker and the receiver require it to equal the operation being run.
   if(typeof f.op_kind==='string')obj.op_kind=f.op_kind;
@@ -33,6 +35,13 @@ export function buildStatement(f){
 export function parseStatement(bytes){
   const s=Buffer.from(bytes).toString('utf8');if(!s.startsWith(MAGIC))throw Error('BAD_STATEMENT');
   return JSON.parse(s.slice(MAGIC.length));
+}
+/** true unless the statement carries a preview_obj that is not the one its preview_sha256, op_kind and target name */
+export function previewObjMatches(st){
+  if(!st||!Object.hasOwn(st,'preview_obj'))return true;
+  const p=st.preview_obj,c=p&&typeof p==='object'&&!Array.isArray(p)?p.core_fields:null;
+  if(!c||typeof c!=='object'||Array.isArray(c)||typeof st.preview_sha256!=='string')return false;
+  try{return sha256(canon(p))===st.preview_sha256&&c.op_kind===st.op_kind&&c.target_id===st.recipient?.id;}catch{return false;}
 }
 export const iso=(ms)=>new Date(ms).toISOString();
 /** the operation whose Guard statement must carry the signed refund amount and currency */

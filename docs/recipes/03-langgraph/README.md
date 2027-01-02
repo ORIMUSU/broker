@@ -1,15 +1,15 @@
-# LangGraph-style tool node + ORIMUSU Broker v0.6.0-rc2 — 5-minute recipe
+# LangGraph-style tool node + ORIMUSU Broker v0.8.0-rc1 — 5-minute recipe
 
 Route a LangGraph agent's tool calls through ORIMUSU Broker's loopback HTTP API, so each call is checked against policy before it runs, and every result comes back as a receipt with the decision and the read-back status.
 
 **Honesty note:** @langchain/langgraph is not installed on the verification machine and no dependency was added. [orimusu-broker-tool-node.mjs](orimusu-broker-tool-node.mjs) is a **local stand-in that follows the LangGraph ToolNode contract**: it reads tool_calls from the last message ({ id, name, args }) and returns ToolMessage objects ({ content, tool_call_id, name, status }). The agent loop in the test is a **deterministic script of tool calls: no LLM and no API key**. It has not been run inside a real LangGraph graph.
 
 ## What you need
-- Node.js 22.15 or newer and the extracted orimusu-broker-0.6.0-rc2 release.
+- Node.js 22.15 or newer and the extracted orimusu-broker-0.8.0-rc1 release.
 - Nothing else: the Broker JS SDK (sdk/js/index.mjs) has zero dependencies.
 
 ```bash
-export BROKER=/absolute/path/to/orimusu-broker-0.6.0-rc2
+export BROKER=/absolute/path/to/orimusu-broker-0.8.0-rc1
 export RECIPE=/absolute/path/to/docs/recipes
 ```
 
@@ -28,6 +28,8 @@ node -e "const fs=require('fs');const p=process.argv[1];fs.writeFileSync(p,fs.re
 node $BROKER/bin/guard.mjs mcp wrap-config --config $HOME/.local/state/orimusu-recipe-lg/practice-upstream-client.json \
   --dir $HOME/.local/state/orimusu-recipe-lg/guard-ws --arg-rules $RECIPE/lib/refund-cap-logged.json
 # set "payments/stripe_refund": "APPROVE" in mcp-gate/gate.json classes, then:
+node $BROKER/bin/guard.mjs pin mcp --dir $HOME/.local/state/orimusu-recipe-lg/guard-ws
+node $BROKER/bin/guard.mjs pin http --dir $HOME/.local/state/orimusu-recipe-lg/guard-ws --executor $RECIPE/lib/practice-executor.mjs
 node $BROKER/bin/guard.mjs http-serve --dir $HOME/.local/state/orimusu-recipe-lg/guard-ws --port 0 \
   --token-file $HOME/.local/state/orimusu-recipe-lg/http-token.json \
   --executor $RECIPE/lib/practice-executor.mjs --json
@@ -38,14 +40,14 @@ node $BROKER/bin/guard.mjs http-serve --dir $HOME/.local/state/orimusu-recipe-lg
 The server binds 127.0.0.1 only and writes a per-start 256-bit bearer token to the token file (mode 0600). The token is not printed to stdout. The executor is a **simulated** payments ledger on local disk; readback() re-reads that ledger and reports MATCH or MISMATCH.
 
 Notes observed locally:
-- The HTTP server reads gate.json at startup. Restart it after changing the policy.
+- The HTTP server reads gate.json at startup. After changing the policy, run guard pin mcp and guard pin http again and restart the server.
 - Until payments/stripe_refund is classified, calls are denied with MCP_TOOL_UNKNOWN.
 
 ## 2. Use the tool node (about 2 minutes)
 
 ```js
 import { readFileSync } from 'node:fs';
-import * as sdk from '/absolute/path/to/orimusu-broker-0.6.0-rc2/sdk/js/index.mjs';
+import * as sdk from '/absolute/path/to/orimusu-broker-0.8.0-rc1/sdk/js/index.mjs';
 import { OrimusuBrokerToolNode } from './orimusu-broker-tool-node.mjs';
 
 const tok = JSON.parse(readFileSync(process.env.HOME + '/.local/state/orimusu-recipe-lg/http-token.json', 'utf8'));
@@ -65,8 +67,8 @@ console.log(out.messages[0].content);
 |---|---|
 | USD 2500 (within the 5000-cent cap) | status "executed", decision "LOGGED", readback.status "MATCH" |
 | USD 7500 (over the cap) | status "pending_approval", risk "HIGH", card_id; nothing executed |
-| amount -5 | status "denied", HTTP 403, NON_POSITIVE_REFUND_AMOUNT, do_not_retry true |
-| currency EUR | status "denied", HTTP 403, UNSUPPORTED_CURRENCY, do_not_retry true |
+| amount -5 | status "denied", HTTP 403, MCP_ARG_RULE_DENIED (NON_POSITIVE_REFUND_AMOUNT), do_not_retry true |
+| currency EUR | status "denied", HTTP 403, MCP_ARG_RULE_DENIED (UNSUPPORTED_CURRENCY), do_not_retry true |
 | tool not registered in the node | TOOL_NOT_REGISTERED (refused locally, never sent) |
 
 The over-cap card is approved by the owner outside the agent (guard mcp approve or guard approve --web). Then tools.executeApproved(card_id, args_sha256) executes it once. Executing before approval fails with 409 CARD_NOT_APPROVED, a second execution fails with 409 CARD_ALREADY_USED, and a wrong args digest fails with 409 WYSIWYS_MISMATCH. If the owner denies the card, the same call stays refused (403 OWNER_DENIED, do_not_retry).
@@ -91,6 +93,7 @@ The policy is ../lib/refund-cap-logged.json: the shipped presets/refund-cap.json
 ## Troubleshooting
 - GUARD_DIR_TOO_LONG: the practice workspace path is too long for the Broker Unix socket limit (107 bytes on Linux, 103 bytes on macOS). The verify script picks a short private temporary directory automatically (ORIMUSU_RECIPE_TMP, then TMPDIR, then $HOME/.cache/orimusu-recipe-tmp, then a short fallback such as <repo>/.r) and, if none fits, prints one line and exits 1. Point it at a short private directory, for example: `ORIMUSU_RECIPE_TMP=$PWD/.r node $RECIPE/03-langgraph/verify.mjs`. For the manual setup, use a short PRACTICE directory instead of a long $HOME path.
 - 401: wrong or stale bearer token. The token changes on every http-serve start; re-read the token file.
-- MCP_TOOL_UNKNOWN: classify the tool in gate.json and restart http-serve.
+- MCP_TOOL_UNKNOWN: classify the tool in gate.json, pin again and restart http-serve.
+- MCP_TOOL_NOT_PINNED or MCP_PIN_STALE: run guard pin mcp --dir <ws> and guard pin http --dir <ws> --executor <executor>.
 - GUARD_DIR_SHARED_TEMP: the workspace is under /tmp, /var/tmp or /dev/shm; use a private directory.
 - TypeError about baseUrl: the SDK only accepts http://127.0.0.1:<port>.

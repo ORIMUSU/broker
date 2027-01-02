@@ -1,41 +1,172 @@
-# ORIMUSU Broker — 19-Domain Full Gap Audit (2026-12-26)
+# ORIMUSU Broker — 19-Domain Review
 
-This audit evaluates all 19 operational and security domains of ORIMUSU Broker on branch `v09-ga-hardening-20261226` (isolated from the published `0.6.0-rc2` baseline). Every domain is classified strictly into:
+This review rates 19 operational and security domains of ORIMUSU Broker on two separate scales: how far a capability is **implemented** on the normal entries, and how far it has been **verified**. The file name and the domain numbers are kept from the review of 2026-12-26. That earlier review cited several modules that no normal entry reached; this version replaces it and describes `0.8.0-rc1`.
 
-- **Verified (Waves 1–4 / Stage A–C)**: Local/loopback capabilities already implemented and adversarially verified prior to Wave 5.
-- **Category A (Implemented & Verified in Wave 5)**: Long-term architectural capabilities that require zero external credentials, zero paid infrastructure, and zero human release approval, and have now been built and adversarially verified locally in Wave 5.
-- **Category B (Deferred — External Dependency / Tier 3 / Human Decision)**: Capabilities that cannot be honestly verified locally without real external SaaS credentials, external hardware/KMS, multi-host physical fault injection, non-Linux native hosts, or explicit human authorization.
+Normal entries are the Broker socket of `guard up` (`actuate`, `actuate_prepare`), the MCP gate command written by `guard mcp wrap-config`, `guard http-serve`, and the `guard` CLI.
 
-## Summary Classification Matrix (All 19 Domains)
+## Scales
 
-| # | Domain | Status | Evidence Modules | Remaining Scope / Category B Deferral Reason |
+**Implementation**
+
+| Level | Meaning |
+|---|---|
+| Default | Active on the normal entries of a workspace created by `guard init`. |
+| Opt-in | Reached through a normal entry or a `guard` command once the owner configures or runs it. |
+| Partial | Reached through a normal entry, but only on some entries or only in part of the domain's scope. |
+| Repository only | Available in the source repository and not in the package. |
+| Not provided | Not implemented. |
+
+**Verification**
+
+| Level | Meaning |
+|---|---|
+| Measured | Cases in the [attack matrix](WAVE1-MATRIX-REPORT.md) and the [conformance kit](CONFORMANCE-KIT.md), which run through the normal entries. |
+| Entry test | A test in the source repository drives the `guard` CLI, the Broker process or another normal entry. |
+| Component test | A test in the source repository calls a module or the actuator engine directly. |
+| Not verified | No result for this tree. |
+
+All results are offline results on Linux. The measured figures are default **90 / 90**, opt-in **37 / 37** and legitimate **30 / 30** in the attack matrix, and **13 / 13** conformance suites from an extracted npm package. The `test/` files named below are in the source repository only and are not shipped in the package. A domain can have several levels; the table gives the main one and the notes below give the rest.
+
+## Summary
+
+| # | Domain | Implementation | Verification | Main remaining gap |
 |---|---|---|---|---|
-| 1 | Entry Admission & Argument Policy | Verified (Waves 1–2) | `src/mcp/arg-policy.mjs`, `src/policy.mjs`, `src/nonoverridable.mjs` | None locally; production rule authoring belongs to operator deployments. |
-| 2 | 7-Domain Actuator Catalog & 7 Hard-Deny Operations | Verified (Wave 2 / Stage B) | `src/actuators/domain-catalog.mjs`, `src/actuators/manifest.mjs` | None; the 7 out-of-scope hard-denied operations remain permanently non-overridable. |
-| 3 | Delegation, Approval & Attenuated Sub-Agent Authority | Verified + **Category A (Wave 5)** | `src/delegation.mjs`, `src/remote/multi-approver.mjs`, `src/security/delegation-attenuation.mjs` | Wave 5 added Ed25519 monotonically attenuated `root -> sub1 -> sub2` chains with budget/TTL/action/workspace narrowing, depth caps, hard-deny blocking, and parent revocation cascade. |
-| 4 | Multi-Step Information Flow Control (IFC) & Taint Propagation | Verified + **Category A (Wave 5)** | `src/labels.mjs`, `src/flow.mjs`, `src/security/ifc-taint.mjs`, `src/security/ifc-flow-guard.mjs` | Wave 5 added transitive multi-step graph propagation of `SECRET`, `PII`, `UNTRUSTED_EXTERNAL`, and `TENANT:<id>` across steps and variables with fail-closed egress, privilege-escalation, and cross-tenant blocking. |
-| 5 | Outbound DLP & Secret Redaction | Verified (Waves 2–4 + Wave 5 R2) | `src/security/dlp.mjs`, `src/security/evidence-bundle.mjs` | Wave 5 closed `[L-V09-W4-R2-1]` with recursive JSON/JSONL sensitive-key (including camelCase) leak detection in `scanForSecretLeaks`. |
-| 6 | 10-Stage Transaction Control, Idempotency & Independent Read-Back | Verified locally + **Category B** | `src/security/tx-coordinator.mjs`, `src/actuate.mjs` | **Category B**: Real external SaaS write success paths (GitHub, Slack, AWS S3, etc.) beyond Stripe Test Mode require live credentials and explicit approval. |
-| 7 | Strict Process Isolation & Credential Containment | Verified (Linux) + **Category B** | `src/security/strict-sandbox.mjs`, `src/set-nondumpable.c`, `src/broker-peercred.c` | **Category B**: macOS strict mode and native Windows (`GUARD_UNSUPPORTED_OS`) require non-Linux native hosts and OS-specific kernel sandboxes. |
-| 8 | Multi-Process Crash Recovery, Locking & Durable State | Verified (Single-Host Linux) + **Category B** | `src/security/process-lock.mjs`, `src/security/distributed-store.mjs`, `src/security/distributed-coordinator.mjs` | **Category B**: Multi-host distributed consensus, network filesystems, real physical power-loss durability, and live PostgreSQL clusters require external multi-host infrastructure. |
-| 9 | Backup, Restore & WAL Compaction Integrity | **Category A (Wave 5)** | `src/security/backup-compaction.mjs`, `src/security/distributed-store.mjs` | Wave 5 implemented lock-coordinated atomic WAL compaction (preserving committed keys, unknown txs, and budgets) and Ed25519-signed SHA-256 backup/restore rejecting 1-byte tampering and symlinks. |
-| 10 | Multi-Tenant, Multi-Workspace & Multi-Principal Isolation | Verified (Wave 4 / R2) | `src/security/tenant-isolation.mjs` | None locally; `realpathSync` containment, namespaced idempotency keys, isolated budgets, and per-workspace witness chains verified. |
-| 11 | Policy Lifecycle, Migration Safety & Static Invariant Verification | Verified + **Category A (Wave 5)** | `src/security/policy-migration.mjs`, `src/security/policy-verifier.mjs` | Wave 5 added deterministic static verification catching 7 hard-deny bypasses (direct & wildcard), normalized/raw-JSON duplicate & contradictory rules, shadowed rules, invalid budgets, and relaxed `default_decision`. |
-| 12 | Witness Anchoring, Key Rotation & Offline Audit Evidence | Verified locally + **Category B** | `src/security/witness-anchor.mjs`, `src/security/evidence-bundle.mjs`, `tools/evidence-bundle.mjs` | **Category B**: Deployed external witness under a dedicated OS user, cloud WORM storage, and public transparency log (e.g. Rekor) require privileged external infrastructure. |
-| 13 | Backpressure, Rate Limiting, Velocity Budgets & Adaptive Circuit Breaker | Verified + **Category A (Wave 5)** | `src/security/velocity-budget.mjs`, `src/security/backpressure.mjs`, `src/security/circuit-breaker.mjs` | Wave 5 added persistent `AdaptiveCircuitBreaker` tripping `OPEN` on failure-rate, consecutive-failure, denial-spike, and budget burn-rate anomalies with restart persistence and `HALF_OPEN` probe recovery. |
-| 14 | Runtime Behavioral Monitoring & Emergency Kill-Switch | Verified (Wave 3) | `src/security/runtime-monitor.mjs`, `src/security/kill-switch.mjs` | None locally; behavioral drift detection and immediate fail-closed kill-switch verified. |
-| 15 | Generic Action Adapters (HTTP/REST, Webhook & Local CLI) | Verified (Loopback) + **Category B** | `src/integrations/generic-action-adapters.mjs` | **Category B**: End-to-end validation against real public-internet hosts and real external DNS rebinding requires external network targets outside local isolation. |
-| 16 | Observability, Tracing & Enterprise Identity/SIEM Contracts | Verified (Local) + **Category B** | `src/observability/telemetry.mjs`, `src/integrations/enterprise-adapters.mjs` | **Category B**: Live external KMS/HSM hardware (Vault/AWS KMS network calls), live enterprise OIDC IdP, and remote SIEM ingestion require external paid services and credentials. |
-| 17 | Governance Invariants & Supply-Chain Integrity | Verified locally + **Category B** | `src/security/governance-invariants.mjs`, `tools/check-governance-invariants.mjs`, `tools/generate-supply-chain.mjs` | **Category B**: Cryptographic release attestation signing and public registry/release publication require production signing keys and human release approval. |
-| 18 | Conformance Kit, Adversarial Attack Matrix & Clean Onboarding | Verified (Waves 1–4 + Wave 5 R2) | `tools/conformance-kit.mjs`, `tools/run-matrix.mjs`, `docs/V09-OPERATIONS.md` | Wave 5 closed `[L-V09-W4-R2-2]` so all 3 `TMPDIR` modes leave zero `.tmp-run` residue. |
-| 19 | Production Deployment, External Release & Human-Authorized Operations | **Category B** | `docs/LIMITATIONS.md`, `docs/STRICT-DEPLOY.md`, `docs/PLATFORM-COMPATIBILITY.md` | **Category B**: External GitHub/npm release publication, production key cutover, paid infrastructure provisioning, and real-counterpart pilot runs require explicit human authorization. |
+| 1 | Entry Admission & Argument Policy | Default; argument rules opt-in | Measured | Operators write their own rules |
+| 2 | Actuator Catalog & 7 Hard-Deny Operations | Partial | Measured for one added operation; component test for hard-deny | Hard-deny on the gate and HTTP needs a declared `op_kind` |
+| 3 | Delegation, Approval & Narrowed Authority | Default; chains and remote approval opt-in | Measured; chains by entry and component tests | No live multi-party quorum |
+| 4 | Information-Flow Control | Default; named sources opt-in | Measured | Tool-name estimate; first 4 MiB of output |
+| 5 | Outbound DLP | Default; PII opt-in | Measured | Pattern-based detection |
+| 6 | Execution Lifecycle, Idempotency & Read-Back | Default | Measured; crash and `UNKNOWN` by entry and component tests | No live external service run on this tree |
+| 7 | Strict Process Isolation & Credential Containment | Opt-in (Linux) | Measured for the agent sandbox; entry test for strict setup | No run with two real OS users or production containers |
+| 8 | Multi-Process Crash Recovery, Locking & Durable State | Default (one host) | Measured for restarts; component test for locking | Network filesystems and power loss |
+| 9 | Backup, Restore & Compaction | Opt-in (`guard backup`) | Entry test | Recovery needs an external anchor |
+| 10 | Tenant Scoping | Opt-in, partial | Measured | Not full multi-tenant isolation |
+| 11 | Policy Lifecycle & Verification | Default verification; lifecycle commands opt-in | Entry test | Shadowed or contradictory rules only warn |
+| 12 | Witness Anchoring, Key Rotation & Evidence | Opt-in | Measured for witnesses; entry and component tests otherwise | No external witness under a dedicated user |
+| 13 | Load Limits, Budgets & Circuit Breaker | Default load limit and breaker; budgets opt-in | Measured; breaker by entry test | Breaker state is in memory; no breaker on the MCP gate |
+| 14 | Runtime Monitoring & Kill Switch | Default | Measured | HTTP results are not monitored |
+| 15 | Custom Operations | Opt-in | Entry test | External adapters are not restricted in where they connect |
+| 16 | Metrics & Notifications | Opt-in | Measured for `guard-metrics`; entry test for `notify` | No collector delivery, tracing, KMS, OIDC or SIEM |
+| 17 | Governance Invariants & Supply Chain | Opt-in check; supply-chain output repository only | Measured (source check); component test for supply chain | No signed release attestation |
+| 18 | Conformance Kit, Attack Matrix & Onboarding | Opt-in tools; default onboarding | Measured | Human onboarding time not measured |
+| 19 | Production Deployment & Release | Partial | Entry test for kit wiring | No production deployment or release of this tree |
 
-## Category A Capabilities Delivered in Wave 5
+## Domains
 
-1. **Multi-Step IFC & Transitive Taint Propagation** (`src/security/ifc-flow-guard.mjs`): Tracks `SECRET`, `PII`, `UNTRUSTED_EXTERNAL`, and `TENANT:<id>` across multi-hop step/variable graphs; blocks sensitive external egress, untrusted privilege/approval escalation, and cross-tenant mixing fail-closed (`IFC_FLOW_VIOLATION`); supports single-use Ed25519-signed declassification with replay rejection and SHA-256-sealed state persistence.
-2. **Monotonically Attenuated Sub-Agent Delegation** (`src/security/delegation-attenuation.mjs`): Ed25519-signed `root -> sub1 -> sub2` chains enforcing monotonic narrowing of allowed actions, budget, TTL, and workspace scope; rejects hard-denied ops, wildcards, depth overflow, and revoked ancestors fail-closed.
-3. **Static Policy Invariant & Contradiction Verifier** (`src/security/policy-verifier.mjs`): Deterministic pre-deploy static checker catching hard-deny loopholes (direct and wildcard), normalized and raw-JSON duplicate/contradictory rules, shadowed rules, impossible cost ranges, invalid budgets, and relaxed `default_decision`.
-4. **Atomic WAL Compaction & Signed Backup/Restore** (`src/security/backup-compaction.mjs`): Exclusive-lock WAL compaction preserving 100% of committed idempotency keys, unknown transactions, and budgets; Ed25519-signed SHA-256 backup creation and pre-write verified restore rejecting 1-byte tampering, wrong keys, symlinks, and path escapes with zero target writes.
-5. **Persistent Adaptive Circuit Breaker & Anomaly Guard** (`src/security/circuit-breaker.mjs`): Automatic fail-closed `OPEN` tripping on consecutive failures, sliding-window failure rates, denial spikes, and budget burn-rate anomalies; SHA-256-sealed persistence across process restarts; bounded `HALF_OPEN` probe recovery.
+### 1. Entry Admission & Argument Policy
 
-See [V09-OPERATIONS.md](V09-OPERATIONS.md) for copy-pasteable local verification commands for all twelve v0.9 contracts (§1–§12), and [GUARANTEE-BOUNDARIES.md](GUARANTEE-BOUNDARIES.md) for the consolidated guarantee matrix.
+- **Implementation.** Default: unknown tools and operations, HTTP authentication, signed pins and prototype keys are enforced by `src/mcp/generic-gate.mjs`, `src/http/http-surface.mjs` and `src/actuate.mjs`. Opt-in: `arg_rules` (`src/mcp/arg-policy.mjs`) and the assurance floor. `src/nonoverridable.mjs` belongs to the Guard of the MCP shell.
+- **Verification.** Measured: `default_policy_approval` (`D.unknown.*`, `D.unknown-op.actuate`, `D.http-auth.http`, `D.pin-*`, `D.unpinned.*`), `D.proto*`, and `opt_in_arg_rules_budget` (`O.rule*`, `O.downgrade.*`). Entry tests: `test/mcp/gate-prototype-keys.test.mjs`, `test/http/pin-safety-settings.test.mjs`.
+- **Gap.** The quality of argument rules depends on what the operator writes.
+
+### 2. Actuator Catalog & 7 Hard-Deny Operations
+
+- **Implementation.** Built-in operations are registered in `src/actuators/index.mjs`; `guard init` enables `git.push_commits` and `guard add` enables others. The 7 hard-denied names in `src/actuators/domain-catalog.mjs` are refused on `actuate` by `op_kind`. The MCP gate and HTTP refuse them only when a tool's `arg_rules` entry declares that name ([scope](GUARANTEE-BOUNDARIES.md#out-of-scope-hard-denied-operations)).
+- **Verification.** Measured: `file.delete` added with `guard add` (`opt_in_file_operations`). Entry tests: `test/guard-add-op.test.mjs`, and the Broker process case that `test/conformance/conformance.test.mjs` runs for every registered operation; the other cases of that suite call the actuator engine directly. Component test: `OUT_OF_SCOPE_OP_HARD_DENY` is checked on the actuator engine and an in-process HTTP server in `test/wave2-adoption.test.mjs`, and through policy explanation in `test/v09-wave4-tenant-policy-evidence.test.mjs`.
+- **Gap.** The check matches the declared name only. A gate or HTTP tool without a declaration is judged by its class and rules alone.
+
+### 3. Delegation, Approval & Narrowed Authority
+
+- **Implementation.** Default: delegations (`src/delegation.mjs`), approval cards and owner-signed grants (`src/grant.mjs`, `src/mcp/gate-grant.mjs`). Opt-in: narrowing chains through `parent` and `parent_grant_id` ([V09-OPERATIONS section 9](V09-OPERATIONS.md#9-narrowing-chains-of-delegations-and-grants)), cooldown and after-hours lock (`src/security/approval-ux.mjs`), and remote approval (`src/remote/`, `src/mcp/remote-card.mjs`).
+- **Verification.** Measured: `D.approve.*`, `D.no-grant.actuate`, `D.grant-*`, `D.delegation.actuate`, `D.card-*`, `O.cooldown.*`, `O.after-hours.*`. Entry tests: `test/broker-safety-config.test.mjs` (chained grant and chained delegation through `guard up`, cooldown and after-hours on actuate), `test/remote/remote-execution.test.mjs`. Component tests: refusal of widening delegation chains in `test/approval-ux.test.mjs`, chained Grant v2 use in `test/http/workspace-backup.test.mjs`.
+- **Gap.** Each chain link is written or signed by the owner. `escalate_multi_party` still fails closed; there is no live multi-party quorum.
+
+### 4. Information-Flow Control
+
+- **Implementation.** Default: `src/security/ifc-taint.mjs`, using `src/labels.mjs` and `src/flow.mjs`, labels the server-side agent on actuate, the MCP gate and HTTP. Opt-in: named sources and owner-signed releases through `guard ifc` ([details](MCP-ARG-POLICY.md#information-flow-tracking)).
+- **Verification.** Measured: `D.ifc.*`, `O.sensitive.*`, `O.untrusted.*`. Entry test: `test/http/ifc-shared.test.mjs`.
+- **Gap.** Whether a tool sends outward is estimated from its name unless `egress_tools` or `internal_tools` says so. Only the first 4 MiB of a tool's output is scanned. Sharing labels across entries needs one OS user.
+
+### 5. Outbound DLP
+
+- **Implementation.** Default: secret detection (`src/security/dlp.mjs`) on all three entries, including the content of `git.push_commits` bundles (`src/actuators/git-push-scan.mjs`). Opt-in: `check_pii` and sanitizing on the gate and HTTP.
+- **Verification.** Measured: `D.dlp*`, `O.pii.*`, `O.sanitize*`. Entry tests: `test/git-push-commits-dlp.test.mjs`, `test/broker-safety-config.test.mjs`, `test/http/dlp-audit-failure.test.mjs`.
+- **Gap.** Detection is pattern-based. UTF-16 text and archives inside git files are not decoded or unpacked.
+
+### 6. Execution Lifecycle, Idempotency & Read-Back
+
+- **Implementation.** Default: `src/actuate.mjs` journals before sending, runs each `request_id` once, records `UNKNOWN` for uncertain outcomes and reads results back. The gate and HTTP take idempotency keys and journal an intent before execution (`src/mcp/gate-hmac-journal.mjs`).
+- **Verification.** Measured: `default_lifecycle_journal` (`D.idem.*`, `D.replay.actuate`, `D.restart-*`, and a delivered push read back as `MATCH`). Entry tests: the SIGKILL case of `test/conformance/conformance.test.mjs` on the Broker process, `test/http/idempotency-keys.test.mjs`, `test/http/gate-journal.test.mjs`. Component tests: timeout and partial-failure cases of the same conformance suite.
+- **Gap.** No live external service has been run with this tree. Built-in operations are outside the `E2`/`E3` evidence-tier floor.
+
+### 7. Strict Process Isolation & Credential Containment
+
+- **Implementation.** Opt-in on Linux: `guard init --profile strict` for a separate Broker user, the non-dumpable Broker process and peer-credential check (`src/set-nondumpable.c`, `src/broker-peercred.c`), and `guard agent-sandbox` (`src/security/strict-sandbox.mjs`).
+- **Verification.** Measured: `opt_in_agent_sandbox`, which is skipped where `bwrap` cannot create an unprivileged namespace. Entry tests: `test/agent-sandbox.test.mjs`, `test/strict-agent-user.test.mjs`. Component test: `test/stageA-strict-isolation.test.mjs`.
+- **Gap.** `light` does not isolate credentials from a same-user agent. A layout with two real OS users and production containers have not been run. In a strict layout with a separate Broker user, a gate or HTTP surface run by another user refuses every call. macOS supports `light` only.
+
+### 8. Multi-Process Crash Recovery, Locking & Durable State
+
+- **Implementation.** Default on one host: journals, `src/security/process-lock.mjs` and the shared usage state in `src/mcp/gate-usage.mjs`. There is no distributed store.
+- **Verification.** Measured: restart cases and journal cut or edit cases (`D.restart-*`, `D.journal-*`, `D.gate-journal-*`). Entry tests: `test/http/usage-persistence.test.mjs`, `test/http/gate-journal.test.mjs`, and the SIGKILL case of `test/conformance/conformance.test.mjs`. Component tests: concurrent spending and lock recovery in `test/v09-wave1-multiprocess-crash.test.mjs` and `test/v09-wave6-empirical-soak.test.mjs`.
+- **Gap.** Network filesystems, several hosts and real power loss are not verified. Changes to sealed gate journal segments are noticed through file attributes.
+
+### 9. Backup, Restore & Compaction
+
+- **Implementation.** Opt-in: `guard backup create|verify|restore|compact` (`src/security/workspace-backup.mjs`, [V09-OPERATIONS section 11](V09-OPERATIONS.md#11-signed-workspace-backup-and-restore-guard-backup)).
+- **Verification.** Entry test: `test/http/workspace-backup.test.mjs`.
+- **Gap.** Restore never replaces existing local state. Rebuilding a lost workspace needs an external anchor with `require: "all"` and does not recover denials recorded after the backup.
+
+### 10. Tenant Scoping
+
+- **Implementation.** Opt-in and partial: `src/security/tenant-isolation.mjs` resolves one server-configured tenant for actuate, the MCP gate and HTTP. It scopes kill-switch stops and cumulative budgets ([V09-OPERATIONS section 4](V09-OPERATIONS.md#4-server-side-tenant-for-stops-and-budgets-tenant-isolationmjs)).
+- **Verification.** Measured: `O.tenant.*` on all three entries. Entry tests: `test/http/usage-persistence.test.mjs`, `test/broker-safety-config.test.mjs`.
+- **Gap.** Tenants of one workspace share its journals, policies, credentials and process.
+
+### 11. Policy Lifecycle & Verification
+
+- **Implementation.** Default: `gate.json` is verified when it is pinned or loaded (`src/security/policy-verifier.mjs`). Opt-in: `guard policy` commands for drafts, replay, enforcement, diff, drift, rollback and explanation (`src/policy/shadow-replay.mjs`, `src/security/policy-migration.mjs`).
+- **Verification.** Entry test: `test/policy-lifecycle.test.mjs`. Measured: shadow mode sends nothing (`O.shadow.*`). Entry test for shadow mode: `test/http/shadow-mode.test.mjs`.
+- **Gap.** Shadowed or contradictory rules are warnings and do not stop a policy.
+
+### 12. Witness Anchoring, Key Rotation & Evidence
+
+- **Implementation.** Opt-in: witness files for audit and budget state (`src/security/witness-anchor.mjs`), the external anchor (`src/anchor/`, `src/mcp/gate-anchor.mjs`), witness key rotation with `guard-anchor-witness rotate-key`, and `guard evidence export|verify` (`src/security/evidence-bundle.mjs`).
+- **Verification.** Measured: `O.budget-wiped.*`, `O.dlp-wiped.*`. Entry tests: `test/broker-safety-config.test.mjs`, `test/http/gate-journal.test.mjs` (anchored journal and pins), `test/evidence-bundle.test.mjs`, and the witness daemon and rotation commands in `test/anchor-tier2.test.mjs`, where the actuator engine is called directly. `appendRotatedWitnessEntry` and `verifyRotatedWitnessChain` are library functions that no entry calls.
+- **Gap.** Without an external anchor, journal entries removed while processes are stopped and a rollback to an older signed pin are not detected. No witness under a dedicated OS user, WORM storage or public transparency log has been run.
+
+### 13. Load Limits, Budgets & Circuit Breaker
+
+- **Implementation.** Default: the in-flight limit on the Broker socket and HTTP (`src/security/backpressure.mjs`) and the circuit breaker on actuate and HTTP (`src/security/circuit-breaker.mjs`). Opt-in: cumulative budgets (`src/security/velocity-budget.mjs`) and multi-window velocity inside cooldown.
+- **Verification.** Measured: `D.overload.*`, `O.budget.*`, `O.velocity.*`. Entry tests: `test/http/overload.test.mjs`, `test/http/usage-persistence.test.mjs`, `test/http/budget-release.test.mjs`, `test/http/circuit-breaker.test.mjs`, and the Broker socket case of `test/actuate-circuit-breaker.test.mjs`. Component test: `test/actuate-budget-release.test.mjs`.
+- **Gap.** The breaker keeps its state in memory and starts closed after a restart. The MCP gate has no breaker.
+
+### 14. Runtime Monitoring & Kill Switch
+
+- **Implementation.** Default: the kill switch on every entry (`src/security/kill-switch.mjs`, `src/security/kill-switch-wiring.mjs`), and tool integrity and response monitoring on the MCP gate (`src/mcp/tool-integrity.mjs`, `src/security/runtime-monitor.mjs`).
+- **Verification.** Measured: `default_kill_switch` and `default_tool_integrity`. Entry test: `test/mcp/tool-integrity-journal.test.mjs`.
+- **Gap.** HTTP does not apply the output fence or the response monitor to its executor's results. The output fence is recognized only while its marker or taint metadata remains.
+
+### 15. Custom Operations
+
+- **Implementation.** Opt-in: an owner-managed external manifest (`src/actuators/manifest.mjs`) or `mcp.call` (`src/actuators/mcp-call.mjs`) ([V09-OPERATIONS section 1](V09-OPERATIONS.md#1-custom-operations-external-manifests-and-mcpcall)).
+- **Verification.** Entry tests: an external manifest through `guard init` and `guard up` in `test/cli-fresh-e2e.test.mjs`, and the Broker process case for `mcp.call` in `test/conformance/conformance.test.mjs`.
+- **Gap.** An external adapter runs with the Broker's authority and the Broker does not restrict where it connects. Real public-internet targets and DNS rebinding have not been tested.
+
+### 16. Metrics & Notifications
+
+- **Implementation.** Opt-in: `guard-metrics` (`tools/guard-metrics.mjs`) with Prometheus and OTLP/JSON output, and the `notify` hook of `guard-broker.json` (`src/notify-hook.mjs`).
+- **Verification.** Measured: `default_load_metrics` runs `guard-metrics`. Entry tests: `test/guard-metrics.test.mjs` and the `notify` hook on the Broker process in `test/approval-ux-cli.test.mjs`. Component test: `test/stageC-observability-enterprise.test.mjs`.
+- **Gap.** Neither sends anything over the network. There is no request tracing and there are no KMS, OIDC or SIEM adapters.
+
+### 17. Governance Invariants & Supply Chain
+
+- **Implementation.** Opt-in offline check: `tools/check-governance-invariants.mjs` against `config/governance-manifest.json`. `SHA256SUMS.dist` lets a user check an installed package. Repository only: SBOM, provenance and reproducible tarball tooling (`tools/generate-supply-chain.mjs`).
+- **Verification.** Measured: `governance_core_invariants`, a check of source files. Component test: `test/stageC-supply-chain.test.mjs`.
+- **Gap.** The governance manifest is not a run-time protection. Release attestation signing has not been done.
+
+### 18. Conformance Kit, Attack Matrix & Onboarding
+
+- **Implementation.** `guard init` and `guard up` for onboarding; `tools/conformance-kit.mjs` and `tools/run-matrix.mjs` for evaluation.
+- **Verification.** Measured: the figures above. Entry tests: `test/cli-fresh-e2e.test.mjs`, and the extracted package in `test/v09-wave3-onboarding-upgrade.test.mjs`. The four integration recipes passed their offline checks.
+- **Gap.** Human onboarding time has not been measured.
+
+### 19. Production Deployment & Release
+
+- **Implementation.** Partial: Docker and systemd kits and the strict preflight ([STRICT-DEPLOY.md](STRICT-DEPLOY.md)).
+- **Verification.** Entry tests: `test/deploy/deploy-wiring.test.mjs` and `test/deploy/strict-preflight.test.mjs`, run without privileges. Component tests: `test/deploy/docker-compose-invariants.test.mjs`, `test/deploy/systemd-hardening.test.mjs`.
+- **Gap.** No production deployment, release publication or real-counterpart pilot has been done for this tree.
+
+## Outside this review
+
+An independent third-party audit, long-term production observation and formal verification have not been done. Items that need external infrastructure or human approval are listed in [EMPIRICAL-VERIFICATION-CHECKLIST.md](EMPIRICAL-VERIFICATION-CHECKLIST.md). See also [GUARANTEE-BOUNDARIES.md](GUARANTEE-BOUNDARIES.md) and [LIMITATIONS.md](LIMITATIONS.md).

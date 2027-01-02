@@ -4,9 +4,7 @@ import https from 'node:https';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
-import { sha256, canon } from '../../src/canon.mjs';
-import { CARD_FORMAT } from '../../src/mcp/gate-core.mjs';
+import { pinRemoteCards, remoteCard } from '../helpers/remote-cards.mjs';
 import { gatePaths } from '../../src/mcp/generic-gate.mjs';
 import { verifyGateHmacJournal } from '../../src/mcp/gate-hmac-journal.mjs';
 import {
@@ -72,22 +70,7 @@ function generateEphemeralPki(dir) {
 }
 
 function writeTestCard(wsDir, { server = 'stripe', tool = 'refund', args = { amount: 2500, currency: 'USD' }, ttlMs = 300_000 } = {}) {
-  const P = gatePaths(wsDir);
-  mkdirSync(P.cards, { recursive: true, mode: 0o700 });
-  const cardId = randomBytes(16).toString('hex');
-  const preview = canon(args);
-  const card = {
-    format: CARD_FORMAT,
-    card_id: cardId,
-    server,
-    tool,
-    args_sha256: sha256(preview),
-    preview,
-    created_at: new Date().toISOString(),
-    expires_at: new Date(Date.now() + ttlMs).toISOString(),
-  };
-  writeFileSync(join(P.cards, cardId + '.json'), JSON.stringify(card, null, 2) + '\n', { mode: 0o600 });
-  return card;
+  return remoteCard(wsDir, { server, tool, args, ttlMs });
 }
 
 function httpsJson({ port, method = 'GET', path, token, body = null, ca, cert, key, headers = {} }) {
@@ -130,6 +113,7 @@ test('Phase 6A E2E: real HTTPS + mTLS, multi-approver sshsig attribution, KRL/re
   const keyDir = join(work, 'keys');
   const pkiDir = join(work, 'pki');
   mkdirSync(wsDir, { recursive: true, mode: 0o700 });
+  pinRemoteCards(wsDir, ['stripe/refund', 's3/delete_version', 'github/update_issue', 'discord/post']);
   mkdirSync(keyDir, { recursive: true, mode: 0o700 });
   mkdirSync(pkiDir, { recursive: true, mode: 0o700 });
 

@@ -1,14 +1,14 @@
-# OpenAI Agents SDK-style function tool + ORIMUSU Broker v0.6.0-rc2 — 5-minute recipe
+# OpenAI Agents SDK-style function tool + ORIMUSU Broker v0.8.0-rc1 — 5-minute recipe
 
 Wrap a refund function tool so every call goes through ORIMUSU Broker's loopback HTTP API. The Broker checks policy before anything runs, and the tool returns a receipt with the decision and the read-back status.
 
 **Honesty note:** @openai/agents is not installed on the verification machine and no dependency was added. [orimusu-broker-function-tool.mjs](orimusu-broker-function-tool.mjs) is a **local stand-in that follows the Agents SDK function-tool contract**: { type: "function", name, description, parameters, strict, execute }, with arguments passed as a JSON string. The runner in the test is a **deterministic script of function calls: no LLM and no API key**. It has not been run inside a real Agents SDK Runner.
 
 ## What you need
-- Node.js 22.15 or newer and the extracted orimusu-broker-0.6.0-rc2 release. The Broker JS SDK has zero dependencies.
+- Node.js 22.15 or newer and the extracted orimusu-broker-0.8.0-rc1 release. The Broker JS SDK has zero dependencies.
 
 ```bash
-export BROKER=/absolute/path/to/orimusu-broker-0.6.0-rc2
+export BROKER=/absolute/path/to/orimusu-broker-0.8.0-rc1
 export RECIPE=/absolute/path/to/docs/recipes
 ```
 
@@ -17,6 +17,8 @@ export RECIPE=/absolute/path/to/docs/recipes
 Same setup as the LangGraph recipe: create the workspace, attach the refund argument rules with wrap-config, classify payments/stripe_refund as APPROVE, then:
 
 ```bash
+node $BROKER/bin/guard.mjs pin mcp --dir $HOME/.local/state/orimusu-recipe-oa/guard-ws
+node $BROKER/bin/guard.mjs pin http --dir $HOME/.local/state/orimusu-recipe-oa/guard-ws --executor $RECIPE/lib/practice-executor.mjs
 node $BROKER/bin/guard.mjs http-serve --dir $HOME/.local/state/orimusu-recipe-oa/guard-ws --port 0 \
   --token-file $HOME/.local/state/orimusu-recipe-oa/http-token.json \
   --executor $RECIPE/lib/practice-executor.mjs --json
@@ -30,7 +32,7 @@ node $BROKER/bin/guard.mjs http-serve --dir $HOME/.local/state/orimusu-recipe-oa
 
 ```js
 import { readFileSync } from 'node:fs';
-import * as sdk from '/absolute/path/to/orimusu-broker-0.6.0-rc2/sdk/js/index.mjs';
+import * as sdk from '/absolute/path/to/orimusu-broker-0.8.0-rc1/sdk/js/index.mjs';
 import { brokerFunctionTool } from './orimusu-broker-function-tool.mjs';
 
 const tok = JSON.parse(readFileSync(process.env.HOME + '/.local/state/orimusu-recipe-oa/http-token.json', 'utf8'));
@@ -54,8 +56,8 @@ console.log(await refund.invoke(JSON.stringify({ customer_id: 'cust_ok_42', amou
 |---|---|
 | USD 2500 (within the 5000-cent cap) | status "executed", decision "LOGGED", readback.status "MATCH" |
 | USD 7500 (over the cap) | status "pending_approval", risk "HIGH", card_id; nothing executed |
-| amount -5 | status "denied", HTTP 403, NON_POSITIVE_REFUND_AMOUNT, do_not_retry true |
-| currency EUR | status "denied", HTTP 403, UNSUPPORTED_CURRENCY, do_not_retry true |
+| amount -5 | status "denied", HTTP 403, MCP_ARG_RULE_DENIED (NON_POSITIVE_REFUND_AMOUNT), do_not_retry true |
+| currency EUR | status "denied", HTTP 403, MCP_ARG_RULE_DENIED (UNSUPPORTED_CURRENCY), do_not_retry true |
 | malformed JSON / non-object arguments | TOOL_ARGS_NOT_JSON / TOOL_ARGS_NOT_OBJECT (refused locally) |
 
 The owner approves the over-cap card outside the agent. Then refund.executeApproved(card_id, args_sha256) executes it once. Before approval: 409 CARD_NOT_APPROVED. Second execution: 409 CARD_ALREADY_USED. Wrong args digest: 409 WYSIWYS_MISMATCH. After an owner denial the same call stays refused: 403 OWNER_DENIED, do_not_retry.
@@ -80,5 +82,6 @@ The policy is ../lib/refund-cap-logged.json: the shipped presets/refund-cap.json
 ## Troubleshooting
 - GUARD_DIR_TOO_LONG: the practice workspace path is too long for the Broker Unix socket limit (107 bytes on Linux, 103 bytes on macOS). The verify script picks a short private temporary directory automatically (ORIMUSU_RECIPE_TMP, then TMPDIR, then $HOME/.cache/orimusu-recipe-tmp, then a short fallback such as <repo>/.r) and, if none fits, prints one line and exits 1. Point it at a short private directory, for example: `ORIMUSU_RECIPE_TMP=$PWD/.r node $RECIPE/04-openai-agents-sdk/verify.mjs`. For the manual setup, use a short PRACTICE directory instead of a long $HOME path.
 - 401: stale bearer token; it changes on every http-serve start.
-- MCP_TOOL_UNKNOWN: classify the tool and restart http-serve.
+- MCP_TOOL_UNKNOWN: classify the tool, pin again and restart http-serve.
+- MCP_TOOL_NOT_PINNED or MCP_PIN_STALE: run guard pin mcp --dir <ws> and guard pin http --dir <ws> --executor <executor>.
 - GUARD_DIR_SHARED_TEMP: use a private directory, not /tmp, /var/tmp or /dev/shm.

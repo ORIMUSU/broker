@@ -20,8 +20,10 @@
 // GITHUB_PR_ANSWER_UNCLEAR (UNKNOWN: a success status without a readable pull request number; the pull request may exist already).
 // A failure also returns detail.resp: a short summary of the answer without any raw text or secret (src/actuators/response-summary.mjs;
 // since rc8 also free of the actuator's own token, compared in the process).
+import {unsent,builtin} from './unsent.mjs';
 import {createHash} from 'node:crypto';
 import {readFileSync,lstatSync} from 'node:fs';
+import {actuatorConfig} from './config.mjs';
 import {join,isAbsolute} from 'node:path';
 import {endpointOf,readToken,callJson} from './api-endpoint.mjs';
 import {summarizeError} from './response-summary.mjs';
@@ -42,7 +44,7 @@ const TITLE_BAD=/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u20
 const ARGS=['repo','head','base','title','body'];
 const repoTag=(repo)=>sha('repo:'+repo).slice(0,12);
 function conf(ctx){let c=ctx&&ctx.config&&typeof ctx.config.api_base==='string'?ctx.config:null;
-  if(!c){try{c=JSON.parse(readFileSync(join(process.cwd(),'actuator-config','github.pr_create.json'),'utf8'));}catch{return null;}}
+  if(!c){c=actuatorConfig('github.pr_create',null);if(!c)return null;}
   if(!c||typeof c!=='object'||Array.isArray(c))return null;
   const ep=endpointOf(c,REAL_ORIGIN);if(!ep)return null;
   if(typeof c.token_path!=='string'||!isAbsolute(c.token_path)||!Array.isArray(c.repos)||!c.repos.length||!c.repos.every((r)=>typeof r==='string'&&REPO_RE.test(r)&&!r.includes('..')))return null;
@@ -68,7 +70,7 @@ export function resolveTarget(req,ctx){const c=conf(ctx);if(!c)return {ok:false,
     body_digest:sha(JSON.stringify(['pr_create',a.repo,a.head,a.base,a.title,sha(body)])),
     deny_key:sha(JSON.stringify([a.repo,a.head,(a.title+'\n'+body).normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu,'')])),
     bind:{repo:a.repo,head:a.head,base:a.base,title:a.title,body_sha256:sha(body),api_base:c.base}}};}
-export async function execute(plan,key,ctx){const c=conf(ctx);const no=(code,detail)=>({outcome:'NOT_SENT',record_ref:null,claims:{},code,...(detail?{detail}:{})});
+export async function execute(plan,key,ctx){const c=conf(ctx);const no=(code,detail)=>detail?{outcome:'NOT_SENT',record_ref:null,claims:{},code,detail}:unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code});
   if(!c)return no('GITHUB_NOT_READY');const b=plan.body;
   if(!c.repos.has(b.repo)||!c.bases.has(b.base))return no('TARGET_CHANGED');
   let r;try{r=await call(c,'POST',`/repos/${b.repo}/pulls`,{title:b.title,head:b.head,base:b.base,body:b.content});}
@@ -84,6 +86,7 @@ export async function execute(plan,key,ctx){const c=conf(ctx);const no=(code,det
   if(r.status>=200&&r.status<300)return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'GITHUB_PR_ANSWER_UNCLEAR',detail:det};
   if(r.status>=500||r.status<200)return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'GITHUB_5XX',detail:det};
   return no(r.status===422?'GITHUB_PR_REFUSED':r.status===401||r.status===403?'GITHUB_AUTH_FAILED':'GITHUB_REFUSED',det);}
+builtin(meta.op_kind,execute);
 export async function verify(rc,ctx){const c=conf(ctx);if(!c)return {reachable:false,found:false,observed:{}};
   const m=rc&&typeof rc.record_ref==='string'?/^pr-(\d{1,12})-([0-9a-f]{12})$/.exec(rc.record_ref):null;if(!m)return {reachable:true,found:false,observed:{}};
   const repo=[...c.repos].find((x)=>repoTag(x)===m[2]);if(!repo)return {reachable:true,found:false,observed:{}};

@@ -151,8 +151,8 @@ export class OrimusuBrokerClient {
     return data.denies;
   }
 
-  async proposeAction({ server, tool, args }) {
-    const { data } = await this._request('POST', '/v1/actions/propose', { server, tool, args });
+  async proposeAction({ server, tool, args, idempotencyKey }) {
+    const { data } = await this._request('POST', '/v1/actions/propose', { server, tool, args, ...(idempotencyKey !== undefined ? { idempotency_key: idempotencyKey } : {}) });
     return data;
   }
 
@@ -186,8 +186,8 @@ export class OrimusuBrokerClient {
    * Convenience wrapper for agent tool loops: proposes an action, optionally waits for owner
    * approval when pending, and executes the approved card once signed.
    */
-  async runGuardedAction({ server, tool, args, waitForApproval = false, timeoutMs = 30000 } = {}) {
-    const proposal = await this.proposeAction({ server, tool, args });
+  async runGuardedAction({ server, tool, args, idempotencyKey, waitForApproval = false, timeoutMs = 30000 } = {}) {
+    const proposal = await this.proposeAction({ server, tool, args, idempotencyKey });
     if (proposal.status === 'executed') {
       return proposal;
     }

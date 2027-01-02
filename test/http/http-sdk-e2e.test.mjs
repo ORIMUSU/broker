@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { request as httpRequest } from 'node:http';
 import { createHttpSurfaceServer } from '../../src/http/http-surface.mjs';
+import { fixtureExecutor, pinHttp } from '../helpers/http-pin.mjs';
 import {
   OrimusuBrokerClient,
   BrokerDeniedError,
@@ -47,9 +48,7 @@ function setupE2eWorkspace() {
     owner_signers: P.signers,
     owner_key: keyPath,
     card_ttl_s: 300,
-    upstreams: {
-      pay: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
-    },
+    upstreams: {},
     classes: {
       'pay/ping': 'ALLOW',
       'pay/refund': 'APPROVE',
@@ -115,33 +114,33 @@ function setupE2eWorkspace() {
   return { ws, P, keyPath, grantId };
 }
 
-function createMockLedger() {
-  const refunds = [];
-  const executor = async ({ server, tool, args }) => {
-    if (server === 'pay' && tool === 'refund') {
-      const rec = {
-        id: 'rf_' + (refunds.length + 1),
-        target: args.target,
-        amount: args.amount,
-        currency: args.currency,
-      };
-      refunds.push(rec);
-      return { result: rec };
-    }
-    return { result: { pong: true } };
-  };
-  const readback = async ({ server, tool, args, execResult }) => {
-    if (server === 'pay' && tool === 'refund') {
-      const found = refunds.find(
-        (r) => r.id === execResult.id && r.target === args.target && r.amount === args.amount && r.currency === args.currency,
-      );
-      return found
-        ? { status: 'MATCH', observed: found, at: new Date().toISOString() }
-        : { status: 'MISMATCH', detail: 'record_not_found' };
-    }
-    return { status: 'MATCH', observed: { pong: true } };
-  };
-  return { refunds, executor, readback };
+function createMockLedger(ws) {
+  const store = join(ws, 'mock-refunds.json');
+  writeFileSync(store, '[]');
+  const executorModule = fixtureExecutor(ws, `
+import { readFileSync, writeFileSync } from 'node:fs';
+const store = new URL('./mock-refunds.json', import.meta.url);
+const load = () => JSON.parse(readFileSync(store, 'utf8'));
+export async function execute({ server, tool, args }) {
+  if (server === 'pay' && tool === 'refund') {
+    const refunds = load();
+    const rec = { id: 'rf_' + (refunds.length + 1), target: args.target, amount: args.amount, currency: args.currency };
+    refunds.push(rec);
+    writeFileSync(store, JSON.stringify(refunds));
+    return { result: rec };
+  }
+  return { result: { pong: true } };
+}
+export async function readback({ server, tool, args, execResult }) {
+  if (server === 'pay' && tool === 'refund') {
+    const found = load().find((r) => r.id === execResult.id && r.target === args.target && r.amount === args.amount && r.currency === args.currency);
+    return found ? { status: 'MATCH', observed: found, at: new Date().toISOString() } : { status: 'MISMATCH', detail: 'record_not_found' };
+  }
+  return { status: 'MATCH', observed: { pong: true } };
+}
+`);
+  pinHttp(ws, executorModule);
+  return { executorModule, get refunds() { return JSON.parse(readFileSync(store, 'utf8')); } };
 }
 
 function webPost({ port, path, token, body }) {
@@ -174,15 +173,14 @@ function webPost({ port, path, token, body }) {
 
 test('JS/ESM SDK E2E: Grant v2 + readback MATCH, CLI & Web UI approval + tamper/replay guard, restart-persistent OWNER_DENIED, HMAC journal', async () => {
   const { ws, P, keyPath, grantId } = setupE2eWorkspace();
-  const ledger = createMockLedger();
+  const ledger = createMockLedger(ws);
   const dummySecret = 'SUPER_SECRET_STRIPE_KEY_XYZ_987654321';
 
   let srv = createHttpSurfaceServer({
     dir: ws,
     host: '127.0.0.1',
     port: 0,
-    executor: ledger.executor,
-    readback: ledger.readback,
+    executorModule: ledger.executorModule,
     secrets: [dummySecret],
   });
   let info = await srv.start();
@@ -299,7 +297,7 @@ test('JS/ESM SDK E2E: Grant v2 + readback MATCH, CLI & Web UI approval + tamper/
     // Flow 3: Forbidden target immediate DENY + Owner-rejected card persistent OWNER_DENIED across FULL server restart
     await assert.rejects(
       () => client.proposeAction({ server: 'pay', tool: 'refund', args: { target: 'cust_blocked_99', amount: 100, currency: 'USD' } }),
-      (e) => e instanceof BrokerDeniedError && e.reasonCode === 'BLOCKED_CUSTOMER' && e.doNotRetry === true,
+      (e) => e instanceof BrokerDeniedError && e.code === 'MCP_ARG_RULE_DENIED' && e.reasonCode === 'MCP_ARG_RULE_DENIED' && e.body?.reason === 'BLOCKED_CUSTOMER' && e.doNotRetry === true,
     );
 
     const propDeny = await client.proposeAction({
@@ -327,8 +325,7 @@ test('JS/ESM SDK E2E: Grant v2 + readback MATCH, CLI & Web UI approval + tamper/
       dir: ws,
       host: '127.0.0.1',
       port: 0,
-      executor: ledger.executor,
-      readback: ledger.readback,
+      executorModule: ledger.executorModule,
       secrets: [dummySecret],
     });
     info = await srv.start();
@@ -370,14 +367,13 @@ test('JS/ESM SDK E2E: Grant v2 + readback MATCH, CLI & Web UI approval + tamper/
 
 test('Python 3 Stdlib SDK E2E: Grant v2 + readback MATCH, CLI approval + execute, restart-persistent OWNER_DENIED, auth error', async () => {
   const { ws, P, keyPath, grantId } = setupE2eWorkspace();
-  const ledger = createMockLedger();
+  const ledger = createMockLedger(ws);
 
   let srv = createHttpSurfaceServer({
     dir: ws,
     host: '127.0.0.1',
     port: 0,
-    executor: ledger.executor,
-    readback: ledger.readback,
+    executorModule: ledger.executorModule,
   });
   let info = await srv.start();
 
@@ -462,8 +458,7 @@ test('Python 3 Stdlib SDK E2E: Grant v2 + readback MATCH, CLI approval + execute
       dir: ws,
       host: '127.0.0.1',
       port: 0,
-      executor: ledger.executor,
-      readback: ledger.readback,
+      executorModule: ledger.executorModule,
     });
     info = await srv.start();
 

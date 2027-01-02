@@ -98,6 +98,7 @@ const WEBHOOK_JOURNAL={domain:'wjournal',badCode:'WEBHOOK_JOURNAL_BAD',writeCode
   init:()=>({attempts:new Map(),unknownByBody:new Map()}),apply,
   // a 'begin' with no 'end' (Broker died mid-send) is UNKNOWN: the request may have left
   afterLoad:(st)=>{for(const [id,a] of st.attempts)if(a.outcome==='PENDING'){a.outcome='UNKNOWN_DELIVERY';a.why='BROKER_RESTART_MID_SEND';if(a.body_k)st.unknownByBody.set(a.body_k,id);}}};
+export const WEBHOOK_JOURNAL_FILE='webhook-journal.jsonl';
 export function openJournal(file,hmac){return openJournalFile(file,hmac,WEBHOOK_JOURNAL);}
 function apply(st,r){
   if(r.type==='begin')st.attempts.set(r.attempt_id,{outcome:'PENDING',body_k:r.body_k,ref:r.ref});
@@ -157,7 +158,8 @@ export function createWebhookService(cfg,{hmac,journalFile,now=Date.now}){
   const J=openJournal(journalFile,hmac);
   const health=()=>({dest_id:cfg.destId,mode:effectiveMode(cfg,now()),configured_mode:cfg.mode,observe_until:cfg.observeUntil,
     trial_expires_at:cfg.trialExpiresAt,test_loopback_only:cfg.testLoopbackOnly,url_k:urlK,ready:!disabled&&J.ok,refusal:disabled??(J.ok?null:J.code)});
-  async function send(req){
+  // retryCheck: () => null or a refusal code, asked again before every retry
+  async function send(req,retryCheck=null){
     const base={dest_id:cfg.destId,url_k:urlK};
     const out=(o)=>({...base,...o});
     if(disabled)return out({outcome:'NOT_SENT',code:disabled});
@@ -173,7 +175,7 @@ export function createWebhookService(cfg,{hmac,journalFile,now=Date.now}){
     const ref=aid.slice(0,12);const mode=effectiveMode(cfg,now());
     try{journalWrite(J,hmac,{type:'begin',attempt_id:aid,ref,body_k:bodyK,mode});}catch(e){return out({outcome:'NOT_SENT',code:e.code});}
     const end=(r)=>{try{journalWrite(J,hmac,{type:'end',attempt_id:aid,mode,...r});}catch{}return out({attempt_ref:ref,mode,...r});};
-    return end(await deliverCore(content,ref,mode));
+    return end(await deliverCore(content,ref,mode,retryCheck));
   }
   // the checks every send makes before anything is written (code or null). Same order and codes as before.
   function precheck(content,files){
@@ -186,11 +188,18 @@ export function createWebhookService(cfg,{hmac,journalFile,now=Date.now}){
   const bodyKey=(content)=>hmac(cfg.destId+'\u0000'+content,'webhookbody');
   // the delivery itself (observe, or POST with the bounded retries), WITHOUT journaling: the caller journals around it
   // (send() above with the webhook journal; the common actuator layer with its own). Returns the end record.
-  async function deliverCore(content,ref,mode){
+  async function deliverCore(content,ref,mode,retryCheck=null){
     if(mode==='observe')return {outcome:'OBSERVED',tries:0,wait_ms:0,http_status:null,message_id:null};
     const bodyBuf=Buffer.from(JSON.stringify({content,username:'Guard ref '+ref,allowed_mentions:{parse:[]}}),'utf8');
-    const t0=now();let tries=0,waited=0;
+    const t0=now();let tries=0,waited=0,reached=null;
     for(;;){
+      if(tries>0){   // a retry: the kill switch, the permission and the trial may have changed while waiting
+        let why=null;
+        if(retryCheck!==null){try{why=retryCheck();}catch{why='WEBHOOK_RETRY_CHECK_FAILED';}}
+        if(why===null||why===undefined)why=now()>=Date.parse(cfg.trialExpiresAt)?'WEBHOOK_TRIAL_EXPIRED':null;
+        if(why!==null){const code=typeof why==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(why)?why:'WEBHOOK_RETRY_CHECK_FAILED';
+          // NOT_SENT only when no earlier attempt reached the target; otherwise the outcome stays uncertain
+          return {outcome:reached===null?'NOT_SENT':'UNKNOWN_DELIVERY',code,tries,wait_ms:waited,http_status:reached,message_id:null};}}
       tries++;
       const left=cfg.budgetMs-(now()-t0);
       const r=await postOnce(v,bodyBuf,Math.max(200,Math.min(cfg.requestTimeoutMs,left)),cfg.testLoopbackOnly);
@@ -198,7 +207,7 @@ export function createWebhookService(cfg,{hmac,journalFile,now=Date.now}){
         if(!r.connected){   // nothing left the box: a bounded retry is safe
           const back=[250,1000][tries-1]??1000;
           if(tries<cfg.maxTries&&now()-t0+back<cfg.budgetMs){await sleep(back);waited+=back;continue;}
-          return {outcome:'NOT_SENT',code:'WEBHOOK_CONNECT_FAILED',tries,wait_ms:waited,http_status:null,message_id:null};}
+          return {outcome:'NOT_SENT',code:'WEBHOOK_CONNECT_FAILED',tries,wait_ms:waited,http_status:null,message_id:null,...(reached!==null?{dispatched:true}:{})};}
         return {outcome:'UNKNOWN_DELIVERY',code:r.error==='TIMEOUT'?'WEBHOOK_TIMEOUT':'WEBHOOK_DISCONNECT',tries,wait_ms:waited,http_status:null,message_id:null};
       }
       const s=r.status;
@@ -212,6 +221,7 @@ export function createWebhookService(cfg,{hmac,journalFile,now=Date.now}){
           return {outcome:'UNKNOWN_DELIVERY',code:why,tries,wait_ms:waited,http_status:s,message_id:null};}
         return {outcome:'DELIVERED',tries,wait_ms:waited,http_status:s,message_id:id};}
       if(s===429){
+        reached=s;
         let ra=r.json&&Number.isFinite(r.json.retry_after)?r.json.retry_after:Number(r.retryAfterHdr);
         const ms=Number.isFinite(ra)&&ra>=0?Math.ceil(ra*1000):null;
         if(ms!==null&&tries<cfg.maxTries&&ms<=cfg.max429WaitMs&&now()-t0+ms<cfg.budgetMs){await sleep(ms);waited+=ms;continue;}

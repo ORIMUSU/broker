@@ -2,48 +2,44 @@
 
 ## Is this open source?
 
-The materials in this repository are licensed under the Apache License 2.0. The installable Guard package ships a readable ESM build in `dist/`. The original TypeScript sources used to produce that build are not in this repository. The Linux Discord Webhook pack's plain ESM and Python sources (`src/`, `tools/`) are in this repository. Third-party components remain under their own terms; see `THIRD-PARTY-NOTICES.txt` and `LICENSE`.
+Yes. The materials in this repository are licensed under the Apache License 2.0, and ORIMUSU Broker's sources are in `src/`, `bin/`, `sdk/` and `tools/`. No third-party code is bundled. The Code of Conduct is adapted from the Contributor Covenant; see `THIRD-PARTY-NOTICES.txt` and `LICENSE`.
 
 ## Is this an antivirus?
 
-No. Guard evaluates operation authority and evidence at a configured execution boundary. It is not a malware scanner.
+No. ORIMUSU Broker controls which operations an AI agent can run through a configured boundary. It is not a malware scanner.
 
 ## Does it stop prompt injection?
 
-It can keep an out-of-scope request from executing through the enforcement path even when an Agent asks for it. It does not detect every prompt injection, and an admitted in-scope operation can still be undesirable.
+It can keep an out-of-scope or unapproved request from running through the Broker even when an agent asks for it. It does not detect every prompt injection, and an allowed operation can still be undesirable.
 
-## Does the Agent ever see the credential?
+## Does the agent ever see the credential?
 
-In the intended qualified Broker deployment it must not. The Guard CLI local demo has no credential at all. In the Linux Discord pack, the Broker holds the webhook URL and the evidence key; the agent holds neither (the 1-command loopback demo uses only a dummy URL on `127.0.0.1`). OS-user separation on one Linux machine is described in [Discord Quickstart](DISCORD-QUICKSTART.md); isolation of a dedicated Broker host is not yet verified. Same-process testing does not prove isolation.
+The Broker holds service credentials and does not hand them to the agent. In the default `light` profile, however, the agent and the Broker share one OS user, so an agent with a shell can read the Broker's files. Use the `strict` profile on Linux, with a separate Broker user, before real credentials. That layout has not been verified with two real OS users.
 
-## What happens when Guard is unavailable?
+## What happens when the Broker is unavailable?
 
-Enforcement callers must stop rather than fall back to direct writes. Tested local failures return unresolved/no execution. Separate deployment controls must prevent alternate credential paths. Shadow remains observational and does not own the customer's write path.
+Calls that go through it fail and nothing runs. Do not give the agent another route to the same service.
 
-## Why UNRESOLVED?
+## What if the operation changes after it was approved?
 
-Missing, stale or inconsistent evidence is different from an explicit policy denial. Stop execution, inspect the reason and reconcile with a trusted operator instead of guessing permission.
+An approval card is signed over the exact operation, so a different operation does not match it. On the MCP gate, a changed tool definition is refused until the owner reviews it.
 
-## What if the operation changes after it was admitted?
+## What if the Broker is compromised?
 
-In LIMITED_BLOCKING, preview Broker binding rejects the changed operation (`TARGET_CHANGED`) and does not run the trusted Broker function. Default SHADOW does not exercise this path. This is a property of the preview Broker bind, not a claim about unpublished systems. See `examples/tamper-after-approval.mjs`.
+A compromised Broker can misuse the credentials it holds. Restrict remote permissions and branch rules, and plan revocation. Root compromise is outside the claimed protection.
 
-## Do I need the Adaptive, Recovery or Governance layers?
+## Can I observe before enforcing?
 
-No. Default Guard covers admission, binding and local evidence. Those advanced layers belong to Full IMMUNE, are not in this repository, and are not loaded by this package.
+Yes. On the MCP gate and HTTP, `shadow` mode records what would be decided and executes nothing. `guard policy draft` builds a policy from those records ([WAVE2-ADOPTION.md](WAVE2-ADOPTION.md)).
 
-## What if Broker is compromised?
+## How do I stop everything?
 
-A compromised credential-holding host may misuse its credential. Restrict remote permissions and branch rules, and plan revocation. Full root compromise is outside the claimed protection. The Guard CLI package's Broker is simulated and holds no real credential. The Linux Discord pack's Broker holds the webhook URL; if that Broker process or its OS user is compromised, the webhook can be misused. The pack is a single-channel Linux preview, not a qualified dedicated-host deployment.
-
-## Can I start in Shadow?
-
-Yes; it is the default. Guard observes without blocking or invoking its Broker. Start with a single noncritical operation and compare decisions with outcomes.
+`guard kill-switch engage` stops every execution entry of the workspace. Only the pinned owner key can release it ([WAVE1-SAFETY.md](WAVE1-SAFETY.md)).
 
 ## Does it send telemetry?
 
-The package includes no telemetry or automatic evidence upload. Evidence is local; separately integrated protected systems have their own data handling.
+No. `guard-metrics` can print local Prometheus or OTLP output, which only you can forward.
 
 ## Is this production-ready?
 
-No. It is a Technical Preview for local evaluation. The Guard CLI package uses a simulated Broker. The Linux Discord pack uses a real Broker process and a real Discord webhook transport for one channel on one machine; it is also a preview, not a general production-proven deployment. Physical qualification of a dedicated Broker host has not been completed. See [LICENSE](../LICENSE) (Apache-2.0) and [Limitations](LIMITATIONS.md). Local tests and small controlled pilots are not production certification.
+No. It is a technical preview for local evaluation. See [Limitations](LIMITATIONS.md) and [Guarantee Boundaries](GUARANTEE-BOUNDARIES.md).

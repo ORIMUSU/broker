@@ -183,4 +183,13 @@ test('real Broker: grant budget across a restart, batch approval with one SSH si
   assert.ok(!raw.includes('secret')&&!raw.includes('Batch'),'no message text');
   const j=readFileSync(join(d,'actuator-journal.jsonl'),'utf8');assert.ok(!j.includes('secret 4829')&&!j.includes('BEGIN SSH SIGNATURE'));
   B.cl.close();B.b.child.kill('SIGTERM');await B.b.exited;
+  // format otlp: the same event as one OTLP/JSON log record
+  writeFileSync(hookOut,'');writeFileSync(join(d,'guard-broker.json'),JSON.stringify({...cfg,notify:{command:join(nd,'h.sh'),format:'otlp'}}),{mode:0o600});
+  B=await start();
+  const oid=randomBytes(16).toString('hex');assert.equal((await ask(oid,'OTLP card.')).reason,'CARD_PENDING');
+  for(let i=0;i<150&&!readFileSync(hookOut,'utf8').endsWith('\n');i++)await sleep(20);
+  const rec=JSON.parse(readFileSync(hookOut,'utf8')).resourceLogs[0].scopeLogs[0].logRecords[0];
+  const attrs=Object.fromEntries(rec.attributes.map((a)=>[a.key,a.value.stringValue]));
+  assert.deepEqual([rec.body.stringValue,attrs['orimusu.card_id'],attrs['orimusu.op'],attrs['orimusu.target']],['card',oid,'discord.post','discord:trial']);
+  B.cl.close();B.b.child.kill('SIGTERM');await B.b.exited;
 });

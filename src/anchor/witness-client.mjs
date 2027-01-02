@@ -27,6 +27,7 @@ export function createWitnessSocketSink({socket,keyId,id='witness',timeoutMs=500
       let o;try{o=JSON.parse(buf.slice(0,i));}catch{return fin({ok:false,code:SINK_CODES.UNAVAILABLE});}
       fin(o&&typeof o==='object'&&!Array.isArray(o)?o:{ok:false,code:SINK_CODES.UNAVAILABLE});});
     c.on('end',()=>fin({ok:false,code:SINK_CODES.UNAVAILABLE}));});}
+  let noStamp=false;
   const codeOf=(r)=>r&&typeof r.code==='string'&&/^ANCHOR_[A-Z_]{1,40}$/.test(r.code)?r.code:SINK_CODES.UNAVAILABLE;
   /** the static part of the receipt check (shape, sink, key id, journal) */
   function shapeOk(rc,journal){
@@ -50,6 +51,12 @@ export function createWitnessSocketSink({socket,keyId,id='witness',timeoutMs=500
       if(!bodyOk(r.body)||r.body.journal!==journal)return {ok:false,code:SINK_CODES.BODY};
       const rc=r.receipt;if(!shapeOk(rc,journal)||rc.seq!==r.body.seq||rc.last_mac!==r.body.last_mac||rc.body_sha256!==bodySha256(r.body))return {ok:false,code:SINK_CODES.RECEIPT};
       seen.set(journal,Math.max(seen.get(journal)??0,rc.wseq));return {ok:true,body:r.body,receipt:rc};},
+    /** a token that changes with the witness log; an older witness does not answer it */
+    async stamp(){if(noStamp)return {ok:true,stamp:null};const r=await call({v:1,op:'stamp'});
+      if(r&&r.ok===false&&r.code==='WITNESS_REQUEST_BAD'){noStamp=true;return {ok:true,stamp:null};}
+      if(!r||r.ok!==true)return {ok:false,code:codeOf(r)};
+      if(r.key_id!==keyId||typeof r.stamp!=='string'||!HEX64.test(r.stamp))return {ok:false,code:SINK_CODES.RECEIPT};
+      return {ok:true,stamp:r.stamp};},
     async health(){const r=await call({v:1,op:'health'});if(!r||r.ok!==true)return {ok:false,code:codeOf(r)};
       return r.key_id===keyId?{ok:true}:{ok:false,code:SINK_CODES.RECEIPT};},
     checkReceipt(rc,body){return shapeOk(rc,body.journal);},

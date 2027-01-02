@@ -13,15 +13,16 @@
 // Binding: upstream id, tool, sha256 of the canonical arguments, the pinned tool definition sha256 and the upstream start digest.
 // Secrets: env_files values go only into the upstream child's environment (never a card, the journal, an answer or a log). Note that a
 // process of the same OS user can read a child's environment; that is the light-profile boundary.
+import {unsent,builtin} from './unsent.mjs';
 import {readFileSync} from 'node:fs';
+import {actuatorConfig} from './config.mjs';
 import {join} from 'node:path';
-import {canon,sha256,callContent,checkUpstream,checkClasses,classify,upstreamEnv,upstreamSha256,toolDefSha256,SERVER_ID,TOOL_NAME} from '../mcp/gate-core.mjs';
+import {canon,sha256,callContent,checkUpstream,checkClasses,classify,upstreamEnv,upstreamSha256,toolDefSha256,SERVER_ID,TOOL_NAME,IDEMPOTENCY_META as IDEM} from '../mcp/gate-core.mjs';
 import {connectUpstream,listTools,callTool} from '../mcp/upstream-client.mjs';
 export const meta=Object.freeze({op_kind:'mcp.call',reversible:false,widens_authority:true,target_ns:Object.freeze(['mcp:']),tool:'mcp_call',target_kind:'mcp_tool',exit:'EXIT-SEND-PARTNER',control:['server'],destructive:false});
-const IDEM='io.immune-guard/idempotency_key';
 const RID=/^[A-Za-z0-9._-]{1,64}$/;
 function conf(ctx){let c=ctx&&ctx.config&&ctx.config.upstreams?ctx.config:null;
-  if(!c){try{c=JSON.parse(readFileSync(join(process.cwd(),'actuator-config','mcp.call.json'),'utf8'));}catch{return null;}}
+  if(!c){c=actuatorConfig('mcp.call',null);if(!c)return null;}
   try{const ups=new Map();for(const [id,s] of Object.entries(c.upstreams??{}))ups.set(id,checkUpstream(id,s));checkClasses(c.classes);
     const pins=c.pins&&typeof c.pins==='object'&&!Array.isArray(c.pins)?c.pins:{};
     const t=Number(c.call_timeout_ms??10000);return {ups,classes:c.classes,pins,receipts:c.receipts&&typeof c.receipts==='object'?c.receipts:{},timeout:Number.isInteger(t)&&t>=100&&t<=120000?t:10000};}
@@ -43,19 +44,20 @@ export function resolveTarget(req,ctx){const c=conf(ctx);if(!c)return {ok:false,
     deny_key:sha256(JSON.stringify([a.server,a.tool,content.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu,'')])),
     bind:{server:a.server,tool:a.tool,args_sha256,tool_def_sha256:pin,upstream_sha256:up}}};}
 async function open(c,server){const spec=c.ups.get(server);const {env}=upstreamEnv(spec);return connectUpstream(spec,{env,timeoutMs:c.timeout});}
-export async function execute(plan,key,ctx){const c=conf(ctx);if(!c||!c.ups.has(plan.body.server))return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'MCP_NOT_READY'};
+export async function execute(plan,key,ctx){const c=conf(ctx);if(!c||!c.ups.has(plan.body.server))return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:'MCP_NOT_READY'});
   const {server,tool,arguments:args}=plan.body;const pin=c.pins[server]?.[tool];
-  if(!pin||pin!==plan.bind?.tool_def_sha256)return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'MCP_TOOL_NOT_PINNED'};
-  let u;try{u=await open(c,server);}catch(e){return {outcome:'NOT_SENT',record_ref:null,claims:{},code:e.code==='MCP_SECRET_FILE_BAD'?'MCP_SECRET_FILE_BAD':'MCP_UPSTREAM_UNAVAILABLE'};}
-  try{let live;try{live=(await listTools(u)).find((t)=>t&&t.name===tool);}catch{return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'MCP_UPSTREAM_UNAVAILABLE'};}
+  if(!pin||pin!==plan.bind?.tool_def_sha256)return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:'MCP_TOOL_NOT_PINNED'});
+  let u;try{u=await open(c,server);}catch(e){return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:e.code==='MCP_SECRET_FILE_BAD'?'MCP_SECRET_FILE_BAD':'MCP_UPSTREAM_UNAVAILABLE'});}
+  try{let live;try{live=(await listTools(u)).find((t)=>t&&t.name===tool);}catch{return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:'MCP_UPSTREAM_UNAVAILABLE'});}
     let liveSha=null;try{liveSha=live?toolDefSha256(live):null;}catch{}
-    if(liveSha!==pin)return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'MCP_TOOL_DRIFT_DETECTED'};
+    if(liveSha!==pin)return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:'MCP_TOOL_DRIFT_DETECTED'});
     let m;try{m=await callTool(u,tool,args,{[IDEM]:key},c.timeout);}catch(e){return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'MCP_NO_ANSWER'};}
     if(m.error||!m.result)return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'MCP_UPSTREAM_ERROR'};   // it may have acted: never NOT_SENT
     if(m.result.isError===true)return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'MCP_TOOL_ERROR'};
     const rid=m.result.structuredContent&&typeof m.result.structuredContent.receipt_id==='string'&&RID.test(m.result.structuredContent.receipt_id)?m.result.structuredContent.receipt_id:'r-'+sha256(canon(m.result)).slice(0,32);
     return {outcome:'DELIVERED',record_ref:server+':'+tool+':'+rid,claims:{args_sha256:sha256(contentOf(args))},detail:{result_sha256:sha256(canon(m.result))}};}
   finally{u.close().catch(()=>{});}}
+builtin(meta.op_kind,execute);
 export async function verify(rc,ctx){const c=conf(ctx);if(!c)return {reachable:false,found:false,observed:{}};
   const m=rc&&typeof rc.record_ref==='string'?/^([a-z0-9][a-z0-9_-]{0,31}):([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}):([A-Za-z0-9._-]{1,64})$/.exec(rc.record_ref):null;
   if(!m||!c.ups.has(m[1]))return {reachable:true,found:false,observed:{}};

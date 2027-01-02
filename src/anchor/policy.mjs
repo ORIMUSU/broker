@@ -71,7 +71,21 @@ export function createAnchorPolicy({sinks=[],config,now=Date.now}={}){
     }
     return {ok:true};
   }
-  return Object.freeze({config:Object.freeze({...cfg}),classify,needsPublish,publish,noteLogged,startup,
+  /** every sink's latest record of journal, failing closed: {ok:true,latest:[{sink,body|null}]} | {ok:false,code,sink} */
+  async function latest(journal){const out=[];
+    for(const s of sinks){const r=await withTimeout(()=>s.latest(journal),cfg.timeout_ms);
+      if(!r||r.ok!==true)return {ok:false,code:r&&r.code===SINK_CODES.TIMEOUT?SINK_CODES.TIMEOUT:SINK_CODES.UNAVAILABLE,sink:s.id};
+      const b=r.body??null;if(b!==null&&(!bodyOk(b)||b.journal!==journal))return {ok:false,code:SINK_CODES.BODY,sink:s.id};
+      out.push({sink:s.id,body:b});}
+    return {ok:true,latest:out};}
+  /** a token for where all sinks stand, or null when one cannot say; failing sinks throw nothing and give {ok:false,code} */
+  async function stamp(){const parts=[];
+    for(const s of sinks){if(typeof s.stamp!=='function')return {ok:true,stamp:null};
+      const r=await withTimeout(()=>s.stamp(),cfg.timeout_ms);
+      if(!r||r.ok!==true)return {ok:false,code:r&&r.code===SINK_CODES.TIMEOUT?SINK_CODES.TIMEOUT:r&&r.code===SINK_CODES.RECEIPT?SINK_CODES.RECEIPT:SINK_CODES.UNAVAILABLE,sink:s.id};
+      if(r.stamp===null)return {ok:true,stamp:null};parts.push(s.id+'='+r.stamp);}
+    return {ok:true,stamp:parts.join('|')};}
+  return Object.freeze({config:Object.freeze({...cfg}),stamp,classify,needsPublish,publish,noteLogged,startup,latest,
     get unanchored(){return unanchored;},
     describe:()=>({require:cfg.require,sinks:sinks.map((s)=>typeof s.describe==='function'?s.describe():{id:s.id,tier:s.tier,independent:false})})});
 }

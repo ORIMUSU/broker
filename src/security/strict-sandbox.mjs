@@ -1,25 +1,29 @@
-// ORIMUSU Broker Stage A-1: Real Linux 'strict' Namespace Isolation Runner (bwrap)
+// ORIMUSU Broker Stage A-1: Linux namespace isolation runner for an agent process (bwrap).
+// Opt-in: the strict profile isolates the Broker with a separate OS user; `guard agent-sandbox` runs this on top of it.
 // Provides unprivileged mount + PID + IPC + user (+ optional network) namespace isolation
 // so the broker's private state (secrets, signing keys, audit logs, witness anchors,
 // IFC taint & budget state) is physically invisible to the governed agent process.
 // Zero external dependencies (Node.js built-ins only). Fails closed if bwrap is unavailable.
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, realpathSync, unlinkSync } from 'node:fs';
-import { createServer as createNetServer, connect as netConnect } from 'node:net';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export const DEFAULT_BWRAP_PATH = '/usr/bin/bwrap';
+
+const below = (rel) => rel !== '' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
 
 function pathsOverlap(a, b) {
   const ra = resolve(a);
   const rb = resolve(b);
-  const relAB = relative(ra, rb);
-  const relBA = relative(rb, ra);
-  return (
-    ra === rb ||
-    (relAB !== '' && !relAB.startsWith('..') && !isAbsolute(relAB)) ||
-    (relBA !== '' && !relBA.startsWith('..') && !isAbsolute(relBA))
-  );
+  return ra === rb || below(relative(ra, rb)) || below(relative(rb, ra));
+}
+
+// The real location, also for a path that does not exist (yet) or cannot be opened by this user.
+function realOrAbs(p) {
+  const abs = resolve(p);
+  try { return realpathSync(abs); } catch {}
+  const up = dirname(abs);
+  return up === abs ? abs : join(realOrAbs(up), basename(abs));
 }
 
 /**
@@ -49,6 +53,24 @@ export function probeBwrap({ bwrapPath = DEFAULT_BWRAP_PATH } = {}) {
 }
 
 /**
+ * Check that bwrap can actually create the namespaces an agent sandbox uses. Unlike probeBwrap, this
+ * catches hosts where the binary is present but unprivileged user namespaces are turned off.
+ */
+export function probeStrictSandbox() {
+  const p = probeBwrap();
+  if (!p.ok) return p;
+  const t = existsSync('/bin/true') ? '/bin/true' : '/usr/bin/true';
+  const r = spawnSync(p.bwrapPath, ['--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-net', '--die-with-parent', '--new-session',
+    '--ro-bind', '/usr', '/usr', ...['/lib', '/lib64', '/bin'].flatMap((d) => (existsSync(d) ? ['--ro-bind', realpathSync(d), d] : [])), '--proc', '/proc', '--dev', '/dev', '--', t],
+    { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: '/usr/bin:/bin' } });
+  if (r.error || r.status !== 0) {
+    const why = r.error ? r.error.message : (String(r.stderr || '').trim().split('\n')[0] || 'exit ' + r.status);
+    return { ok: false, code: 'STRICT_SANDBOX_UNAVAILABLE', reason: 'bwrap cannot create an unprivileged namespace: ' + why.slice(0, 160) };
+  }
+  return p;
+}
+
+/**
  * Build hardened bwrap command-line arguments for strict agent isolation.
  * Guarantees that brokerStateDir (if supplied) never overlaps agentWorkDir, socketDir,
  * or any extraRoBinds.
@@ -60,6 +82,9 @@ export function buildStrictBwrapArgs({
   mountWorkAt = '/work',
   mountSocketAt = '/run/broker',
   allowLoopbackNet = false,
+  allowNetwork = false,
+  socketName = null,
+  protectedPaths = [],
   extraRoBinds = [],
   env = {},
   command,
@@ -117,7 +142,7 @@ export function buildStrictBwrapArgs({
     '--new-session',
   ];
 
-  if (!allowLoopbackNet) {
+  if (!allowLoopbackNet && !allowNetwork) {
     bwArgs.push('--unshare-net');
   }
 
@@ -159,13 +184,44 @@ export function buildStrictBwrapArgs({
     }
   }
 
+  if (allowNetwork) for (const p of ['/etc/resolv.conf', '/etc/nsswitch.conf', '/etc/ca-certificates']) if (existsSync(p)) bwArgs.push('--ro-bind', realpathSync(p), p);
+
+  // Paths that none of the mounts above or below may reveal, including the system directories and the Node.js prefix.
+  if (protectedPaths.length) {
+    const mounts = [realAgentWork];
+    for (let i = 0; i < bwArgs.length; i++) if (bwArgs[i] === '--ro-bind') mounts.push(bwArgs[i + 1]);
+    for (const bind of extraRoBinds) {
+      const src = typeof bind === 'string' ? bind : bind.src;
+      if (typeof src !== 'string' || !isAbsolute(src) || !existsSync(src)) return { ok: false, code: 'STRICT_SANDBOX_CONFIG_INVALID', reason: 'extraRoBinds path does not exist' };
+      mounts.push(realpathSync(src));
+    }
+    if (realSocketDir && socketName === null) mounts.push(realSocketDir);
+    for (const p of protectedPaths) {
+      if (typeof p !== 'string' || !isAbsolute(p)) return { ok: false, code: 'STRICT_SANDBOX_CONFIG_INVALID', reason: 'protectedPaths entries must be absolute paths' };
+      const real = realOrAbs(p), abs = resolve(p);
+      if (mounts.some((m) => pathsOverlap(realOrAbs(m), real) || pathsOverlap(m, abs))) return { ok: false, code: 'STRICT_SANDBOX_OVERLAP_DENIED', reason: 'a sandbox mount overlaps a protected path' };
+    }
+    for (const bind of extraRoBinds) {
+      const dst = typeof bind === 'string' ? bind : (bind.dst || bind.src);
+      if ([mountWorkAt, mountSocketAt].some((x) => pathsOverlap(x, dst))) return { ok: false, code: 'STRICT_SANDBOX_OVERLAP_DENIED', reason: 'an extraRoBinds path covers another sandbox mount' };
+    }
+  }
+  if (socketName !== null) {
+    let st = null;
+    try { if (realSocketDir && typeof socketName === 'string' && basename(socketName) === socketName && socketName !== '..') st = lstatSync(join(realSocketDir, socketName)); } catch {}
+    if (!st || !st.isSocket()) return { ok: false, code: 'STRICT_SANDBOX_CONFIG_INVALID', reason: 'socketName must name a socket in socketDir' };
+  }
+
   bwArgs.push('--proc', '/proc');
   bwArgs.push('--dev', '/dev');
   bwArgs.push('--tmpfs', '/tmp');
 
   // Expose ONLY the agent workspace and (optionally) the dedicated Broker socket directory.
   bwArgs.push('--bind', realAgentWork, mountWorkAt);
-  if (realSocketDir) {
+  if (realSocketDir && socketName !== null) {
+    // Only this one socket is visible; everything else in its host directory stays out.
+    bwArgs.push('--tmpfs', mountSocketAt, '--ro-bind', join(realSocketDir, socketName), join(mountSocketAt, socketName), '--remount-ro', mountSocketAt);
+  } else if (realSocketDir) {
     // [H-A1-1] Read-only mount: the agent can connect() to the Broker socket but cannot
     // unlink/replace it or create files in the socket directory (EROFS).
     bwArgs.push('--ro-bind', realSocketDir, mountSocketAt);
@@ -301,57 +357,25 @@ export function runInStrictSandbox({
   });
 }
 
+export { createUnixSocketHttpBridge } from '../http/http-channel.mjs';
+
 /**
- * Create a Unix-domain socket bridge that forwards streams to a loopback Broker HTTP port.
- * Allows a --unshare-net sandboxed agent to communicate ONLY through a mounted Unix socket.
+ * Run a long-lived agent command in the sandbox with the caller's stdio. Resolves with its exit status.
+ * Fails closed (never runs unisolated) when bwrap cannot create the sandbox.
  */
-export function createUnixSocketHttpBridge({ socketPath, targetHost = '127.0.0.1', targetPort }) {
-  if (existsSync(socketPath)) {
-    try { unlinkSync(socketPath); } catch {}
-  }
-  const activeSockets = new Set();
-  const server = createNetServer((clientSock) => {
-    activeSockets.add(clientSock);
-    const upstream = netConnect({ host: targetHost, port: targetPort });
-    activeSockets.add(upstream);
-
-    clientSock.pipe(upstream);
-    upstream.pipe(clientSock);
-
-    const cleanup = () => {
-      activeSockets.delete(clientSock);
-      activeSockets.delete(upstream);
-      clientSock.destroy();
-      upstream.destroy();
-    };
-    clientSock.on('error', cleanup);
-    upstream.on('error', cleanup);
-    clientSock.on('close', () => { activeSockets.delete(clientSock); upstream.end(); });
-    upstream.on('close', () => { activeSockets.delete(upstream); clientSock.end(); });
+export function runAgentInStrictSandbox({ protectedPaths, ...opts } = {}) {
+  const probe = probeStrictSandbox();
+  if (!probe.ok) return Promise.resolve({ ok: false, code: probe.code, reason: probe.reason });
+  if (!Array.isArray(protectedPaths) || protectedPaths.length === 0) return Promise.resolve({ ok: false, code: 'STRICT_SANDBOX_CONFIG_INVALID', reason: 'protectedPaths is required' });
+  const built = buildStrictBwrapArgs({ ...opts, protectedPaths });
+  if (!built.ok) return Promise.resolve(built);
+  return new Promise((done) => {
+    const child = spawn(probe.bwrapPath, built.bwArgs, { stdio: 'inherit', env: { PATH: '/usr/bin:/bin' } });
+    const sigs = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+    const fwd = (s) => { try { child.kill(s); } catch {} };
+    for (const s of sigs) process.on(s, fwd);
+    const end = (r) => { for (const s of sigs) process.off(s, fwd); done(r); };
+    child.on('error', (e) => end({ ok: false, code: 'STRICT_SANDBOX_SPAWN_FAILED', reason: e.message }));
+    child.on('exit', (code, signal) => end({ ok: true, code, signal }));
   });
-
-  return {
-    start() {
-      return new Promise((resolveStart, rejectStart) => {
-        server.once('error', rejectStart);
-        server.listen(socketPath, () => {
-          server.off('error', rejectStart);
-          try { chmodSync(socketPath, 0o660); } catch {}
-          resolveStart({ socketPath });
-        });
-      });
-    },
-    stop() {
-      return new Promise((resolveStop) => {
-        for (const s of activeSockets) {
-          try { s.destroy(); } catch {}
-        }
-        activeSockets.clear();
-        server.close(() => {
-          try { if (existsSync(socketPath)) unlinkSync(socketPath); } catch {}
-          resolveStop();
-        });
-      });
-    },
-  };
 }

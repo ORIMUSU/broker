@@ -15,10 +15,11 @@
 import {spawnSync} from 'node:child_process';
 import {readFileSync,existsSync,lstatSync,readdirSync,openSync,writeSync,fsyncSync,fchmodSync,fstatSync,closeSync,renameSync,unlinkSync,constants as FSC} from 'node:fs';
 import {join,isAbsolute,normalize,dirname} from 'node:path';
+import {agentSandboxRow} from './guard-agent-sandbox-cli.mjs';
 import {buildTier2Sinks} from '../anchor/config.mjs';
+import {actuatorConfig} from '../actuators/config.mjs';
 const STRICT='guard-broker.strict.json',LIGHT_BACKUP='guard-broker.light.json';
 const abs=(p)=>typeof p==='string'&&isAbsolute(p)&&normalize(p)===p;
-const readJson=(f)=>JSON.parse(readFileSync(f,'utf8'));
 // ---------------------------------------------------------------- files without following symlinks
 // Every config file this command reads or writes lives directly in the Broker directory. The directory must be a real directory (not a
 // symlink) and not group/other writable; a config path, its ".tmp" sibling or a backup path that is a symlink (or anything but a regular
@@ -126,6 +127,7 @@ export async function doctorStrict(v,{say,wsDir,readWorkspace,paths,report,deps=
   let wsOwner=null;try{wsOwner=lstat(d).uid;}catch{}
   const ownerSideOk=(s)=>(s.uid===0||s.uid===wsOwner)&&!(expName&&s.uid===expUid);
   const ownerSideMsg=(f,s)=>f+' is owned by uid '+s.uid+'; owner-side files belong to the workspace owner (uid '+wsOwner+') or root'+(expName?', never to the Broker user '+expName+' (uid '+expUid+')':'');
+  if(w.profile==='strict'){const [st,msg,next]=agentSandboxRow(d,w,lstat);add(st,'agent sandbox',msg,next);}
   if(expName)add(wsOwner!==null&&wsOwner!==expUid?'PASS':'FAIL','workspace owner',wsOwner===null?'cannot inspect '+d:wsOwner===expUid?d+' belongs to the Broker user '+expName+'; the owner\'s files must not':'uid '+wsOwner+' (Broker uid '+expUid+')',
     'the workspace directory belongs to the owner who ran guard init; only broker/ and run/ belong to the Broker user');
   {const f=join(d,'guard.json');let s=null;try{s=lstat(f);}catch{}const reg=!!s&&s.isFile()&&!s.isSymbolicLink();
@@ -211,11 +213,14 @@ export async function doctorStrict(v,{say,wsDir,readWorkspace,paths,report,deps=
   // logged path: every list empty
   const logged=[];if(Array.isArray(cfg.logged_push_uids)&&cfg.logged_push_uids.length)logged.push('logged_push_uids');
   const acts=[];for(const [k,c] of Object.entries(cfg.actuators??{}))if(c&&typeof c==='object')acts.push([k,c]);
-  const ad=join(P.broker,'actuator-config');if(existsSync(ad))for(const n of readdirSync(ad).filter((x)=>x.endsWith('.json'))){try{acts.push([n.replace(/\.json$/,''),readJson(join(ad,n))]);}catch{add('FAIL','actuator config',n+' unreadable','fix or remove '+join(ad,n));}}
+  const ad=join(P.broker,'actuator-config');if(existsSync(ad))for(const n of readdirSync(ad).filter((x)=>x.endsWith('.json'))){const k=n.replace(/\.json$/,'');const f=join(ad,n);let c=null,foreign=null;
+    try{c=actuatorConfig(k,null,P.broker,(st)=>{let s=st;if(deps.lstat){try{s=lstat(f);}catch{return false;}}if(ownerOk(s))return true;foreign=s;return false;});}catch{c=null;}
+    if(c)acts.push([k,c]);else if(foreign)add('FAIL','actuator config',ownerMsg(f,foreign),ownerNext(f));else add('FAIL','actuator config',n+' unreadable or unsafe (the Broker refuses it)','make '+join(ad,n)+' a regular file owned by the Broker user, mode 0600, holding one JSON object, or remove it');}
   const tests=[];
   for(const [k,c] of acts)for(const [key,val] of Object.entries(c)){if(/^logged_/.test(key)&&!(Array.isArray(val)&&val.length===0))logged.push(k+'.'+key);if(key==='test_only'&&val===true)tests.push(k);}
   if(a.git&&a.git.test_only===true)tests.push('anchor.git');
   add(logged.length?'FAIL':'PASS','logged path',logged.length?'not empty: '+logged.join(', '):'every logged_* list is empty (every operation needs a card or a grant)','empty the lists named here (the strict profile keeps the logged path off)');
   add(tests.length?'FAIL':'PASS','test-only overrides',tests.length?'test_only in: '+tests.join(', '):'none','remove test_only and test_ca_file');
   if(cfg.approval&&cfg.approval.mode==='test')add('WARN','approval mode','test namespace (practice workspace)','production: root-owned signer files and approval mode prod (docs/MCP-QUICKSTART.md)');
+  await (await import('./guard-journal-cli.mjs')).doctorGateJournal(d,add,{separateUsers:true,uid:me,lstat});
   return report(rows,{...w,profile:'strict'},v);}

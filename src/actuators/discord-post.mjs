@@ -1,6 +1,7 @@
 // actuator: discord.post — the existing Discord Webhook connector (src/webhook-broker.mjs) in the three-part shape.
 // Runs inside the Broker. ctx.webhook = the Broker's webhook service (the URL never leaves it). Nothing here journals: the
 // common layer (src/actuate.mjs) writes begin / end / verify around these calls.
+import {unsent,builtin} from './unsent.mjs';
 import {createHash} from 'node:crypto';
 const sha=(s)=>createHash('sha256').update(s).digest('hex');
 export const meta=Object.freeze({op_kind:'discord.post',reversible:false,widens_authority:false,target_ns:Object.freeze(['discord:']),tool:'http_send',target_kind:'discord_dest',exit:'EXIT-SEND-PARTNER',control:['to'],destructive:false});
@@ -18,12 +19,14 @@ export function resolveTarget(req,ctx){
 }
 /** part 2: post once (the webhook service's bounded retries only where nothing can have left the box) */
 export async function execute(plan,key,ctx){
-  const ws=ctx.webhook;const r=await ws.deliverCore(plan.body.content,key.slice(0,12),ws.mode());
+  const ws=ctx.webhook;const r=await ws.deliverCore(plan.body.content,key.slice(0,12),ws.mode(),ctx.retryCheck??null);
   const outcome=r.outcome==='UNKNOWN_DELIVERY'?'UNKNOWN':r.outcome;
-  return {outcome,record_ref:r.message_id??null,claims:r.outcome==='DELIVERED'?{message_id:r.message_id??null,content_sha256:plan.body_digest}:{},
+  const out={outcome,record_ref:r.message_id??null,claims:r.outcome==='DELIVERED'?{message_id:r.message_id??null,content_sha256:plan.body_digest}:{},
     code:r.code??null,duplicate:false,detail:{http_status:r.http_status??null,tries:r.tries??0,wait_ms:r.wait_ms??0,mode:r.outcome==='OBSERVED'?'observe':'enforce'}};
+  return outcome==='NOT_SENT'&&r.http_status==null&&r.dispatched!==true?unsent(out):out;
 }
 /** part 3: read the message back from Discord and report what it holds */
+builtin(meta.op_kind,execute);
 export async function verify(receipt,ctx){
   if(!receipt||typeof receipt.record_ref!=='string')return {reachable:true,found:false,observed:{}};
   const r=await ctx.webhook.readMessage(receipt.record_ref);

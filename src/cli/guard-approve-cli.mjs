@@ -4,10 +4,11 @@
 //   guard approve [--dir DIR] --batch ID,ID,...        ONE signature over a batch statement (same operation kind, at most 10, no high risk)
 //   guard approve [--dir DIR] --deny <card-id>         refuse the card (the same content is then refused for good)
 //   guard approve [--dir DIR] --interactive | -i       one card after the other: [a]pprove / [d]eny / [s]kip / [q]uit (works with piped input)
-//   guard grant issue --op KIND --target PATTERN --uses N [--ttl 2h] [--per-window SECONDS:MAX] [--max-bytes N] [--agent ID] [--dir DIR]
+//   guard grant issue --op KIND --target PATTERN --uses N [--ttl 2h] [--per-window SECONDS:MAX] [--max-bytes N] [--agent ID] [--parent GRANT_ID] [--dir DIR]
 //   guard grant list [--json] | guard grant revoke <grant-id>
 // Signing uses the workspace owner key with ssh-keygen (never handed to an agent). Nothing here prints a signature, a nonce or a key.
 // Text that came from an agent (targets, previews) is shown with hidden and direction-changing characters as visible escapes.
+import { randomIdHex } from '../id-random.mjs';
 import {spawnSync} from 'node:child_process';
 import {connect} from 'node:net';
 import {readFileSync,existsSync} from 'node:fs';
@@ -16,9 +17,10 @@ import {randomBytes,createHash} from 'node:crypto';
 import {createInterface} from 'node:readline';
 import {reviewText} from '../mcp/gate-core.mjs';
 import {buildBatchStatement,BATCH_MAX,ACTUATE_MAGIC} from '../actuate-approval.mjs';
-import {buildGrantStatement,parseGrantStatement,GRANT_NS,GRANT_V2_NS,GRANT_HIGH_RISK_OPS,grantTargetProtected,grantOpProblem,hasCompleteHighRiskGrant} from '../grant.mjs';
+import {buildGrantStatement,parseGrantStatement,grantChain,GRANT_NS,GRANT_V2_NS,GRANT_HIGH_RISK_OPS,grantTargetProtected,grantOpProblem,hasCompleteHighRiskGrant} from '../grant.mjs';
 import {AXES,REGISTRY} from '../actuators/index.mjs';
 import {loadActuators} from '../actuators/load.mjs';
+import {readbackOf} from '../mcp/outcome-view.mjs';
 const sha=(b)=>createHash('sha256').update(b).digest('hex');
 export const TARGET_KINDS=Object.freeze({'git.push':'git_ref','git.push_commits':'git_ref','slack.post':'slack_channel','discord.post':'discord_dest','github.release':'github_repo',
   'github.pr_create':'github_repo','http.request':'http_endpoint','mail.send':'mail_recipient','file.write':'broker_dir','file.move':'broker_dir','file.delete':'broker_dir'});
@@ -45,6 +47,7 @@ export function renderCard(c,i,n,axesMap=AXES){
     ...(cf&&cf.amount!==undefined?['  amount   '+visible(cf.amount+' '+cf.unit+' (10^-'+(cf.exponent??0)+')',80)]:[]),
     '  impact   '+impact,
     '  expires  '+visible(expiresOf(c.statement)??'-',40)];
+  if(cf&&cf.bound_fields&&typeof cf.bound_fields==='object')for(const [k,v] of Object.entries(cf.bound_fields))L.push('  '+visible(k,40)+'  '+visible(String(v),128));
   if(c.facts&&typeof c.facts==='object')L.push('  facts    '+visible(Object.entries(c.facts).map(([k,v])=>k+'='+v).join(' '),160));
   if(typeof c.preview==='string')L.push('  preview  '+visible(c.preview,400));
   L.push('  approve  guard approve '+visible(c.request_id,64));
@@ -83,6 +86,7 @@ export async function approveBatchOf({ask,sign,ns,axesMap},ids){
 export async function interactive({ask,sign,ns,input,out}){
   const tally={approved:0,denied:0,skipped:0,failed:0,quit:false};
   const p=await ask({op:'actuate_pending'});if(!p||p.ok!==true||!Array.isArray(p.cards)){out('guard approve: the Broker did not list its cards ('+codeOf(p)+').\n');tally.failed++;return tally;}
+  {const at=formatAttempts(attemptRows(p.attempts));if(at)out(at);}
   const cards=p.cards.filter((c)=>c&&typeof c.request_id==='string'&&typeof c.statement==='string');
   if(!cards.length){out('no cards waiting\n');return tally;}
   const rl=createInterface({input,terminal:false});const it=rl[Symbol.asyncIterator]();
@@ -110,7 +114,7 @@ export async function interactive({ask,sign,ns,input,out}){
 const TTL_RE=/^([1-9][0-9]{0,4})(m|h|d)$/;
 export function ttlMs(s){const m=TTL_RE.exec(String(s??''));if(!m)return null;const n=Number(m[1])*({m:60000,h:3600000,d:86400000}[m[2]]);return n<=7*86400000?n:null;}
 /** the grant statement for the issue options (pure; the clock is passed in) -> {ok:true,text} | {ok:false,code,next} */
-export function grantStatementFor(o,{now,fingerprint,agent,axesMap,targetKinds,ownerSpecs}){
+export function grantStatementFor(o,{now,fingerprint,agent,axesMap,targetKinds,ownerSpecs,parents}){
   const bad=(code,next)=>({ok:false,code,next});
   const axes=axesMap??AXES;
   const tks=targetKinds??TARGET_KINDS;
@@ -123,7 +127,8 @@ export function grantStatementFor(o,{now,fingerprint,agent,axesMap,targetKinds,o
   if(axes[o.op].widens_authority!==false||GRANT_HIGH_RISK_OPS.has(o.op))return bad('GRANT_FORBIDDEN_OP','this operation kind can never be granted; approve each card instead');
   const tk=o['target-kind']??tks[o.op];if(typeof tk!=='string')return bad('GUARD_USAGE','pass --target-kind for this operation kind');
   const uses=Number(o.uses);if(!Number.isInteger(uses)||uses<1||uses>1000)return bad('GUARD_USAGE','--uses must be 1..1000');
-  const ttl=ttlMs(o.ttl??'2h');if(ttl===null)return bad('GUARD_USAGE','--ttl must be like 30m, 2h or 3d (at most 7d)');
+  let parent=null;if(o.parent!==undefined){parent=Array.isArray(parents)&&parents.find((x)=>x.grant_id===o.parent);if(!parent)return bad('GRANT_PARENT_MISSING','--parent must name a registered grant (guard grant list shows them)');}
+  const ttl=ttlMs(o.ttl??(parent&&Date.parse(parent.expires_at)-now<7200000?Math.max(1,Math.floor((Date.parse(parent.expires_at)-now)/60000))+'m':'2h'));if(ttl===null)return bad('GUARD_USAGE','--ttl must be like 30m, 2h or 3d (at most 7d)');
   let per;if(o['per-window']!==undefined){const m=/^([0-9]{2,5}):([0-9]{1,4})$/.exec(o['per-window']);if(!m)return bad('GUARD_USAGE','--per-window must be SECONDS:MAX (for example 3600:10)');per={window_s:Number(m[1]),max:Number(m[2])};}
   let mb;if(o['max-bytes']!==undefined){mb=Number(o['max-bytes']);if(!Number.isInteger(mb)||mb<1)return bad('GUARD_USAGE','--max-bytes must be a positive integer');}
   const wantV2=o['budget-metric']!==undefined||o['budget-unit']!==undefined||o['max-total']!==undefined||o['max-per-op']!==undefined||o['budget-window']!==undefined||o['allow-high-risk']===true;
@@ -144,8 +149,8 @@ export function grantStatementFor(o,{now,fingerprint,agent,axesMap,targetKinds,o
     }
     budget={metric,unit,max_total:mt,max_per_op:mp,...(bw?{per_window:bw}:{})};
   }
-  const f={...(wantV2?{v:2,budget,...(o['allow-high-risk']===true?{allow_high_risk:true}:{})}:{}),grant_id:randomBytes(16).toString('hex'),agent:o.agent??agent,op_kind:o.op,target_kind:tk,target_pattern:o.target,max_uses:uses,
-    issued_at:new Date(now).toISOString(),expires_at:new Date(now+ttl).toISOString(),issuer_fingerprint:fingerprint,...(per?{per_window:per}:{}),...(mb!==undefined?{max_bytes:mb}:{})};
+  const f={...(wantV2?{v:2,budget,...(o['allow-high-risk']===true?{allow_high_risk:true}:{})}:{}),grant_id:randomIdHex(16),agent:o.agent??agent,op_kind:o.op,target_kind:tk,target_pattern:o.target,max_uses:uses,
+    issued_at:new Date(now).toISOString(),expires_at:new Date(now+ttl).toISOString(),issuer_fingerprint:fingerprint,...(per?{per_window:per}:{}),...(mb!==undefined?{max_bytes:mb}:{}),...(parent?{parent_grant_id:parent.grant_id}:{})};
   const text=buildGrantStatement(f).toString('utf8');const p=parseGrantStatement(text);
   if(!p.ok){
     if(p.code==='GRANT_TARGET_BAD')return bad(p.code,'check --target: 2..256 chars, allowed characters only [A-Za-z0-9._:@/+*-] (no spaces or #; use * as wildcard)');
@@ -156,6 +161,8 @@ export function grantStatementFor(o,{now,fingerprint,agent,axesMap,targetKinds,o
     const gp=grantOpProblem(o.op,axes[o.op],ownerSpecs[o.op],p.g);
     if(gp)return bad(gp,'high-risk operations (money, delete, reversible:false) require Grant v2 with --allow-high-risk, --budget-metric, --budget-unit, --max-per-op, --max-total, --budget-window SECONDS:MAX_AMOUNT, and finite --ttl');
   }
+  if(parent){const as=(x)=>({...x,issued_ms:Date.parse(x.issued_at),expires_ms:Date.parse(x.expires_at)});const c=grantChain(p.g,(id)=>{const x=parents.find((y)=>y.grant_id===id);return x?as(x):null;});
+    if(c.code)return bad(c.code,'a grant under --parent must stay within the parent: same operation and version, a narrower target, and no larger uses, budget, bytes or lifetime');}
   return {ok:true,text,grant:p.g};
 }
 // ---------------------------------------------------------------- command entry points (called from src/cli/guard-cli.mjs)
@@ -183,6 +190,12 @@ export function otherQueues(d,P){return 'This lists the Broker\'s own cards only
   '  - interactive unified watch (guard-mcp + guard mcp serve):              node bin/guard.mjs approve --dir '+d+'\n'+
   '  - from an MCP client through guard-mcp (the guard init client config):  node tools/guard-approve-mcp.mjs list --socket '+join(P.run,'approve.sock')+'\n'+
   '  - from the generic MCP gate (guard mcp serve):                          node bin/guard.mjs mcp cards --dir '+d;}
+const safe=(x)=>typeof x==='string'&&/^[A-Za-z0-9._:-]{1,64}$/.test(x)?x:null;
+/** attempts whose outcome is unknown or whose read-back is not MATCH */
+export function attemptRows(list){return (Array.isArray(list)?list:[]).filter((a)=>a&&typeof a==='object').map((a)=>({attempt_ref:safe(a.ref),op_kind:safe(a.op_kind),state:safe(a.state)??'UNKNOWN',
+  verification:a.verify?readbackOf(a.verify):(a.state==='PENDING'?'PENDING':'NOT_CHECKED'),reason:safe(a.why)??safe(a.code)}));}
+export function formatAttempts(rows){if(!rows.length)return '';
+  return 'Attempts that need checking ('+rows.length+'):\n'+rows.map((a)=>'  '+(a.attempt_ref??'?')+'  '+(a.op_kind??'?')+'  '+(a.state==='UNVERIFIED'?'delivered, READ-BACK '+a.verification:(a.state==='PENDING'?'OUTCOME PENDING':'OUTCOME UNKNOWN')+', read-back '+a.verification)+(a.reason?'  ['+a.reason+']':'')+'\n').join('');}
 export async function approveCmd(v,positionals,deps){const {fail,say}=deps;const d=deps.wsDir(v);
   if(v.port!==undefined&&!v.web)fail('GUARD_USAGE','--port can only be used with --web');
   if(v.open&&!v.web)fail('GUARD_USAGE','--open can only be used with --web');
@@ -236,8 +249,8 @@ export async function approveCmd(v,positionals,deps){const {fail,say}=deps;const
     if(!t.failed&&!t.approved&&!t.denied&&!t.skipped&&!t.quit)say(otherQueues(d,X.P));return t.failed?1:0;}
   if(v.list){const p=await X.ask({op:'actuate_pending'});if(!p||p.ok!==true)fail('GUARD_BROKER_REFUSED','the Broker answered '+codeOf(p)+' (guard approve runs as the Broker\'s own user)');
     const cards=(p.cards??[]).filter((c)=>c&&typeof c.request_id==='string');
-    if(v.json){say(JSON.stringify({cards:cards.map((c)=>({request_id:c.request_id,op_kind:c.op_kind,target:visible(c.target_id),risk:cardRisk(c.op_kind,c.target_id,meta.axesMap),expires_at:expiresOf(c.statement),expired:!!c.expired}))}));return 0;}
-    if(!cards.length){say('no cards waiting');say(otherQueues(d,X.P));}for(const [i,c] of cards.entries())process.stdout.write(renderCard(c,i,cards.length,meta.axesMap));return 0;}
+    if(v.json){say(JSON.stringify({cards:cards.map((c)=>({request_id:c.request_id,op_kind:c.op_kind,target:visible(c.target_id),risk:cardRisk(c.op_kind,c.target_id,meta.axesMap),expires_at:expiresOf(c.statement),expired:!!c.expired})),attempts:attemptRows(p.attempts)}));return 0;}
+    if(!cards.length){say('no cards waiting');say(otherQueues(d,X.P));}for(const [i,c] of cards.entries())process.stdout.write(renderCard(c,i,cards.length,meta.axesMap));process.stdout.write(formatAttempts(attemptRows(p.attempts)));return 0;}
   if(v.deny!==undefined){const r=await X.ask({op:'actuate_reject',request_id:v.deny});if(r&&r.ok===true&&r.rejected){say('denied');return 0;}say('not denied ('+codeOf(r)+')');return 1;}
   const ids=v.batch!==undefined?String(v.batch).split(',').map((s)=>s.trim()).filter(Boolean):positionals;
   if(!ids.length)fail('GUARD_USAGE','guard approve --list shows the cards; then guard approve <card-id>, --batch ID,ID or --interactive');
@@ -250,19 +263,20 @@ const tsNow=()=>isoLocal();
 export async function grantCmd(sub,v,positionals,deps){const {fail,say}=deps;const d=deps.wsDir(v);const X=workspaceCtx(d,deps);
   if(sub==='list'){const r=await X.ask({op:'actuate_grant_list'});if(!r||r.ok!==true)fail('GUARD_BROKER_REFUSED','the Broker answered '+codeOf(r));
     if(v.json){say(JSON.stringify({grants:r.grants.map((g)=>({...g,target_pattern:visible(g.target_pattern)}))}));return 0;}
-    say(tsNow()+'  grants registered with the Broker');if(!r.grants.length)say('no grants');for(const g of r.grants){const b=g.v===2&&g.budget?'  budget '+(g.committed_total??0)+'+'+(g.reserved_total??0)+'/'+g.budget.max_total+' '+g.budget.unit:'';say(g.grant_id+'  '+g.op_kind+'  '+visible(g.target_pattern)+'  '+g.uses+'/'+g.max_uses+' used'+b+'  '+g.state+'  expires '+g.expires_at);}return 0;}
+    say(tsNow()+'  grants registered with the Broker');if(!r.grants.length)say('no grants');for(const g of r.grants){const b=g.v===2&&g.budget?'  budget '+(g.committed_total??0)+'+'+(g.reserved_total??0)+'/'+g.budget.max_total+' '+g.budget.unit:'';say(g.grant_id+'  '+g.op_kind+'  '+visible(g.target_pattern)+'  '+g.uses+'/'+g.max_uses+' used'+b+'  '+g.state+'  expires '+g.expires_at+(g.parent_grant_id?'  under '+g.parent_grant_id:''));}return 0;}
   if(sub==='revoke'){const id=positionals[0];if(!id)fail('GUARD_USAGE','guard grant revoke <grant-id> (guard grant list shows them)');
     const r=await X.ask({op:'actuate_grant_revoke',grant_id:id,cli:'guard grant revoke'});if(r&&r.ok===true&&r.revoked){say(tsNow()+'  revoked grant '+id);return 0;}say(tsNow()+'  not revoked ('+codeOf(r)+')');return 1;}
   if(sub!=='issue')fail('GUARD_USAGE','guard grant issue | list | revoke');
   if(typeof v.target!=='string')fail('GUARD_USAGE','--target is required (for example git-commits:refs/heads/feature/*)');
   const meta=await loadWorkspaceMeta(X.P.broker);const key=v.key??X.w.owner_key;let fp=X.w.owner_fingerprint;
-  const g=grantStatementFor(v,{now:Date.now(),fingerprint:fp,agent:X.w.agent,axesMap:meta.axesMap,targetKinds:meta.targetKinds,ownerSpecs:meta.ownerSpecs});if(!g.ok)fail(g.code,g.next);
+  let parents;if(v.parent!==undefined){const l=await X.ask({op:'actuate_grant_list'});if(!l||l.ok!==true)fail('GUARD_BROKER_REFUSED','the Broker answered '+codeOf(l));parents=l.grants;}
+  const g=grantStatementFor(v,{now:Date.now(),fingerprint:fp,agent:X.w.agent,axesMap:meta.axesMap,targetKinds:meta.targetKinds,ownerSpecs:meta.ownerSpecs,parents});if(!g.ok)fail(g.code,g.next);
   const sigNs=g.grant.v===2?GRANT_V2_NS:GRANT_NS;
   const sig=sshSign(key,sigNs,Buffer.from(g.text,'utf8'));if(!sig)fail('GUARD_SIGN_FAILED','check the owner key (a passphrase prompt needs a terminal)');
   const r=await X.ask({op:'actuate_grant_add',statement:g.text,sig,cli:'guard grant issue'});
   if(r&&r.ok===true&&r.registered){
     // --json: one line a script can read (the id the agent passes as grant_id, on an MCP shell tool or straight to the Broker)
-    if(v.json){say(JSON.stringify({ok:true,at:tsNow(),v:g.grant.v??1,grant_id:g.grant.grant_id,agent:g.grant.agent,op_kind:g.grant.op_kind,target_pattern:g.grant.target_pattern,max_uses:g.grant.max_uses,...(g.grant.v===2?{budget:g.grant.budget,...(g.grant.allow_high_risk===true?{allow_high_risk:true}:{})}:{}),expires_at:g.grant.expires_at}));return 0;}
+    if(v.json){say(JSON.stringify({ok:true,at:tsNow(),v:g.grant.v??1,grant_id:g.grant.grant_id,...(g.grant.parent_grant_id?{parent_grant_id:g.grant.parent_grant_id}:{}),agent:g.grant.agent,op_kind:g.grant.op_kind,target_pattern:g.grant.target_pattern,max_uses:g.grant.max_uses,...(g.grant.v===2?{budget:g.grant.budget,...(g.grant.allow_high_risk===true?{allow_high_risk:true}:{})}:{}),expires_at:g.grant.expires_at}));return 0;}
     const v2Note=g.grant.v===2&&g.grant.budget?' (v2 budget '+g.grant.budget.max_total+' '+g.grant.budget.unit+', max/op '+g.grant.budget.max_per_op+(g.grant.allow_high_risk?', allow_high_risk':'')+')':'';
     say(tsNow()+'  grant issued '+g.grant.grant_id+': '+g.grant.op_kind+' on '+visible(g.grant.target_pattern)+' for '+g.grant.agent+', '+g.grant.max_uses+' uses'+v2Note+' until '+g.grant.expires_at);
     say('grant_id '+g.grant.grant_id);

@@ -41,7 +41,7 @@ export function buildBatchStatement({op_kind,cards}){
 //                 and is single use (its nonce is journaled). The agent cannot make the signature.
 //   'guard-uid'   the caller's peer uid is one of the Broker's guard_host_uids AND guard_uid_enabled is true.
 // Neither -> DENIED IFC_PROOF_REQUIRED (an agent calling actuate directly is refused).
-import {MAGIC as GUARD_MAGIC,parseStatement,REFUND_OP,isRefundAmount,isRefundCurrency} from './approval.mjs';
+import {MAGIC as GUARD_MAGIC,parseStatement,REFUND_OP,isRefundAmount,isRefundCurrency,previewObjMatches} from './approval.mjs';
 // payment.refund puts the refund amount and currency on the signed Guard statement (v:1 kept).
 /** the payment.refund shape of a declared bind (payment_intent + amount + currency), whether or not its values are valid */
 export const isRefundBind=(bind)=>!!bind&&typeof bind==='object'&&!Array.isArray(bind)&&Object.hasOwn(bind,'payment_intent')&&Object.hasOwn(bind,'amount')&&Object.hasOwn(bind,'currency');
@@ -113,6 +113,7 @@ export function matchGuardProof(st,plan,op_kind,expectedPreviewSha256=undefined)
     else if(st.preview_sha256!==expectedPreviewSha256)reason='IFC_PROOF_MISMATCH';
   }
   if(!reason&&expectedPreviewSha256===undefined&&Object.hasOwn(st,'preview_sha256'))reason='IFC_PROOF_MISMATCH';
+  if(!reason&&!previewObjMatches(st))reason='IFC_PROOF_MISMATCH';
   // nonce is returned even on mismatch so the caller can treat a spent statement as IFC_PROOF_REUSED first (bind of a
   // write/move/push changes after the first send).
   if(reason)return {ok:false,reason,nonce:st.nonce};

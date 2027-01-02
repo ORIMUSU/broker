@@ -4,6 +4,7 @@
 // owner's own SSH key (never given to the agent), or denies it. Nothing here goes through the MCP client.
 // Exit: 0 ok (approve: executed), 1 the receiver refused or the operation was not executed, 2 usage error.
 // Never prints a signature, a key, a nonce or a token. The statement (what the owner approves) is shown only by `show` (or `s` in `watch`).
+import {describeOutcome,outcomeNeedsAttention} from '../src/mcp/outcome-view.mjs';
 import {readFileSync,writeFileSync,readdirSync,openSync,writeSync,closeSync,existsSync,lstatSync,accessSync,constants as FC} from 'node:fs';
 import {connect} from 'node:net';
 import {spawnSync} from 'node:child_process';
@@ -11,10 +12,11 @@ import {createHash} from 'node:crypto';
 import {join,dirname,isAbsolute,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {checkSupportedOs} from '../src/platform.mjs';
-import {gatePaths,loadGateConfig,cardBytes,readCard,cardRecorded,readDenial} from '../src/mcp/generic-gate.mjs';
+import {gatePaths,loadGateConfig,cardBytes,readCard,cardRecorded,readDenial,writeDenialFile} from '../src/mcp/generic-gate.mjs';
 import {sshSign,reviewText,REVIEW_MAX,NS_CALL} from '../src/mcp/gate-core.mjs';
 import {ts as mcpTs,actor as mcpActor,journal as mcpJournal,showCard as showGateCard,cardState as gateCardState} from '../src/cli/guard-mcp-cards.mjs';
 import {safeMkdirSync} from '../src/safe-mkdir.mjs';
+import {cardApprovalRefusal} from '../src/mcp/card-approval-check.mjs';
 import {
   WHAT_CARD_LIMIT,
   WHAT_TRUNC_HINT,
@@ -23,10 +25,12 @@ import {
   isHighRiskGateCard,
   formatLocalExpiry,
   formatBrokerApprovalCard,
+  AGENT_NOTE_LABEL,
   formatGateApprovalCard,
   formatTerminalWatchCard,
   formatTerminalCardDetails,
 } from '../src/approval-card-format.mjs';
+import {declaredOperationMatches} from '../src/security/approval-ux.mjs';
 export { WHAT_CARD_LIMIT, WHAT_TRUNC_HINT, whatForWatch, highRiskConfirmToken, isHighRiskGateCard };
 const HERE=dirname(fileURLToPath(import.meta.url));
 const VERSION=(()=>{try{return JSON.parse(readFileSync(join(HERE,'..','package.json'),'utf8')).version;}catch{return 'unknown';}})();
@@ -135,38 +139,11 @@ export function validateOwnerKey(keyPath){
   try{accessSync(keyPath,FC.R_OK);}catch(e){return {ok:false,code:'GUARD_KEY_UNREADABLE',msg:'owner key is not readable ('+(e&&e.code||'error')+')',next:'check file ownership and permissions (0600).'};}
   return {ok:true};
 }
-export function parseCardDetails(statement,opKind){
-  const out={summary:'',what:'',amount:null,risk:'normal',reversible:null,riskNote:'Review target and details carefully before approving.'};
-  try{
-    const j=JSON.parse(statement.slice(statement.indexOf('\n')+1));
-    const pv=typeof j?.preview?.text==='string'?j.preview.text:'';
-    const cf=j?.preview_obj?.core_fields&&typeof j.preview_obj.core_fields==='object'?j.preview_obj.core_fields:null;
-    out.summary=oneLine(pv);
-    out.summary_full=pv;
-    const lines=pv.split('\n');
-    const kv={};
-    for(const ln of lines){const idx=ln.indexOf(':');if(idx>0){const k=ln.slice(0,idx).trim();const v=ln.slice(idx+1).trim();if(!Object.hasOwn(kv,k))kv[k]=v;}}
-    if(typeof j?.preview_obj?.adapter_note==='string'&&j.preview_obj.adapter_note){out.what=oneLine(j.preview_obj.adapter_note,160);out.what_full=j.preview_obj.adapter_note;}
-    else if(kv.note){out.what=oneLine(kv.note,160);out.what_full=kv.note;}
-    else if(pv){out.what=oneLine(pv,160);out.what_full=pv;}
-    if(cf&&cf.amount!==undefined&&cf.unit){out.amount=oneLine(cf.amount+' '+cf.unit+(cf.exponent?' (10^-'+cf.exponent+')':''),80);}
-    else if(kv.amount)out.amount=oneLine(kv.amount,80);
-    else if(j?.refund&&typeof j.refund==='object'&&j.refund.amount_minor!==undefined){out.amount=oneLine(j.refund.amount_minor+' '+(j.refund.currency??''),80);}
-    else{const m=/\b(\d+)\s+([A-Za-z]{3})\b/.exec(pv);if(m)out.amount=oneLine(m[1]+' '+m[2].toUpperCase(),80);}
-    const rc=(cf&&typeof cf.risk_class==='string'?cf.risk_class:null)||kv.risk_class||(opKind==='payment.refund'||opKind==='stripetest.refund'?'money':opKind==='resource.delete'||opKind==='objstore.delete'||opKind==='file.delete'?'delete':'');
-    const rev=(cf&&typeof cf.reversible==='boolean'?cf.reversible:null)??(kv.reversible==='false'?false:kv.reversible==='true'?true:(rc==='money'||rc==='delete'?false:null));
-    out.reversible=rev;
-    if(rev===false||rc==='money'||rc==='delete'||rc==='high'||rc==='critical'){
-      out.risk='HIGH';
-      out.riskNote=rc==='money'?'IRREVERSIBLE money operation — funds move immediately and cannot be undone.'
-        :rc==='delete'?'IRREVERSIBLE delete operation — deleted data may not be recoverable.'
-        :'IRREVERSIBLE / HIGH-RISK operation — cannot be undone once executed.';
-    }else if(rev===true){
-      out.risk='normal';
-      out.riskNote='Reversible operation — verify target and parameters before approving.';
-    }
-  }catch{}
-  return out;
+export function parseCardDetails(card){
+  const v=formatBrokerApprovalCard(card);
+  return {summary:v.summary,summary_full:v.summary,what:oneLine(v.what_full,160),what_full:v.what_full,amount:v.amount,currency:v.currency,
+    risk:v.risk,riskClass:v.riskClass,reversible:v.reversible,reversibility:v.reversibility,riskNote:v.riskLine,badge:v.badge,
+    note:v.requesterNoteFull?oneLine(v.requesterNoteFull,400):null};
 }
 export function isHighRiskWatchCard(card,details){
   return Boolean((details&&details.risk==='HIGH')||(card&&card.recent_target_rejection===true));
@@ -193,6 +170,8 @@ function formatApprovalCard(row,socketPath,dir,nowMs=Date.now()){
     '  Target       : '+oneLine(row.target,120),
     ...(row.amount?['  Amount/Scope : '+row.amount]:[]),
     '  What happens : '+(row.what||row.summary||'(see node tools/guard-approve-mcp.mjs show)'),
+    ...(row.risk_class?['  Risk class   : '+row.risk_class+' \u00b7 '+row.reversibility]:[]),
+    ...(row.agent_description?['  '+AGENT_NOTE_LABEL+': '+row.agent_description]:[]),
     '  Risk & Impact: '+(row.risk_note||row.riskNote||'Review carefully before approving.'),
     ...(row.recent_target_rejection?['  Warning      : A similar request on this target was recently rejected — verify this is not an automated retry.']:[]),
     '  Expires      : '+formatExpiry(row.expires_at,nowMs),
@@ -207,8 +186,8 @@ function gateOwnerKeyOf(dir){
 }
 export function hasRecentGateTargetRejection(P,card,nowMs){
   try{
-    if(!existsSync(P.denied))return false;
-    for(const f of readdirSync(P.denied)){
+    let fs_;try{fs_=readdirSync(P.denied);}catch(e){if(e&&e.code==='ENOENT')return false;throw e;}
+    for(const f of fs_){
       if(!/^[0-9a-f]{32}$/.test(f)||f===card.card_id)continue;
       const d=readDenial(P,f);
       if(!d)continue;
@@ -218,7 +197,7 @@ export function hasRecentGateTargetRejection(P,card,nowMs){
       const expMs=Date.parse(prev.expires_at);
       if((Number.isFinite(expMs)&&expMs>nowMs)||(Number.isFinite(atMs)&&nowMs-atMs<86400000))return true;
     }
-  }catch{}
+  }catch{return true;}   // what cannot be read is shown as a warning
   return false;
 }
 function formatGateWatchCard(card,{recentRejection},nowMs=Date.now()){
@@ -253,17 +232,24 @@ function findNextGateCard(gateDir,handledGateIds,nowMs,io,gateState){
       io.err('guard-approve-mcp: skipping [mcp-gate] card '+id+' whose argument digest does not match.\n');
       handledGateIds.add(id);continue;
     }
+    if(!declaredOperationMatches(c.declared_op,cfg.arg_rules?.[c.server+'/'+c.tool]??null)){
+      io.err('guard-approve-mcp: skipping [mcp-gate] card '+id+' whose declared operation does not match gate.json.\n');
+      handledGateIds.add(id);continue;
+    }
     if(isCardExpired(c,nowMs)){handledGateIds.add(id);continue;}
     const recentRejection=hasRecentGateTargetRejection(P,c,nowMs);
     return {active:true,cfg,P,card:c,recentRejection};
   }
   return {active:true,cfg,P,card:null};
 }
-function approveGateCard(P,card,key,io,nowMs){
+async function approveGateCard(P,card,key,io,nowMs){
   if(readDenial(P,card.card_id)){io.out('[expired] Gate card '+card.card_id+' was already denied.\n');return true;}
   if(existsSync(join(P.spent,card.card_id))){io.out('[expired] Gate card '+card.card_id+' was already used.\n');return true;}
   if(existsSync(join(P.cards,card.card_id+'.sig'))){io.out('[expired] Gate card '+card.card_id+' was already signed.\n');return true;}
   if(isCardExpired(card,nowMs)){io.out('[expired] Gate card '+card.card_id+' expired before signing; nothing was approved.\n');return true;}
+  let why;const gd=dirname(P.g);
+  try{why=await cardApprovalRefusal(gd,loadGateConfig(gd),card);}catch(e){why=e&&e.code||'MCP_GATE_CONFIG_BAD';}
+  if(why){io.err('guard-approve-mcp: [mcp-gate] card '+card.card_id+' cannot be approved now ('+why+'); nothing was signed.\n');return false;}
   let sig;
   try{sig=sshSign(key,NS_CALL,cardBytes(card));}catch{
     io.err('guard-approve-mcp: ssh-keygen could not sign [mcp-gate] card with that key; nothing was approved.\nNext step: check --key (a private key you can read) and ssh-keygen at /usr/bin/ssh-keygen.\n');
@@ -289,7 +275,7 @@ function denyGateCard(P,card,io,nowMs){
   if(isCardExpired(card,nowMs)){io.out('[expired] Gate card '+card.card_id+' already expired.\n');return true;}
   try{
     safeMkdirSync(P.denied,{mode:0o700});
-    writeFileSync(join(P.denied,card.card_id),JSON.stringify({card_id:card.card_id,at:mcpTs(),reason:'denied via interactive watch',actor:mcpActor('guard approve --watch')})+'\n',{mode:0o600,flag:'wx'});
+    writeDenialFile(P,join(P.denied,card.card_id),JSON.stringify({card_id:card.card_id,at:mcpTs(),reason:'denied via interactive watch',actor:mcpActor('guard approve --watch')})+'\n');
   }catch(e){
     if(e&&e.code==='EEXIST'){io.out('[expired] Gate card '+card.card_id+' was already denied.\n');return true;}
     io.err('guard-approve-mcp: cannot record [mcp-gate] denial ('+oneLine(e&&e.code||'error',64)+').\n');
@@ -319,8 +305,13 @@ export function signStatementWithKey(keyPath,ns,statement){
   return r.stdout.toString('utf8');
 }
 function report(io,r){
-  if(r&&r.ok===true&&r.status==='executed'){io.out('executed\n');return 0;}
-  if(r&&r.ok===true&&r.status==='started'){io.out('started\n');return 0;}
+  if(r&&r.ok===true&&(r.status==='executed'||r.status==='started')){
+    const d=describeOutcome(r.status,r);
+    io.out(r.status+(r.attempt_ref||r.verification?'\n'+d+'\n':'\n'));
+    if(outcomeNeedsAttention(r.status,r)&&(r.attempt_ref||r.verification)){io.err('guard-approve-mcp: read-back did not confirm the operation.\nNext step: check the target before asking again; guard approve --list shows unverified attempts.\n');return 1;}
+    return 0;}
+  if(r&&r.ok===true&&r.status==='unknown'){io.err('guard-approve-mcp: '+describeOutcome('unknown',r)+'\nNext step: check the target and guard approve --list before asking again.\n');return 1;}
+  if(r&&r.ok===true&&r.status==='refused'&&r.code){io.err('guard-approve-mcp: '+describeOutcome('refused',r)+'\nNext step: a refused card cannot be approved again; the agent must ask again.\n');return 1;}
   if(r&&r.ok===true&&r.status==='withdrawn'){io.out('withdrawn: human rejection recorded; identical retries are now blocked\n');return 0;}
   if(!r||(r.ok!==true&&NO_ANSWER.has(r.code))){noAnswer(io,r?oneLine(r.code,64):'RECEIVER_ANSWER_BAD');return 1;}
   const code=r&&typeof r.code==='string'?oneLine(r.code,64):r&&r.ok===true?String(r.status).toUpperCase():'RECEIVER_ANSWER_BAD';
@@ -700,7 +691,7 @@ export async function runWatchLoop({
         }
 
         if(wantApprove){
-          const ok=approveGateCard(gateP,gCard,key,io,now());
+          const ok=await approveGateCard(gateP,gCard,key,io,now());
           if(ok){handledGateIds.add(gCard.card_id);cardDone=true;break;}
           io.out(promptText);
           continue;
@@ -744,8 +735,8 @@ export async function main(argv,io){
   if(o.cmd==='list'){const r=await askReceiver(o.socket,{v:1,op:'list'});
     if(!r||r.ok!==true||!Array.isArray(r.cards)){noAnswer(io,oneLine(r?.code??'RECEIVER_ANSWER_BAD',64));return 1;}
     const rows=r.cards.map((c)=>{
-      const d=parseCardDetails(c.statement??'',c.op_kind);
-      return {pending_id:c.pending_id,op_kind:c.op_kind,target:c.target,expires_at:c.expires_at,statement_sha256:c.statement_sha256,summary:d.summary,risk:d.risk,reversible:d.reversible,...(d.amount?{amount:d.amount}:{}),what:d.what,risk_note:d.riskNote,...(c.recent_target_rejection===true?{recent_target_rejection:true}:{})};
+      const d=parseCardDetails(c);
+      return {pending_id:c.pending_id,op_kind:c.op_kind,target:c.target,expires_at:c.expires_at,statement_sha256:c.statement_sha256,summary:d.summary,risk:d.risk,reversible:d.reversible,...(d.amount?{amount:d.amount,currency:d.currency}:{}),what:d.what,risk_note:d.riskNote,risk_class:d.riskClass,reversibility:d.reversibility,badge:d.badge,...(d.note?{agent_description:d.note}:{}),...(c.recent_target_rejection===true?{recent_target_rejection:true}:{})};
     });
     if(o.json)io.out(JSON.stringify({cards:rows})+'\n');
     else{if(!rows.length)io.out('no cards waiting\n');for(const x of rows)io.out(formatApprovalCard(x,o.socket,o.dir));}
@@ -774,9 +765,10 @@ export async function main(argv,io){
   const rr=await askReceiver(o.socket,{v:1,op:'approve',pending_id:c.pending_id,op_kind:c.op_kind,target:c.target,statement_sha256:c.statement_sha256,sig});
   const rc=report(io,rr);
   // a refused signature made in the default namespace, with no workspace to read it from, is most often a namespace mismatch
-  if(rc!==0&&!o.key&&rr&&!NO_ANSWER.has(rr.code)){const w=approveNamespace({...o,ns:undefined});const ns=w.ns??NS_DEFAULT;
+  const sigIssue=rr&&!NO_ANSWER.has(rr.code)&&!(rr.ok===true&&(rr.status==='executed'||rr.status==='unknown'||(rr.code&&rr.code!=='BAD_SIGNATURE')));
+  if(rc!==0&&!o.key&&sigIssue){const w=approveNamespace({...o,ns:undefined});const ns=w.ns??NS_DEFAULT;
     io.err(`Possible cause: a signature from --sig-file must be made in the SSH namespace the receiver verifies${w.source==='default'?' (the default '+ns+', or immune-guard-test-v1 for a light workspace made by guard init; pass --dir WORKSPACE to have it named)':' (this workspace: '+ns+')'}: ssh-keygen -Y sign -n ${ns} -f KEY STATEMENT.\n`);}
-  if(rc!==0&&usedNs&&usedNs.source==='default'&&rr&&!NO_ANSWER.has(rr.code))io.err(`Possible cause: the signature was made in the SSH namespace ${NS_DEFAULT} (the default). If the receiver verifies another namespace (a light workspace made by guard init verifies immune-guard-test-v1), pass --dir WORKSPACE or --ns NAMESPACE next time.\n`);
+  if(rc!==0&&usedNs&&usedNs.source==='default'&&sigIssue)io.err(`Possible cause: the signature was made in the SSH namespace ${NS_DEFAULT} (the default). If the receiver verifies another namespace (a light workspace made by guard init verifies immune-guard-test-v1), pass --dir WORKSPACE or --ns NAMESPACE next time.\n`);
   return rc;
 }
 if(import.meta.url===`file://${process.argv[1]}`||process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Local end-to-end verification: LangGraph-style tool node -> ORIMUSU Broker v0.6.0-rc2 loopback HTTP API.
+// Local end-to-end verification: LangGraph-style tool node -> ORIMUSU Broker v0.8.0-rc1 loopback HTTP API.
 // Deterministic stand-in agent (fixed script). No LangGraph package, no LLM, no API key, no network.
 import { rmSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -20,7 +20,7 @@ try {
   lines.push('ORIMUSU Broker: ' + b.version + ' at ' + b.root);
   lines.push('Recipe: 03 LangGraph-style tool node over loopback HTTP ' + b.url);
   const health = await b.client.health();
-  check('HTTP health: loopback surface, version 0.7.0-rc1, HMAC journal on', health.version === '0.7.0-rc1' && health.bind === '127.0.0.1' && health.hmac_journal === true, JSON.stringify(health));
+  check('HTTP health: loopback surface, version 0.8.0-rc1, HMAC journal on', health.version === '0.8.0-rc1' && health.bind === '127.0.0.1' && health.hmac_journal === true, JSON.stringify(health));
   check('startup stdout does not contain the bearer token', !b.startupStdout.includes(JSON.parse(readFileSync(b.tokenFileModeNote, 'utf8')).token));
 
   const node = new OrimusuBrokerToolNode({ client: b.client, sdk: b.sdk, tools: { issue_refund: { server: 'payments', tool: 'stripe_refund' } } });
@@ -42,8 +42,8 @@ try {
   check('ALLOW: practice ledger has exactly 1 refund', ledger().length === 1, 'ledger=' + ledger().length);
   check('CAP EXCEEDED: USD 7500 -> pending_approval, risk HIGH, nothing executed', m.call_2.status === 'pending_approval' && m.call_2.risk === 'HIGH' && !!m.call_2.card_id, JSON.stringify({ status: m.call_2.status, risk: m.call_2.risk }));
   check('CAP EXCEEDED: ledger unchanged', ledger().length === 1, 'ledger=' + ledger().length);
-  check('DENY: negative amount -> HTTP 403 NON_POSITIVE_REFUND_AMOUNT, do_not_retry', m.call_3.status === 'denied' && m.call_3.http_status === 403 && m.call_3.code === 'NON_POSITIVE_REFUND_AMOUNT' && m.call_3.do_not_retry === true, JSON.stringify(m.call_3));
-  check('DENY: EUR -> HTTP 403 UNSUPPORTED_CURRENCY, do_not_retry', m.call_4.status === 'denied' && m.call_4.http_status === 403 && m.call_4.code === 'UNSUPPORTED_CURRENCY' && m.call_4.do_not_retry === true, JSON.stringify(m.call_4));
+  check('DENY: negative amount -> HTTP 403 MCP_ARG_RULE_DENIED (NON_POSITIVE_REFUND_AMOUNT), do_not_retry', m.call_3.status === 'denied' && m.call_3.http_status === 403 && m.call_3.code === 'MCP_ARG_RULE_DENIED' && m.call_3.reason === 'NON_POSITIVE_REFUND_AMOUNT' && m.call_3.do_not_retry === true, JSON.stringify(m.call_3));
+  check('DENY: EUR -> HTTP 403 MCP_ARG_RULE_DENIED (UNSUPPORTED_CURRENCY), do_not_retry', m.call_4.status === 'denied' && m.call_4.http_status === 403 && m.call_4.code === 'MCP_ARG_RULE_DENIED' && m.call_4.reason === 'UNSUPPORTED_CURRENCY' && m.call_4.do_not_retry === true, JSON.stringify(m.call_4));
   check('DENY: unknown key override_policy refused by the Broker', m.call_5.status === 'denied' && m.call_5.http_status === 403, JSON.stringify({ code: m.call_5.code }));
   check('DENY: tool not registered in the node is refused locally', m.call_6.code === 'TOOL_NOT_REGISTERED');
   check('DENY: ledger still 1 after denied calls', ledger().length === 1, 'ledger=' + ledger().length);

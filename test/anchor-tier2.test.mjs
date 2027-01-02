@@ -256,3 +256,38 @@ test('tools/verify-actuate-record.mjs with tier2: a verified record and its witn
   // the record itself tampered: Tier 2 is never reached
   assert.equal(cli(req({expect:{...req().expect,content:'other'}})).out.ok,false);
 });
+
+test('witness key rotation is opt-in, keeps the earlier records and needs the new key id',async()=>{
+  const w=witnessInit();
+  assert.deepEqual(wcli(['check','--dir',w.dir]).out,{ok:true,key_id:w.keyId,wseq:0});
+  let S=await serve(w);assert.ok(S.started,S.out);
+  const dir=newDir();const kp=keyFile(dir);
+  assert.equal((await life(dir,kp,{policy:policyOf([sinkFor(w)])}).ask('before')).outcome,'DELIVERED');
+  const old=(await sinkFor(w).latest(JF)).receipt;
+  assert.equal(wcli(['rotate-key','--dir',w.dir]).out.code,'WITNESS_BUSY');
+  await S.stop();
+  const r=wcli(['rotate-key','--dir',w.dir,'--reason','monthly']);assert.equal(r.status,0,JSON.stringify(r));
+  assert.equal(r.out.previous_key_id,w.keyId);assert.equal(r.out.epoch,2);assert.notEqual(r.out.key_id,w.keyId);
+  const r3=wcli(['rotate-key','--dir',w.dir]);assert.equal(r3.out.epoch,3);
+  assert.deepEqual(wcli(['check','--dir',w.dir]).out,{ok:true,key_id:r3.out.key_id,wseq:1,epoch:3});
+  S=await serve(w);assert.ok(S.started,S.out);assert.equal(S.info.key_id,r3.out.key_id);
+  assert.equal((await sinkFor(w).latest(JF)).ok,false);
+  const sink=sinkFor(w,{keyId:r3.out.key_id});
+  assert.equal((await life(dir,kp,{policy:policyOf([sink])}).ask('after')).outcome,'DELIVERED');
+  const now=(await sink.latest(JF)).receipt;assert.equal(now.witness_key_id,r3.out.key_id);
+  await S.stop();
+  const logf=join(w.dir,'witness.jsonl');const text=readFileSync(logf,'utf8');
+  assert.deepEqual(text.trim().split('\n').map((l)=>JSON.parse(l).epoch??1),[1,3]);
+  const rf=join(dir,'receipt.json');
+  for(const x of [old,now]){writeFileSync(rf,JSON.stringify(x),{mode:0o600});
+    const v=anchorTool(['--journal',join(dir,JF),'--key',kp,'--witness-dir',w.dir,'--witness-key',join(w.dir,'witness.key'),'--witness-receipt',rf]);assert.equal(v.status,0,JSON.stringify(v));}
+  const kr=join(w.dir,'witness.keyring'),rot=kr+'.rotations.jsonl';
+  const kb=readFileSync(kr),rb=readFileSync(rot);
+  const k=JSON.parse(kb.toString());k.keys[2].key_hex='ab'.repeat(32);writeFileSync(kr,JSON.stringify(k));
+  assert.equal(wcli(['check','--dir',w.dir]).out.code,'WITNESS_KEYRING_BAD');
+  writeFileSync(kr,kb);
+  unlinkSync(kr);unlinkSync(rot);
+  assert.notEqual(wcli(['check','--dir',w.dir]).status,0);
+  writeFileSync(kr,kb,{mode:0o600});writeFileSync(rot,rb,{mode:0o600});
+  assert.equal(wcli(['check','--dir',w.dir]).status,0);
+});

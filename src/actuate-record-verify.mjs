@@ -23,9 +23,9 @@
 //   9 the journaled plan_k = HMAC(K,'aplan',[op_kind,target_id,body_digest])                                         PLAN_MISMATCH
 import {canonLine} from './actuator-journal.mjs';
 import {canon} from './canon.mjs';
-import {MAGIC as GUARD_MAGIC,parseStatement} from './approval.mjs';
+import {MAGIC as GUARD_MAGIC,parseStatement,previewObjMatches} from './approval.mjs';
 import {nsForMode,principalForMode,bindSha256,refundProofProblem} from './actuate-approval.mjs';
-import {delegationSha,checkTargetScope} from './delegation.mjs';
+import {delegationSha,checkTargetScope,checkDelegation} from './delegation.mjs';
 import {parseAnchor,checkAnchor} from './actuator-journal.mjs';
 import {sha256} from './canon.mjs';
 export const ANCHOR_DOMAIN='ajanchor';   // = src/actuate.mjs ANCHOR_DOMAIN (not imported: the receiver does not load the engine)
@@ -96,8 +96,12 @@ export async function verifyActuateRecord(a){
   if(!delegation||typeof x.delegation_sha!=='string'||delegationSha(delegation)!==x.delegation_sha||b.delegation_k!==K('adeleg',x.delegation_sha))return no('DELEGATION_MISMATCH');
   if(delegation.op_kind!==x.op_kind||!checkTargetScope(delegation,{target_kind:x.target_kind,target_id:x.target_id}).ok)return no('DELEGATION_SCOPE_BAD');
   if(!(at<Date.parse(delegation.expires_at)))return no('DELEGATION_EXPIRED_AT_USE');
+  if(delegation.parent!==undefined){   // a chained delegation needs its parents (a.parents: records of the delegations file)
+    const ps=new Map((Array.isArray(a.parents)?a.parents:[]).map((p)=>[delegationSha(p),p]));
+    const dc=checkDelegation(delegation,{agent:delegation.agent,op_kind:x.op_kind,now:at,lookup:(s)=>ps.get(s)},[x.op_kind]);if(!dc.ok)return no(dc.reason);}
   if(typeof x.preview_sha256==='string'){if(st.preview_sha256!==x.preview_sha256)return no('PREVIEW_MISMATCH');}
   else if(Object.hasOwn(st,'preview_sha256'))return no('PREVIEW_MISMATCH');
+  if(!previewObjMatches(st))return no('PREVIEW_MISMATCH');
   // v2 records bind plan_k to preview_sha256; legacy (rc10.3) records keep the exact original check below
   if(typeof x.preview_sha256==='string'){if(typeof x.body_digest!=='string'||b.plan_k!==K('aplan',[x.op_kind,x.target_id,x.body_digest,x.preview_sha256]))return no('PLAN_MISMATCH');}
   else if(typeof x.body_digest!=='string'||b.plan_k!==K('aplan',[x.op_kind,x.target_id,x.body_digest]))return no('PLAN_MISMATCH');

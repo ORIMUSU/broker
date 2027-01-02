@@ -1,5 +1,7 @@
 # Verified measurements and their limits
 
+> **Historical.** This page describes the earlier Guard CLI package (`0.1.0-preview.x`), not the current ORIMUSU Broker. For the current package, see the [README](../README.md) and [HTTP-SDK.md](HTTP-SDK.md).
+
 Historical local baseline recorded before the first public preview documentation: 24 essential tests, 430 Full IMMUNE tests, 32 legacy product tests, 48 related tests and 6 intentionally injected mutations detected. Fresh JS/TS consumer tests passed. The release preflight separately requires fresh reruns; these historical counts are not a substitute for its result, and they are not a claim that a later unpublished suite still has the same totals.
 
 Local baseline: Node v24.15.0 on darwin; 30 fresh-store admitted operations including local simulated execution measured 0.550–1.912 ms. Seven fresh-process imports measured 2.124–2.253 ms. Caches, runtime noise and different workload stages matter; these are not long-running throughput or network performance claims. The original package including its smaller README was 45,390 unpacked bytes. Current package bytes are in release-manifest.json; additional public documentation is counted separately in retained validation records.

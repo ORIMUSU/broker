@@ -1,6 +1,6 @@
 # Staging Deploy Example (`deploy.staging_release`)
 
-Offline reference implementation of an **async / long-running** Common Spec v2 external operation with **independent post-completion environment & artifact SHA read-back verification**.
+Offline reference implementation of an **async / long-running** Common Spec v2 external operation with **independent post-completion environment & artifact SHA read-back verification**. It is a practice example for the mock server in this folder and is not an integration with a real deployment service. The adapter accepts any `http` or `https` `api_base`, so keep it pointed at the local mock.
 
 ## Lifecycle
 
@@ -27,10 +27,14 @@ node bin/guard.mjs add deploy.staging_release --dir ~/guard-ws --target "deploy:
 node bin/guard.mjs doctor --dir ~/guard-ws
 ```
 
-Configure the target staging endpoint either in `~/guard-ws/broker/actuator-config/deploy.staging_release.json` (`api_base` and `token_file`, which take precedence) or via environment variables when starting the Broker (`GUARD_STAGING_DEPLOY_URL`, plus `GUARD_STAGING_DEPLOY_TOKEN_FILE` or `GUARD_STAGING_DEPLOY_TOKEN`).
+Configure the mock staging endpoint either in `~/guard-ws/broker/actuator-config/deploy.staging_release.json` (`api_base` and `token_file`, which take precedence) or via environment variables when starting the Broker (`GUARD_STAGING_DEPLOY_URL`, plus `GUARD_STAGING_DEPLOY_TOKEN_FILE` or `GUARD_STAGING_DEPLOY_TOKEN`).
 
 ## Run the E2E Tests
 
 ```bash
 node --test test/staging-deploy-async.test.mjs test/guard-add-op.test.mjs
 ```
+
+## Approval card
+
+`preview_fields` in `actuators.json` puts `env`, `artifact_sha` and `expected_current_sha` into the signed structured preview, so the CLI and Web UI approval cards show the artifact digest from there. A manifest for this operation written before `preview_fields` existed gets the same three fields; set `preview_fields` to `[]` to turn that off.

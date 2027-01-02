@@ -1,4 +1,4 @@
-# Built-in Argument-Policy Presets (`0.7.0-rc1`)
+# Built-in Argument-Policy Presets (`0.8.0-rc1`)
 
 ORIMUSU Broker ships three ready-to-use argument-policy presets under `presets/` so you can enforce deterministic boundaries on real agent workflows in under 5 minutes.
 
@@ -36,10 +36,12 @@ node bin/guard.mjs approve --web --dir ~/guard-ws
 
 **Option B — Use the local HTTP API and zero-dependency JS/TS or Python SDK:**
 
-Copy the preset JSON into the `"arg_rules"` field of `~/guard-ws/mcp-gate/gate.json` (and ensure the corresponding server/tool entries appear in `"classes"`), then start the loopback HTTP server:
+Copy the preset JSON into the `"arg_rules"` field of `~/guard-ws/mcp-gate/gate.json` (and ensure the corresponding server/tool entries appear in `"classes"`), sign the policy, then start the loopback HTTP server:
 
 ```bash
-node bin/guard.mjs http-serve --dir ~/guard-ws
+node bin/guard.mjs pin mcp --dir ~/guard-ws   # only when gate.json has an MCP upstream
+node bin/guard.mjs pin http --dir ~/guard-ws --executor ./my-executor.mjs
+node bin/guard.mjs http-serve --dir ~/guard-ws --executor ./my-executor.mjs
 ```
 
 See [docs/MCP-ARG-POLICY.md](MCP-ARG-POLICY.md) for the full rule schema and [docs/HTTP-SDK.md](HTTP-SDK.md) for JS/TS and Python SDK usage.
@@ -66,5 +68,5 @@ See [docs/MCP-ARG-POLICY.md](MCP-ARG-POLICY.md) for the full rule schema and [do
 
 ## Verification and profile boundary
 
-- All three presets are verified end to end by `node tools/run-tests.mjs --suite presets` against the real argument policy engine, real Grant v2 verification, real `ssh-keygen -Y sign` owner approval, persistent `OWNER_DENIED` across server restart, read-back `MATCH`, and HMAC journal chain verification.
+- All three presets are verified end to end by `node tools/run-tests.mjs --suite presets` (repository-only) against the real argument policy engine, real Grant v2 verification, real `ssh-keygen -Y sign` owner approval, persistent `OWNER_DENIED` across server restart, read-back `MATCH`, and HMAC journal chain verification.
 - **`light` vs `strict` boundary**: In the default `light` profile (one OS user on Linux or macOS), policy evaluation, SSH-signed approval cards, and HMAC journaling are enforced, but credentials are **not** isolated from an agent that has shell access as the same OS user. In the `strict` profile on Linux, the Broker runs as a separate OS user to isolate service credentials from the agent. See [docs/LIMITATIONS.md](LIMITATIONS.md).

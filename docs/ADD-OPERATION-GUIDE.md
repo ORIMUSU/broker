@@ -58,19 +58,22 @@ Create `actuators.json` (mode `0600`, owned by the Broker user, no symlinks) in 
 | `reversible` | Yes | `true` or `false`. If `false` or `risk_class` is `money`/`delete`, Grant v1 and unbounded grants are forbidden (`GRANT_FORBIDDEN_OP`); only an owner-signed Grant v2 with `allow_high_risk: true` + `max_per_op` + `max_total` + `per_window` + finite TTL + `budget_source` is permitted. |
 | `precondition_mode` | Yes | `"remote_cas"`, `"broker_recheck"`, or `"none"`. `"none"` is forbidden for `money`/`delete` and requires `"precondition_required": false`. |
 | `precondition_required` | No | Boolean (defaults to `precondition_mode !== "none"`). Must be explicitly `false` when `precondition_mode === "none"`. |
-| `max_evidence_tier` | Yes | `"E0"`, `"E1"`, `"E2"`, or `"E3"`. Default floor is `E3` for `money`/`delete` and `E2` for other classes. |
+| `max_evidence_tier` | Yes | `"E0"`, `"E1"`, `"E2"`, or `"E3"`. Default floor is `E3` for `money`/`delete` and `E2` for other classes. The floor applies to operations from this manifest, not to built-in operations. |
 | `settle_delay_s` | No | Integer `0..86400` (default `0`). Minimum seconds after `begin` before `not_executed` auto-resolution is allowed. |
 | `pending_max_s` | No | Integer `1..86400` (default `3600`). Maximum seconds an attempt may stay `PENDING`. |
 | `reservation_review_after_s` | No | Integer `60..604800` (default `3600`). |
 | `reconcile` | No | `{ "lookup": "attempt_key" | "none" }`. Use `"attempt_key"` for `E3` reconciliation. |
 | `budget_source` | If `money` | `{ "amount_field": "<field>", "unit_field": "<field>" OR "unit_const": "<UNIT>", "exponent"?: 0..6, "unit_exponents"?: { "JPY": 0, "USD": 2 } }` |
 | `target_charset` | No | `"ascii"` (default) or `"utf8"` |
+| `preview_fields` | No | Up to 8 names of `plan.bind` fields to show as structured fields on the approval card. Each value must be an integer or an identifier/digest (`[A-Za-z0-9._:-]`, at most 128 characters) and must equal the same-named argument when that argument is present; otherwise the request is refused with `PREVIEW_FIELD_BAD`. An empty list declares none. |
 
 ---
 
 ## Step 3 — Implement the External Adapter ESM Module
 
 Export `meta`, `resolveTarget`, `execute`, `verify`, and a `sanitizeSecret` helper.
+
+> **Destinations are the author's responsibility.** An external adapter runs with the Broker's authority and the Broker does not restrict where that adapter connects. The manifest author must restrict destinations in the adapter itself: take them from owner-managed configuration, never accept a URL, host or command from the agent, refuse redirects, and allow only the hosts and paths the operation needs.
 
 ### 3.1 `export const meta`
 
@@ -264,20 +267,20 @@ node bin/guard.mjs grant issue --dir DIR --op stripetest.refund --target 'stripe
   --budget-metric amount --budget-unit JPY --max-total 5000 --max-per-op 1000 --budget-window 3600:2000 --allow-high-risk
 ```
 
-Any `--budget-*`, `--max-total`, `--max-per-op` or `--allow-high-risk` flag makes a Grant v2. `--max-per-op` must not exceed `--max-total`, and `--budget-window SECONDS:MAX_AMOUNT` needs `60 <= SECONDS <= 86400`. `--json` prints one JSON line with `grant_id`; `node bin/guard.mjs grant list --dir DIR` shows each grant's state and, for Grant v2, its budget.
+Any `--budget-*`, `--max-total`, `--max-per-op` or `--allow-high-risk` flag makes a Grant v2. `--max-per-op` must not exceed `--max-total`, and `--budget-window SECONDS:MAX_AMOUNT` needs `60 <= SECONDS <= 86400`. `--json` prints one JSON line with `grant_id`; `node bin/guard.mjs grant list --dir DIR` shows each grant's state and, for Grant v2, its budget. `--parent GRANT_ID` issues a narrower grant that spends from that grant and ends with it ([chains](V09-OPERATIONS.md#9-narrowing-chains-of-delegations-and-grants)).
 
 **3. Expose the external operation as an MCP tool in a `guard init` workspace (optional):**
 
 To make your external operation callable from an MCP client through `DIR/mcp/guard-mcp.json`:
 
-1. **Add a delegation** for the new operation to `DIR/broker/delegations.json` (mode `0600`) and compute its canonical SHA-256 (for example with `delegationSha` from `src/delegation.mjs`).
+1. **Add a delegation** for the new operation to `DIR/broker/delegations.json` (mode `0600`) and compute its canonical SHA-256 (for example with `delegationSha` from `src/delegation.mjs`). A `parent` field places it under another delegation ([chains](V09-OPERATIONS.md#9-narrowing-chains-of-delegations-and-grants)).
 2. **Register the manifest, tool name, and delegation** in `DIR/mcp/guard-mcp.json` (mode `0600`) — add `"actuator_manifest"`, append the tool name (from `meta.tool`, e.g. `"stripe_test_refund"`) to `"expose"`, and add the operation's delegation SHA-256 under `guard_wiring.host_options.delegations`:
 
 ```json
 {
   "actuator_manifest": "/abs/path/to/actuators.json",
   "expose": ["git_push_commits", "stripe_test_refund"],
-  "tool_table_pin": "<paste output of mcp-pin.mjs below>",
+  "tool_table_pin": "<paste output of guard pin tool-list below>",
   "guard_wiring": {
     "host_options": {
       "delegations": {
@@ -292,7 +295,7 @@ To make your external operation callable from an MCP client through `DIR/mcp/gua
 3. **Recompute `tool_table_pin`** with `--manifest` (passing the exact `expose` list in order) and paste the resulting 64-hex hash into `DIR/mcp/guard-mcp.json`:
 
 ```bash
-node tools/mcp-pin.mjs tool-list --manifest /abs/path/to/actuators.json git_push_commits stripe_test_refund
+guard pin tool-list --manifest /abs/path/to/actuators.json git_push_commits stripe_test_refund
 ```
 
 4. **Allow the tool in the workspace charter and re-sign it:** add the new tool name (e.g. `"stripe_test_refund"`) to the `"tools"` array in `DIR/charters/local/task.json`, then re-sign the charter with the owner key (include `--local` for a `light` profile workspace):
@@ -351,7 +354,7 @@ node bin/guard.mjs add deploy.staging_release --dir ~/guard-ws --target "deploy:
 node bin/guard.mjs doctor --dir ~/guard-ws
 ```
 
-Point it at your staging API by editing `broker/actuator-config/deploy.staging_release.json` (`api_base` + `token_file`), or for quick local testing by exporting `GUARD_STAGING_DEPLOY_URL` and `GUARD_STAGING_DEPLOY_TOKEN` when running `node bin/guard.mjs up --dir ~/guard-ws`.
+This is a practice example for the bundled mock staging server (`examples/ops/staging-deploy/mock-staging-server.mjs`), not an integration with a real deployment service. Point it at that server by editing `broker/actuator-config/deploy.staging_release.json` (`api_base` + `token_file`), or by exporting `GUARD_STAGING_DEPLOY_URL` and `GUARD_STAGING_DEPLOY_TOKEN` when running `node bin/guard.mjs up --dir ~/guard-ws`.
 
 Run the examples end to end:
 

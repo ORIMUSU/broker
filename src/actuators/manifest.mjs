@@ -15,7 +15,9 @@ const FIELD_RE=/^[a-z][a-z0-9_]{0,39}$/;
 const UNIT_RE=/^[A-Za-z0-9_.-]{1,32}$/;
 const MANIFEST_KEYS=new Set(['v','operations','base_dir']);
 const EXEC_MODES=new Set(['sync','async']);
-const OP_SPEC_KEYS=new Set(['module','risk_class','reversible','execution_mode','precondition_mode','precondition_required','max_evidence_tier','settle_delay_s','pending_max_s','reservation_review_after_s','reconcile','budget_source','target_charset']);
+const OP_SPEC_KEYS=new Set(['module','risk_class','reversible','execution_mode','precondition_mode','precondition_required','max_evidence_tier','settle_delay_s','pending_max_s','reservation_review_after_s','reconcile','budget_source','target_charset','preview_fields']);
+// workspaces made before preview_fields existed keep their manifest file; the built-in staging deploy declares its digest fields here
+const LEGACY_PREVIEW_FIELDS=Object.freeze({'deploy.staging_release':Object.freeze(['env','artifact_sha','expected_current_sha'])});
 const BUDGET_SRC_KEYS=new Set(['amount_field','unit_field','unit_const','exponent','unit_exponents']);
 const RISK_CLASSES=new Set(['money','delete','send','state_change','other']);
 const PRECOND_MODES=new Set(['remote_cas','broker_recheck','none']);
@@ -76,7 +78,12 @@ function parseBudgetSource(bs,riskClass){
     ...(unit_exponents?{unit_exponents}:{}),
   });
 }
-function parseOwnerSpec(spec){
+function parsePreviewFields(pf,kind){
+  if(pf===undefined)return Object.hasOwn(LEGACY_PREVIEW_FIELDS,kind)?LEGACY_PREVIEW_FIELDS[kind]:null;
+  if(!Array.isArray(pf)||pf.length>8||new Set(pf).size!==pf.length||pf.some((f)=>typeof f!=='string'||!FIELD_RE.test(f)||f==='__proto__'||f==='constructor'||f==='prototype'))throw fail('ACTUATOR_MANIFEST_SPEC_BAD');
+  return pf.length?Object.freeze([...pf]):null;
+}
+function parseOwnerSpec(spec,kind){
   if(!isPlainObj(spec)||Object.keys(spec).some((k)=>!OP_SPEC_KEYS.has(k)))throw fail('ACTUATOR_MANIFEST_SPEC_BAD');
   if(typeof spec.module!=='string')throw fail('ACTUATOR_MANIFEST_TRAVERSAL');
   if(typeof spec.risk_class!=='string'||!RISK_CLASSES.has(spec.risk_class))throw fail('ACTUATOR_MANIFEST_RISK_CLASS_BAD');
@@ -100,6 +107,7 @@ function parseOwnerSpec(spec){
     reconcile=Object.freeze({lookup:spec.reconcile.lookup});
   }
   const budget_source=parseBudgetSource(spec.budget_source,spec.risk_class);
+  const preview_fields=parsePreviewFields(spec.preview_fields,kind);
   const execution_mode=spec.execution_mode===undefined?'sync':spec.execution_mode;
   if(typeof execution_mode!=='string'||!EXEC_MODES.has(execution_mode))throw fail('ACTUATOR_MANIFEST_EXECUTION_MODE_BAD');
   const target_charset=spec.target_charset===undefined?'ascii':spec.target_charset;
@@ -117,6 +125,7 @@ function parseOwnerSpec(spec){
     reconcile,
     budget_source,
     target_charset,
+    ...(preview_fields?{preview_fields}:{}),
   });
 }
 
@@ -163,7 +172,7 @@ export function loadManifest(manifestPath,{builtinKinds=[]}={}){
     if(builtinSet.has(kind))throw fail('ACTUATOR_MANIFEST_COLLISION');
     if(seen.has(kind))throw fail('ACTUATOR_MANIFEST_OP_BAD');
     seen.add(kind);
-    const ownerSpec=parseOwnerSpec(spec);
+    const ownerSpec=parseOwnerSpec(spec,kind);
     const rel=spec.module;
     if(typeof rel!=='string'||!rel||rel.includes('\0')||rel.includes('\\')||isAbsolute(rel)||!rel.endsWith('.mjs'))throw fail('ACTUATOR_MANIFEST_TRAVERSAL');
     const parts=rel.split('/');
@@ -235,7 +244,7 @@ export const ASSURANCE_FLOORS = Object.freeze([
   'allow',
   'logged',
   'human_approval',
-  'multi_party',
+  'critical_approval',
   'hard_deny',
 ]);
 
@@ -243,7 +252,7 @@ export const ASSURANCE_FLOOR_RANK = Object.freeze({
   allow: 0,
   logged: 1,
   human_approval: 2,
-  multi_party: 3,
+  critical_approval: 3,
   hard_deny: 4,
 });
 
@@ -256,8 +265,11 @@ const LEVEL_TO_FLOOR = Object.freeze({
   APPROVE: 'human_approval',
   human_approval: 'human_approval',
   HUMAN_APPROVAL: 'human_approval',
-  multi_party: 'multi_party',
-  MULTI_PARTY: 'multi_party',
+  critical_approval: 'critical_approval',
+  CRITICAL_APPROVAL: 'critical_approval',
+  // earlier name of critical_approval, still accepted as input
+  multi_party: 'critical_approval',
+  MULTI_PARTY: 'critical_approval',
   deny: 'hard_deny',
   DENY: 'hard_deny',
   hard_deny: 'hard_deny',
@@ -448,7 +460,7 @@ export function computeAssuranceFloor(axes) {
     widens_authority === true ||
     (reversibility === 'irreversible' && (atomicity === 'non_atomic' || independent_verification === 'none'))
   ) {
-    return 'multi_party';
+    return 'critical_approval';
   }
   if (reversibility === 'irreversible' || reversibility === 'compensatable' || independent_verification === 'none') {
     return 'human_approval';

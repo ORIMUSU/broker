@@ -67,7 +67,7 @@ GUARD_DEBUG=1 ./node_modules/.bin/guard init ./blocking --limited     # prints c
 ```
 **2.3 `guard --help` exits 2** — it prints usage; exit 2 is the "usage" code. **2.4 `guard doctor` / `status` show `UNRESOLVED`** — they report the most recent decision; after the README's `unresolved` example that is expected.
 
-**2.5 `sha256sum -c SHA256SUMS`** — `SHA256SUMS` lists every file of this repository and nothing else, so a plain `sha256sum -c SHA256SUMS` passes in a clone or an extracted source tarball (exit 0). If it reports `FAILED`, a file was changed after checkout; if it reports a missing file, the copy is incomplete. The SHA-256 of each Guard CLI release tarball is in `release-manifest.json` and in the README; check a downloaded tarball against that value. (`--ignore-missing` is only for checking a subset, and it hides missing files, so do not use it for a full check.)
+**2.5 `sha256sum -c SHA256SUMS`** — `SHA256SUMS` lists every file of this repository and nothing else, so a plain `sha256sum -c SHA256SUMS` passes in a clone or an extracted source tarball (exit 0). If it reports `FAILED`, a file was changed after checkout; if it reports a missing file, the copy is incomplete. Check a downloaded tarball against the SHA-256 published with its release. `release-manifest.json` in the repository records the digests of the `0.7.0-rc1` tarball and of the earlier Guard CLI tarballs. For an extracted or installed npm package, use `sha256sum -c SHA256SUMS.dist` instead: that list holds exactly the files the package ships, apart from the two checksum lists. (`--ignore-missing` is only for checking a subset, and it hides missing files, so do not use it for a full check.)
 
 ## 3. Real setup (docs/DISCORD-QUICKSTART.md)
 
@@ -79,6 +79,9 @@ GUARD_DEBUG=1 ./node_modules/.bin/guard init ./blocking --limited     # prints c
 |---|---|---|
 | `BROKER_CONFIG: mode must be 0600` | config readable by others | `chmod 600 ~/.guard-broker/guard-broker.json` |
 | `BROKER_CONFIG_DIR: group/other bits set` | working dir not 0700 — **or you started the Broker from the wrong directory** (e.g. the repo) | `chmod 700 ~/.guard-broker && cd ~/.guard-broker` then start |
+| `IDENTITY_TENANT_CONFLICT` | `tenant` in `mcp-gate/gate.json` and the tenant `identity` in `broker/guard-broker.json` gives the same agent differ | set them to the same tenant, or remove `tenant` from `gate.json` to use the Broker's |
+| `BROKER_SAFETY_CONFIG_BAD: <field>` | `dlp`, `approval_ux`, `cumulative_budget`, `ifc` or `gate_safety` in `guard-broker.json` has an unknown field or an invalid value, or one `witness_path` is used twice | use only the fields listed under actuate and `gate_safety` in [WAVE2-ADOPTION.md](WAVE2-ADOPTION.md), and give each setting its own witness file |
+| `SAFETY_CONFIG_CONFLICT` | `dlp`, `approval_ux` or `cumulative_budget` in `mcp-gate/gate.json` differs from `gate_safety` in `broker/guard-broker.json` | keep the setting in only one of the two files |
 | `BROKER_CONFIG_UNKNOWN_KEY: <name>` | a top-level key in `guard-broker.json` that the Broker does not know (typo, or a key from another version) | fix or remove the key; the name is the only thing printed |
 | `BROKER_CONFIG_MISPLACED_KEY: <name> …` | a Broker-level key (`prepare_rate`, `guard_host_uids`, …) inside `actuators[kind]`, where it had no effect | move it to the top level of `guard-broker.json` |
 | `BROKER_CONFIG: ENOENT` | no `guard-broker.json` in the cwd | `cd ~/.guard-broker` first (paths are never passed on the command line) |
@@ -115,6 +118,8 @@ cat /srv/guard-run/broker.ready                  # after the new start: webhook.
 **3.5 Nothing is posted after approval, decision `OBSERVED`** — expected while `observe_until` is in the future (or `mode` is `observe`). Remove `observe_until` (or wait) and restart the Broker. (`examples/discord-agent-ssh.mjs` prints `OBSERVED` and a note and exits 0.)
 
 **3.6 Send fails: `DENY` with reason `SINK_FAILED`**
+For a typed Broker operation, the `SINK_FAILED` result can carry `detail` with the Broker's reason code (for example `KILL_SWITCH_ACTIVE`). If it also carries `not_sent: true`, the Broker proved that nothing was sent and the MCP shell reports the call as `refused`. Otherwise the shell treats the outcome as unknown.
+
 The decision is `DENY` with `reasons: ["SINK_FAILED"]` (unchanged). For these Webhook failures the result also carries a **`detail`** field naming the operational cause (a fixed allow-list; never a URL, token, body or count). The full record is in the Broker's journal (`~/.guard-broker/webhook-journal.jsonl`, no URL inside).
 ```sh
 python3 -c "import json;[print({k:j.get(k) for k in ('type','outcome','code','http_status','tries')}) for j in map(json.loads,open('$HOME/.guard-broker/webhook-journal.jsonl'))]"
@@ -152,5 +157,5 @@ Fix for the 404 case: create a new webhook in Discord, rewrite `webhook-url` (se
 ## MCP shell (`bin/guard-mcp.mjs`)
 
 - `guard-mcp` exits with `2` and prints one code line: run `node bin/guard-mcp.mjs --explain <CODE>` for the cause and the next step. The full table is in [MCP-QUICKSTART.md, section 8](MCP-QUICKSTART.md#8-errors-and-fixes).
-- `WIRING_PATH_UNTRUSTED` from `node tools/mcp-pin.mjs s4-tree ...`: the tree is not root-owned. That is expected in your own clone; see [MCP-QUICKSTART.md, section 5](MCP-QUICKSTART.md#5-pin-the-s4-tree).
+- `WIRING_PATH_UNTRUSTED` from `guard pin s4-tree ...`: the tree is not root-owned. That is expected in your own clone; see [MCP-QUICKSTART.md, section 5](MCP-QUICKSTART.md#5-pin-the-s4-tree).
 - To check that the shell works at all on this machine, run `node examples/mcp-loopback-demo.mjs` (no setup, no network).

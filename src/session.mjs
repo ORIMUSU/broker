@@ -1,6 +1,7 @@
 // Sessions: issued by the trusted side per environment start. Agents never name sessions (T-L7).
 // S = join of everything absorbed; never decreases. After a crash, sessions are not resumed: S starts at
 // join(floor, LABEL_DEFAULT) (R12, T-L5).
+import { generateSessionId } from './id-random.mjs';
 import {randomBytes} from 'node:crypto';
 import {join,label,LABEL_DEFAULT} from './labels.mjs';
 export const ENV_FLOORS=Object.freeze({'E-C':label('confidential','high'),'E-P':label('public','high')});
@@ -8,7 +9,7 @@ export function createSessions({evidence,now=Date.now,rand=()=>randomBytes(12).t
   const sessions=new Map();
   function open(env,{afterCrash=false,taskId=null}={}){
     const floor=ENV_FLOORS[env];if(!floor)throw Object.assign(Error('UNKNOWN_ENV'),{code:'UNKNOWN_ENV'});
-    const id=`${env}-${now()}-${rand()}`;
+    const id=generateSessionId(env,now,rand);
     const s={id,env,floor,label:afterCrash?join(floor,LABEL_DEFAULT):floor,origins:new Set(['synthetic']),plan:null,taskId,lowSince:null,closed:false,closedWhy:null,lastOp:now()};
     sessions.set(id,s);evidence.append('session-open',{session:id,env,label:s.label,afterCrash});return s;
   }

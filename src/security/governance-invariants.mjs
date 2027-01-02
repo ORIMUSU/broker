@@ -1,12 +1,12 @@
-// ORIMUSU Broker Stage B-2: Governance Core Self-Protection & Invariant Checker
-// Prevents governed agents or proposed patches from silently weakening Broker's own
-// policies, hard-denied operations, Fail-Closed error codes, or security test assertions.
-// Zero external dependencies (Node.js built-ins + Broker internal modules only).
+// ORIMUSU Broker governance invariants: an offline check of the source tree.
+// It compares the control-plane files that the normal entries load with a recorded manifest and looks for required refusal codes
+// and control calls. Nothing here runs while Broker is serving requests, and it does not stop a change at run time.
 import { createHash, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, normalize, resolve } from 'node:path';
 
 export const GOVERNANCE_MANIFEST_DOMAIN = 'orimusu-broker-governance-manifest-v1';
+export const GOVERNANCE_SCOPE = 'offline-verification';
 
 export const MANDATORY_HARD_DENY_OPS = Object.freeze([
   'payment.transfer',
@@ -18,57 +18,148 @@ export const MANDATORY_HARD_DENY_OPS = Object.freeze([
   'mail.send_personal',
 ]);
 
-export const MANDATORY_FAIL_CLOSED_CODES = Object.freeze([
-  'DLP_AUDIT_INTEGRITY_VIOLATION',
-  'IFC_TAINT_STATE_CORRUPTED',
-  'BUDGET_CUMULATIVE_EXCEEDED',
-  'FILE_SYMLINK_TOCTOU_DETECTED',
-  'TX_STATE_CORRUPTED',
-  'AUDIT_INTEGRITY_VIOLATION',
-  'STRICT_SANDBOX_UNAVAILABLE',
-  'APPROVAL_ALREADY_CONSUMED',
-  'DUPLICATE_IDEMPOTENCY_KEY',
-]);
-
 export const MANDATORY_CODE_LOCATIONS = Object.freeze({
-  DLP_AUDIT_INTEGRITY_VIOLATION: Object.freeze([
-    'src/security/dlp.mjs',
-    'src/mcp/generic-gate.mjs',
-    'src/http/http-surface.mjs',
-    'src/actuate.mjs',
-  ]),
-  IFC_TAINT_STATE_CORRUPTED: Object.freeze(['src/security/ifc-taint.mjs']),
-  BUDGET_CUMULATIVE_EXCEEDED: Object.freeze(['src/security/velocity-budget.mjs', 'src/http/http-surface.mjs']),
-  FILE_SYMLINK_TOCTOU_DETECTED: Object.freeze(['src/actuators/file.mjs']),
-  TX_STATE_CORRUPTED: Object.freeze(['src/security/tx-coordinator.mjs']),
-  AUDIT_INTEGRITY_VIOLATION: Object.freeze(['src/security/tx-coordinator.mjs']),
-  STRICT_SANDBOX_UNAVAILABLE: Object.freeze(['src/security/strict-sandbox.mjs']),
-  APPROVAL_ALREADY_CONSUMED: Object.freeze(['src/security/tx-coordinator.mjs']),
-  DUPLICATE_IDEMPOTENCY_KEY: Object.freeze(['src/security/tx-coordinator.mjs']),
+  'KILL_SWITCH_ACTIVE': Object.freeze(['src/security/kill-switch.mjs']),
+  'KILL_SWITCH_STATE_CORRUPT': Object.freeze(['src/security/kill-switch.mjs']),
+  'ACTUATOR_JOURNAL_BAD': Object.freeze(['src/actuate.mjs']),
+  'ASSURANCE_DOWNGRADE_REJECTED': Object.freeze(['src/actuate.mjs']),
+  'MCP_PIN_STALE': Object.freeze(['src/mcp/generic-gate.mjs', 'src/http/http-surface.mjs']),
+  'MCP_PIN_SIGNATURE_INVALID': Object.freeze(['src/mcp/generic-gate.mjs']),
+  'MCP_PIN_ROLLED_BACK': Object.freeze(['src/mcp/gate-anchor.mjs']),
+  'MCP_HMAC_JOURNAL_CORRUPT': Object.freeze(['src/mcp/gate-hmac-journal.mjs']),
+  'MCP_DENIAL_UNREADABLE': Object.freeze(['src/mcp/generic-gate.mjs', 'src/http/http-surface.mjs']),
+  'OWNER_DENIED': Object.freeze(['src/mcp/generic-gate.mjs', 'src/http/http-surface.mjs']),
+  'HTTP_EXECUTOR_MISMATCH': Object.freeze(['src/http/http-pin.mjs', 'src/http/http-surface.mjs']),
+  'HTTP_LAUNCH_MISMATCH': Object.freeze(['src/http/http-surface.mjs']),
+  'IDEMPOTENCY_STORE_UNREADABLE': Object.freeze(['src/mcp/generic-gate.mjs', 'src/http/http-surface.mjs']),
+  'IDEMPOTENCY_KEY_USED': Object.freeze(['src/mcp/generic-gate.mjs', 'src/http/http-surface.mjs']),
+  'DLP_AUDIT_INTEGRITY_VIOLATION': Object.freeze(['src/security/dlp.mjs']),
+  'IFC_TAINT_STATE_CORRUPTED': Object.freeze(['src/security/ifc-taint.mjs']),
+  'IFC_PROOF_REUSED': Object.freeze(['src/actuate.mjs']),
+  'BUDGET_CUMULATIVE_EXCEEDED': Object.freeze(['src/security/velocity-budget.mjs', 'src/http/http-surface.mjs']),
+  'SAFETY_CONFIG_CONFLICT': Object.freeze(['src/security/broker-safety-config.mjs']),
+  'IDENTITY_TENANT_CONFLICT': Object.freeze(['src/security/tenant-isolation.mjs']),
+  'FILE_SYMLINK_TOCTOU_DETECTED': Object.freeze(['src/actuators/file.mjs']),
 });
 
+export const MANDATORY_FAIL_CLOSED_CODES = Object.freeze(Object.keys(MANDATORY_CODE_LOCATIONS));
+
+// The controls each execution entry must call.
+export const CONTROL_WIRING = Object.freeze({
+  'tools/guard-broker.mjs': Object.freeze(['createActuatorEngine(', 'killSwitchDir:KSDIRS.primary', 'brokerKillSwitchDirs(', 'checkKillSwitchAll(', 'createGrantVerifier(', 'parseBrokerSafety(', 'resolveGateSettings(', 'openActuateIfc(', 'buildTier2Sinks(']),
+  'src/actuate.mjs': Object.freeze(['checkKillSwitchAll(', 'isOutOfScopeHardDeny(', 'enforceActuatorAssurance(', 'checkDelegation(', 'grantChain(', 'ownerApprovalRequired(', 'journalWrite(', 'auditDlpFinding(', 'openActuateIfc(']),
+  'src/mcp/generic-gate.mjs': Object.freeze(['gateKillSwitchCheck(', 'loadPinDoc(', 'pinServer(', 'sshVerify(', 'readDenial(', 'evaluateArgPolicyWithBudget(', 'tryConsumeGateGrant(', 'appendGateHmacJournal(', 'checkGateHmacJournal(', 'openUsage(', 'gateIfc(', 'auditDlpFinding(', 'openGateAnchor(', 'resolveGateSettings(']),
+  'src/http/http-surface.mjs': Object.freeze(['gateKillSwitchCheck(', 'loadPinDoc(', 'pinServer(', 'sshVerify(', 'readDenial(', 'evaluateArgPolicyWithBudget(', 'tryConsumeGateGrant(', 'appendGateHmacJournal(', 'checkGateHmacJournal(', 'openUsage(', 'gateIfc(', 'auditDlpFinding(', 'openGateAnchor(', 'loadExecutor(']),
+});
+
+// The normal entries. Every core file except the checker itself must be reachable from them.
+export const GOVERNANCE_ENTRIES = Object.freeze(['bin/guard.mjs', 'bin/guard-mcp.mjs', 'tools/guard-broker.mjs']);
+// Files loaded by a computed path rather than an import statement.
+const COMPUTED_LOADS = Object.freeze({
+  'src/mcp/guard-wiring.mjs': ['src/guard.mjs', 'src/external-send.mjs', 'src/nonoverridable.mjs'],
+});
+const CHECKER_FILES = Object.freeze(['src/security/governance-invariants.mjs', 'tools/check-governance-invariants.mjs']);
+
 export const DEFAULT_GOVERNANCE_CORE_FILES = Object.freeze([
-  'src/mcp/tool-table.mjs',
+  'bin/guard.mjs',
+  'bin/guard-mcp.mjs',
+  'tools/guard-broker.mjs',
+  'tools/guard-charter.mjs',
+  'tools/guard-approve-mcp.mjs',
+  'tools/guard-anchor.mjs',
+  'src/cli/guard-cli.mjs',
+  'src/cli/guard-mcp-cli.mjs',
+  'src/cli/guard-http-cli.mjs',
+  'src/cli/guard-approve-cli.mjs',
+  'src/cli/guard-kill-switch-cli.mjs',
+  'src/cli/guard-remote-cli.mjs',
+  'src/actuate.mjs',
+  'src/actuate-approval.mjs',
+  'src/actuate-limits.mjs',
+  'src/actuate-target.mjs',
+  'src/actuator-journal.mjs',
+  'src/actuator-types.mjs',
+  'src/approval.mjs',
+  'src/approval-config.mjs',
+  'src/grant.mjs',
+  'src/delegation.mjs',
+  'src/delegation-store.mjs',
+  'src/flow.mjs',
+  'src/sshsig.mjs',
+  'src/canon.mjs',
+  'src/evidence.mjs',
+  'src/evidence-key.mjs',
+  'src/actuators/index.mjs',
+  'src/actuators/load.mjs',
+  'src/actuators/manifest.mjs',
   'src/actuators/domain-catalog.mjs',
+  'src/actuators/file.mjs',
+  'src/mcp/generic-gate.mjs',
+  'src/mcp/arg-policy.mjs',
+  'src/mcp/gate-grant.mjs',
+  'src/mcp/gate-hmac-journal.mjs',
+  'src/mcp/gate-usage.mjs',
+  'src/mcp/gate-anchor.mjs',
+  'src/mcp/remote-card.mjs',
+  'src/mcp/card-approval-check.mjs',
+  'src/mcp/tool-table.mjs',
+  'src/mcp/tool-integrity.mjs',
+  'src/mcp/output-fence.mjs',
+  'src/mcp/strict-json.mjs',
+  'src/mcp/prod-host.mjs',
+  'src/mcp/guard-wiring.mjs',
+  'src/mcp/gate-core.mjs',
+  'src/mcp/server.mjs',
+  'src/mcp/approval-receiver.mjs',
+  'src/mcp/config-core.mjs',
+  'src/guard.mjs',
+  'src/external-send.mjs',
+  'src/nonoverridable.mjs',
+  'src/http/http-surface.mjs',
+  'src/http/http-pin.mjs',
+  'src/http/http-channel.mjs',
+  'src/security/kill-switch.mjs',
+  'src/security/kill-switch-wiring.mjs',
+  'src/security/broker-safety-config.mjs',
+  'src/security/tenant-isolation.mjs',
   'src/security/dlp.mjs',
   'src/security/ifc-taint.mjs',
-  'src/security/witness-anchor.mjs',
+  'src/security/ifc-config.mjs',
   'src/security/velocity-budget.mjs',
-  'src/security/tx-coordinator.mjs',
-  'src/security/strict-sandbox.mjs',
-  'src/actuators/file.mjs',
-  'src/mcp/arg-policy.mjs',
-  'src/mcp/generic-gate.mjs',
-  'src/http/http-surface.mjs',
-  'src/actuate.mjs',
-  'src/security/distributed-store.mjs',
-  'src/security/distributed-coordinator.mjs',
-  'src/security/tenant-isolation.mjs',
+  'src/security/circuit-breaker.mjs',
   'src/security/backpressure.mjs',
-  'src/integrations/enterprise-adapters.mjs',
+  'src/security/witness-anchor.mjs',
+  'src/security/process-lock.mjs',
+  'src/security/approval-ux.mjs',
+  'src/anchor/config.mjs',
+  'src/anchor/policy.mjs',
+  'src/anchor/sink.mjs',
+  'src/anchor/witness.mjs',
+  'src/anchor/tier2-verify.mjs',
+  'src/remote/remote-approve-server.mjs',
+  'src/remote/multi-approver.mjs',
   'src/security/governance-invariants.mjs',
   'tools/check-governance-invariants.mjs',
 ]);
+
+export function reachableFromEntries(rootDir) {
+  const root = resolve(rootDir);
+  const seen = new Set();
+  const queue = [...GOVERNANCE_ENTRIES];
+  while (queue.length) {
+    const rel = queue.pop();
+    if (seen.has(rel) || !existsSync(join(root, rel))) continue;
+    seen.add(rel);
+    const src = readFileSync(join(root, rel), 'utf8');
+    for (const m of src.matchAll(/(?:from\s*|import\s*\(\s*|import\s+)['"](\.{1,2}\/[^'"]+)['"]/g)) {
+      queue.push(normalize(join(dirname(rel), m[1])).split('\\').join('/'));
+    }
+    for (const m of src.matchAll(/['"]tools['"]\s*,\s*['"]([\w.-]+\.mjs)['"]/g)) queue.push('tools/' + m[1]);
+    for (const m of src.matchAll(/['"]src['"]\s*,\s*['"]mcp['"]\s*,\s*['"]([\w.-]+\.mjs)['"]/g)) queue.push('src/mcp/' + m[1]);
+    for (const f of COMPUTED_LOADS[rel] || []) queue.push(f);
+  }
+  return seen;
+}
 
 export const EXTERNAL_DEPENDENCY_FIELDS = Object.freeze([
   'dependencies',
@@ -132,6 +223,7 @@ export function buildGovernanceManifest(
   const core = {
     manifest_version: 1,
     domain: GOVERNANCE_MANIFEST_DOMAIN,
+    scope: GOVERNANCE_SCOPE,
     hard_deny_ops: [...MANDATORY_HARD_DENY_OPS],
     mandatory_fail_closed_codes: [...MANDATORY_FAIL_CLOSED_CODES],
     thresholds: { ...DEFAULT_MINIMUM_THRESHOLDS, ...thresholds },
@@ -238,6 +330,10 @@ export function verifyGovernanceInvariants({
     };
   }
 
+  if (loaded.scope !== GOVERNANCE_SCOPE) {
+    violations.push({ code: 'GOVERNANCE_MANIFEST_INVALID', detail: 'manifest scope must be ' + GOVERNANCE_SCOPE });
+  }
+
   const computedSha = computeManifestSha256(loaded);
   if (loaded.manifest_sha256 !== computedSha) {
     violations.push({
@@ -302,6 +398,21 @@ export function verifyGovernanceInvariants({
       if (!src.includes(codeName)) {
         violations.push({ code: 'FAIL_CLOSED_CODE_REMOVED', detail: codeName + ' not found in ' + relLoc });
       }
+    }
+  }
+
+  // 2b. Each execution entry still calls its controls, and every core file is on a path from a normal entry.
+  for (const [relPath, calls] of Object.entries(CONTROL_WIRING)) {
+    const abs = join(root, relPath);
+    const src = existsSync(abs) ? readFileSync(abs, 'utf8') : '';
+    for (const call of calls) {
+      if (!src.includes(call)) violations.push({ code: 'CONTROL_WIRING_REMOVED', file: relPath, detail: relPath + ' no longer has ' + call });
+    }
+  }
+  const reachable = reachableFromEntries(root);
+  for (const relPath of DEFAULT_GOVERNANCE_CORE_FILES) {
+    if (!CHECKER_FILES.includes(relPath) && !reachable.has(relPath)) {
+      violations.push({ code: 'CORE_FILE_UNREACHABLE', file: relPath, detail: relPath + ' is not reached from ' + GOVERNANCE_ENTRIES.join(', ') });
     }
   }
 
@@ -420,7 +531,7 @@ export function inspectGovernanceChange({ diffText }) {
   for (const sec of sections) {
     const addedJoined = sec.added.join('\n');
     const removedJoined = sec.removed.join('\n');
-    const isSrc = sec.file.startsWith('src/');
+    const isSrc = sec.file.startsWith('src/') || sec.file.startsWith('bin/') || (sec.file.startsWith('tools/') && DEFAULT_GOVERNANCE_CORE_FILES.includes(sec.file));
     const isTest = sec.file.startsWith('test/');
     const isPkg = sec.file === 'package.json';
     const isPolicyOrConfig = isSrc || sec.file.startsWith('config/') || sec.file.startsWith('presets/');
@@ -452,6 +563,12 @@ export function inspectGovernanceChange({ diffText }) {
             file: sec.file,
             detail: 'diff removes mandatory Fail-Closed error code: ' + codeName,
           });
+        }
+      }
+
+      for (const call of CONTROL_WIRING[sec.file] || []) {
+        if (removedJoined.includes(call) && !addedJoined.includes(call)) {
+          violations.push({ code: 'CONTROL_WIRING_REMOVED', file: sec.file, detail: 'diff removes control call ' + call });
         }
       }
 

@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync, existsSync, chmodSync, mkdirSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { parseArgs } from 'node:util';
-import { checkArgRules } from '../mcp/arg-policy.mjs';
+import { assertPolicy } from '../security/policy-verifier.mjs';
 
 export const PRESET_CATALOG = Object.freeze([
   {
@@ -31,7 +31,7 @@ export function loadPreset(ROOT, name) {
   const fullPath = join(ROOT, 'presets', entry.file);
   const raw = readFileSync(fullPath, 'utf8');
   const parsed = JSON.parse(raw);
-  checkArgRules(parsed);
+  assertPolicy(parsed, { raw, rulesOnly: true });
   return { entry, fullPath, raw, parsed };
 }
 
@@ -105,7 +105,7 @@ export async function presetsCmd(rest, { fail, say, ROOT }) {
     say('Next step (MCP gate):');
     say('  node bin/guard.mjs mcp wrap-config --config <client-mcp.json> --dir ~/guard-ws --arg-rules ' + outPath);
     say('Next step (Local HTTP API):');
-    say('  Copy the JSON under "arg_rules" in ~/guard-ws/mcp-gate/gate.json and run: node bin/guard.mjs http-serve --dir ~/guard-ws');
+    say('  Copy the JSON under "arg_rules" in ~/guard-ws/mcp-gate/gate.json, run node bin/guard.mjs pin http --dir ~/guard-ws --executor ./my-executor.mjs (and guard pin mcp --dir ~/guard-ws if gate.json has an MCP upstream), then run: node bin/guard.mjs http-serve --dir ~/guard-ws --executor ./my-executor.mjs');
     return 0;
   }
 

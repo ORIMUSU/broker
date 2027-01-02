@@ -166,8 +166,11 @@ class OrimusuBrokerClient:
         data = self._request("GET", "/v1/denies")
         return list(data.get("denies", []))
 
-    def propose_action(self, server: str, tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        return self._request("POST", "/v1/actions/propose", {"server": server, "tool": tool, "args": args})
+    def propose_action(self, server: str, tool: str, args: Dict[str, Any], *, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"server": server, "tool": tool, "args": args}
+        if idempotency_key is not None:
+            body["idempotency_key"] = idempotency_key
+        return self._request("POST", "/v1/actions/propose", body)
 
     def get_approval(self, card_id: str, *, wait_ms: int = 0) -> Dict[str, Any]:
         qs = f"?wait_ms={int(wait_ms)}" if wait_ms > 0 else ""
@@ -215,8 +218,9 @@ class OrimusuBrokerClient:
         *,
         wait_for_approval: bool = False,
         timeout_s: float = 30.0,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        proposal = self.propose_action(server, tool, args)
+        proposal = self.propose_action(server, tool, args, idempotency_key=idempotency_key)
         if proposal.get("status") == "executed":
             return proposal
         if proposal.get("status") == "pending_approval":

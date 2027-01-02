@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHttpSurfaceServer } from '../../src/http/http-surface.mjs';
+import { fixtureExecutor, pinHttp } from '../helpers/http-pin.mjs';
 import { OrimusuBrokerClient, BrokerDeniedError, BrokerConflictError } from '../../sdk/js/index.mjs';
 import { GATE_FORMAT, gatePaths } from '../../src/mcp/generic-gate.mjs';
 import { checkArgRules } from '../../src/mcp/arg-policy.mjs';
@@ -74,8 +75,58 @@ function cliDenyCard(ws, cardId, reason) {
   assert.equal(r.status, 0, 'guard mcp deny failed: ' + r.stderr + r.stdout);
 }
 
-async function startServer({ dir, executor, readback }) {
-  const srv = createHttpSurfaceServer({ dir, host: '127.0.0.1', port: 0, executor, readback });
+const PRESET_GIT = `
+import { readFileSync, writeFileSync } from 'node:fs';
+const file = new URL('./state.json', import.meta.url);
+const load = () => JSON.parse(readFileSync(file, 'utf8'));
+const bucket = { create_pr: ['prs', 'pr_'], push: ['pushes', 'push_'], delete_branch: ['deleted', 'del_'] };
+export async function execute({ tool, args }) {
+  const b = bucket[tool];
+  if (!b) throw new Error('unexpected tool ' + tool);
+  const state = load();
+  const rec = { id: b[1] + (state[b[0]].length + 1), ...args };
+  state[b[0]].push(rec);
+  writeFileSync(file, JSON.stringify(state));
+  return { result: rec };
+}
+export async function readback({ tool, args, execResult }) {
+  const state = load();
+  const arr = tool === 'create_pr' ? state.prs : tool === 'push' ? state.pushes : state.deleted;
+  const hit = arr.find((r) => r.id === execResult.id && r.repo === args.repo);
+  return hit ? { status: 'MATCH', observed: hit } : { status: 'MISMATCH' };
+}
+`;
+const PRESET_MSG = `
+const sent = [];
+export async function execute({ tool, args }) {
+  const rec = { id: 'msg_' + (sent.length + 1), tool, ...args };
+  sent.push(rec);
+  return { result: rec };
+}
+export async function readback({ execResult }) {
+  const hit = sent.find((r) => r.id === execResult.id);
+  return hit ? { status: 'MATCH', observed: hit } : { status: 'MISMATCH' };
+}
+`;
+const PRESET_REFUND = `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const file = new URL('./refunds.json', import.meta.url);
+const load = () => existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+export async function execute({ args }) {
+  const refunds = load();
+  const rec = { id: 'rf_' + (refunds.length + 1), ...args };
+  refunds.push(rec);
+  writeFileSync(file, JSON.stringify(refunds));
+  return { result: rec };
+}
+export async function readback({ args, execResult }) {
+  const hit = load().find((r) => r.id === execResult.id && r.customer_id === args.customer_id && r.amount === args.amount && r.currency === args.currency);
+  return hit ? { status: 'MATCH', observed: hit } : { status: 'MISMATCH' };
+}
+`;
+
+async function startServer({ dir, executorModule }) {
+  const srv = createHttpSurfaceServer({ dir, host: '127.0.0.1', port: 0, executorModule });
   const info = await srv.start();
   const client = new OrimusuBrokerClient({ baseUrl: info.url, token: srv.getToken() });
   return { srv, info, client };
@@ -125,7 +176,7 @@ test('CLI: guard presets list and guard presets init work and validate presets',
 test('Preset 1 (github-pr-guard): auto feature PR, SSH-approved main push, denied branch delete persists across restart, force push denied', async () => {
   const { ws, P, keyPath } = setupPresetWorkspace({
     presetFile: 'github-pr-guard.json',
-    upstreams: { github: { command: process.execPath, args: ['-e', 'process.exit(0)'] } },
+    upstreams: {},
     classes: {
       'github/create_pr': 'APPROVE',
       'github/push': 'APPROVE',
@@ -133,32 +184,12 @@ test('Preset 1 (github-pr-guard): auto feature PR, SSH-approved main push, denie
     },
   });
 
-  const state = { prs: [], pushes: [], deleted: [] };
-  const executor = async ({ tool, args }) => {
-    if (tool === 'create_pr') {
-      const rec = { id: 'pr_' + (state.prs.length + 1), ...args };
-      state.prs.push(rec);
-      return { result: rec };
-    }
-    if (tool === 'push') {
-      const rec = { id: 'push_' + (state.pushes.length + 1), ...args };
-      state.pushes.push(rec);
-      return { result: rec };
-    }
-    if (tool === 'delete_branch') {
-      const rec = { id: 'del_' + (state.deleted.length + 1), ...args };
-      state.deleted.push(rec);
-      return { result: rec };
-    }
-    throw new Error('unexpected tool ' + tool);
-  };
-  const readback = async ({ tool, args, execResult }) => {
-    const arr = tool === 'create_pr' ? state.prs : tool === 'push' ? state.pushes : state.deleted;
-    const hit = arr.find((r) => r.id === execResult.id && r.repo === args.repo);
-    return hit ? { status: 'MATCH', observed: hit } : { status: 'MISMATCH' };
-  };
-
-  let running = await startServer({ dir: ws, executor, readback });
+  const stateFile = join(ws, 'state.json');
+  const state = () => JSON.parse(readFileSync(stateFile, 'utf8'));
+  writeFileSync(stateFile, JSON.stringify({ prs: [], pushes: [], deleted: [] }));
+  const executorModule = fixtureExecutor(ws, PRESET_GIT);
+  pinHttp(ws, executorModule);
+  let running = await startServer({ dir: ws, executorModule });
   try {
     // 1. Feature PR creation auto-executes (LOGGED) + Read-back MATCH
     const prRes = await running.client.proposeAction({
@@ -168,7 +199,7 @@ test('Preset 1 (github-pr-guard): auto feature PR, SSH-approved main push, denie
     });
     assert.equal(prRes.status, 'executed');
     assert.equal(prRes.readback.status, 'MATCH');
-    assert.equal(state.prs.length, 1);
+    assert.equal(state().prs.length, 1);
 
     // 2. Push to refs/heads/main requires HIGH-risk SSH-signed approval
     const mainPending = await running.client.proposeAction({
@@ -188,7 +219,7 @@ test('Preset 1 (github-pr-guard): auto feature PR, SSH-approved main push, denie
     });
     assert.equal(mainDone.status, 'executed');
     assert.equal(mainDone.readback.status, 'MATCH');
-    assert.equal(state.pushes.length, 1);
+    assert.equal(state().pushes.length, 1);
 
     // 3. Force push is deterministically denied (forbidden key)
     await assert.rejects(
@@ -222,7 +253,7 @@ test('Preset 1 (github-pr-guard): auto feature PR, SSH-approved main push, denie
 
     // Restart HTTP server completely
     await running.srv.stop();
-    running = await startServer({ dir: ws, executor, readback });
+    running = await startServer({ dir: ws, executorModule });
 
     await assert.rejects(
       () => running.client.proposeAction({
@@ -232,7 +263,7 @@ test('Preset 1 (github-pr-guard): auto feature PR, SSH-approved main push, denie
       }),
       (err) => err instanceof BrokerDeniedError && err.code === 'OWNER_DENIED' && err.doNotRetry === true,
     );
-    assert.equal(state.deleted.length, 0);
+    assert.equal(state().deleted.length, 0);
 
     const jv = verifyGateHmacJournal(P.hmacJournal, P.hmacKey);
     assert.equal(jv.ok, true, 'HMAC journal verification failed: ' + JSON.stringify(jv));
@@ -245,25 +276,16 @@ test('Preset 1 (github-pr-guard): auto feature PR, SSH-approved main push, denie
 test('Preset 2 (outbound-allowlist): internal domain/channel auto-runs, external/bcc denied, partner/announcement requires SSH approval', async () => {
   const { ws, P, keyPath } = setupPresetWorkspace({
     presetFile: 'outbound-allowlist.json',
-    upstreams: { outbound: { command: process.execPath, args: ['-e', 'process.exit(0)'] } },
+    upstreams: {},
     classes: {
       'outbound/send_email': 'APPROVE',
       'outbound/post_message': 'APPROVE',
     },
   });
 
-  const sent = [];
-  const executor = async ({ tool, args }) => {
-    const rec = { id: 'msg_' + (sent.length + 1), tool, ...args };
-    sent.push(rec);
-    return { result: rec };
-  };
-  const readback = async ({ execResult }) => {
-    const hit = sent.find((r) => r.id === execResult.id);
-    return hit ? { status: 'MATCH', observed: hit } : { status: 'MISMATCH' };
-  };
-
-  const running = await startServer({ dir: ws, executor, readback });
+  const executorModule = fixtureExecutor(ws, PRESET_MSG);
+  pinHttp(ws, executorModule);
+  const running = await startServer({ dir: ws, executorModule });
   try {
     // 1. Allowlisted internal email auto-runs
     const okMail = await running.client.proposeAction({
@@ -339,7 +361,7 @@ test('Preset 2 (outbound-allowlist): internal domain/channel auto-runs, external
 test('Preset 3 (refund-cap): Grant v2 auto-runs within cap, over-cap requires SSH approval, budget exhaustion falls back & OWNER_DENIED persists across restart', async () => {
   const { ws, P, keyPath, fp } = setupPresetWorkspace({
     presetFile: 'refund-cap.json',
-    upstreams: { payments: { command: process.execPath, args: ['-e', 'process.exit(0)'] } },
+    upstreams: {},
     classes: { 'payments/stripe_refund': 'APPROVE' },
   });
 
@@ -364,20 +386,10 @@ test('Preset 3 (refund-cap): Grant v2 auto-runs within cap, over-cap requires SS
   writeFileSync(join(P.grants, grantId + '.grant'), grantBytes, { mode: 0o600 });
   writeFileSync(join(P.grants, grantId + '.grant.sig'), grantSig, { mode: 0o600 });
 
-  const refunds = [];
-  const executor = async ({ args }) => {
-    const rec = { id: 'rf_' + (refunds.length + 1), ...args };
-    refunds.push(rec);
-    return { result: rec };
-  };
-  const readback = async ({ args, execResult }) => {
-    const hit = refunds.find(
-      (r) => r.id === execResult.id && r.customer_id === args.customer_id && r.amount === args.amount && r.currency === args.currency,
-    );
-    return hit ? { status: 'MATCH', observed: hit } : { status: 'MISMATCH' };
-  };
-
-  let running = await startServer({ dir: ws, executor, readback });
+  const executorModule = fixtureExecutor(ws, PRESET_REFUND);
+  pinHttp(ws, executorModule);
+  const refunds = () => JSON.parse(readFileSync(join(ws, 'refunds.json'), 'utf8'));
+  let running = await startServer({ dir: ws, executorModule });
   try {
     // 1. Within Grant v2 cap ($25.00 = 2500 cents) -> auto-executes under GRANT + Read-back MATCH
     const r1 = await running.client.proposeAction({
@@ -415,7 +427,7 @@ test('Preset 3 (refund-cap): Grant v2 auto-runs within cap, over-cap requires SS
     cliDenyCard(ws, r3Pending.card_id, 'Budget exhausted');
 
     await running.srv.stop();
-    running = await startServer({ dir: ws, executor, readback });
+    running = await startServer({ dir: ws, executorModule });
 
     await assert.rejects(
       () => running.client.proposeAction({
@@ -444,7 +456,7 @@ test('Preset 3 (refund-cap): Grant v2 auto-runs within cap, over-cap requires SS
       (err) => err instanceof BrokerDeniedError && err.status === 403,
     );
 
-    assert.equal(refunds.length, 2);
+    assert.equal(refunds().length, 2);
     const jv = verifyGateHmacJournal(P.hmacJournal, P.hmacKey);
     assert.equal(jv.ok, true, 'HMAC journal verification failed: ' + JSON.stringify(jv));
   } finally {

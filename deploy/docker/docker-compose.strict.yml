@@ -1,6 +1,6 @@
-# ORIMUSU Broker — Strict Profile Docker Compose Deployment
-# Isolates service credentials, allowed_signers, and HMAC key inside the broker container (UID 10001).
-# The agent container runs as a distinct non-root UID (10002) with zero secret mounts.
+# ORIMUSU Broker Docker Compose kit (reference example, not run against a Docker Engine here).
+# broker runs the HTTP surface as UID 10001. The agent runs as UID 10002 and reaches it only through
+# the channel volume /run/orimusu-broker, which the client group 10003 can read.
 
 services:
   broker:
@@ -8,6 +8,8 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
     user: "10001:10001"
+    group_add:
+      - "10003"
     read_only: true
     cap_drop:
       - ALL
@@ -19,35 +21,21 @@ services:
     environment:
       NODE_ENV: production
       GUARD_NO_NATIVE_NOTIFY: "1"
-      ORIMUSU_BROKER_DIR: /var/lib/orimusu-broker
-      ORIMUSU_SECRETS_DIR: /run/secrets
-      ORIMUSU_RUNTIME_DIR: /run/orimusu-broker
-    secrets:
-      - source: broker_hmac_key
-        target: /run/secrets/broker_hmac_key
-        uid: "10001"
-        gid: "10001"
-        mode: 0400
-      - source: allowed_signers
-        target: /run/secrets/allowed_signers
-        uid: "10001"
-        gid: "10001"
-        mode: 0400
-      - source: service_credentials
-        target: /run/secrets/service_credentials
-        uid: "10001"
-        gid: "10001"
-        mode: 0400
+    command: ["http-serve", "--dir", "/var/lib/orimusu-broker", "--host", "127.0.0.1", "--port", "41880", "--profile", "strict", "--channel-dir", "/run/orimusu-broker", "--executor", "/opt/orimusu-executor/executor.mjs", "--credentials-dir", "/run/credentials"]
     volumes:
       - broker_state:/var/lib/orimusu-broker
-      - broker_runtime:/run/orimusu-broker
+      - broker_channel:/run/orimusu-broker
+      - ./executor:/opt/orimusu-executor:ro
+      - ./secrets:/run/credentials:ro
     networks:
-      - broker_internal
+      - broker_egress
     restart: unless-stopped
 
   agent:
     image: ${AGENT_IMAGE:-node:22-bookworm-slim}
     user: "10002:10002"
+    group_add:
+      - "10003"
     read_only: true
     cap_drop:
       - ALL
@@ -58,28 +46,43 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     environment:
       NODE_ENV: production
-      ORIMUSU_RUNTIME_DIR: /run/orimusu-broker
-    # Agent receives ONLY the narrow runtime channel — zero access to broker_state or /run/secrets.
+      ORIMUSU_BROKER_TOKEN_FILE: /run/orimusu-broker/http-token.json
+    # The agent receives only the channel: no broker_state, executor or credentials.
     volumes:
-      - broker_runtime:/run/orimusu-broker:ro
+      - broker_channel:/run/orimusu-broker:ro
     depends_on:
-      - broker
+      broker:
+        condition: service_healthy
     networks:
-      - broker_internal
+      - agent_net
     command: ["node", "-e", "setInterval(() => {}, 60000)"]
 
-secrets:
-  broker_hmac_key:
-    file: ./secrets/broker_hmac_key
-  allowed_signers:
-    file: ./secrets/allowed_signers
-  service_credentials:
-    file: ./secrets/service_credentials.json
+  channel:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    user: "10002:10002"
+    group_add:
+      - "10003"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    network_mode: "service:agent"
+    healthcheck:
+      disable: true
+    command: ["http-relay", "--channel-dir", "/run/orimusu-broker", "--wait", "60"]
+    volumes:
+      - broker_channel:/run/orimusu-broker:ro
+    restart: unless-stopped
 
 volumes:
   broker_state:
-  broker_runtime:
+  broker_channel:
 
 networks:
-  broker_internal:
+  broker_egress:
+  agent_net:
     internal: true

@@ -1,9 +1,9 @@
 // Shared pieces of the generic MCP gate and the mcp.call operation: the four-level tool policy, the tool-definition digests that an
 // owner-signed pin fixes, upstream environment construction (secrets from 0600 files only), redaction, and SSH signing helpers.
 // Pure functions except the file and ssh-keygen helpers at the end. Nothing here prints a secret value.
-import {openSync,fstatSync,readSync,closeSync,lstatSync,constants as FS,writeSync,rmSync,mkdirSync,readFileSync} from 'node:fs';
+import {openSync,fstatSync,readSync,fsyncSync,closeSync,lstatSync,constants as FS,writeSync,rmSync,mkdirSync,readFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
-import {isAbsolute,join} from 'node:path';
+import {dirname,isAbsolute,join} from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {canon,sha256} from '../canon.mjs';
 import {safeMkdirSync} from '../safe-mkdir.mjs';
@@ -11,6 +11,7 @@ export {canon,sha256};
 
 /** signature namespaces: the owner-signed tool pin and the owner-signed card for one APPROVE-level call */
 export const NS_PIN='immune-guard-mcp-pin-v1';
+export const IDEMPOTENCY_META='io.immune-guard/idempotency_key';
 export const NS_CALL='immune-guard-mcp-call-v1';
 export const PIN_FORMAT='immune-guard-mcp-pin-v2';
 /** a pin written by an earlier version (no per-definition decisions): refused with MCP_PIN_OUTDATED, never accepted silently */
@@ -45,7 +46,7 @@ export const defOf=(t)=>({name:t.name,title:t.title,description:t.description,in
 export function defDiff(before,after){const changed_fields=[];const fields={};
   for(const f of DEF_FIELDS){const a=canon(after?.[f]??null);const b=before?canon(before[f]??null):null;if(b!==a){changed_fields.push(f);fields[f]={before:b,after:a};}}
   return {changed_fields,fields};}
-/** sha256-chained JSON lines: each line is {seq, prev, at, ...rec, hash} with hash = sha256(prev + NUL + canonical body); returns the seq */
+/** sha256-chained JSON lines, fsynced: each line is {seq, prev, at, ...rec, hash} with hash = sha256(prev + NUL + canonical body); returns the seq */
 export function chainAppend(file,rec){
   let prev='0'.repeat(64),seq=0,text='';
   try{text=readFileSync(file,'utf8');}catch(e){if(!e||e.code!=='ENOENT')throw bad('MCP_POLICY_JOURNAL_BAD',file);}
@@ -53,7 +54,8 @@ export function chainAppend(file,rec){
   if(typeof prev!=='string'||!/^[0-9a-f]{64}$/.test(prev)||!Number.isInteger(seq))throw bad('MCP_POLICY_JOURNAL_BAD',file);
   const body={seq:seq+1,prev,at:new Date().toISOString(),...rec};const hash=sha256(prev+'\u0000'+canon(body));
   const fd=openSync(file,FS.O_WRONLY|FS.O_APPEND|FS.O_CREAT|FS.O_NOFOLLOW,0o600);
-  try{const b=Buffer.from(JSON.stringify({...body,hash})+'\n','utf8');let n=0;while(n<b.length)n+=writeSync(fd,b,n,b.length-n);}finally{closeSync(fd);}
+  try{const b=Buffer.from(JSON.stringify({...body,hash})+'\n','utf8');let n=0;while(n<b.length)n+=writeSync(fd,b,n,b.length-n);fsyncSync(fd);}finally{closeSync(fd);}
+  if(seq===0){const dfd=openSync(dirname(file),'r');try{fsyncSync(dfd);}finally{closeSync(dfd);}}
   return body.seq;}
 /** check a chained journal's text: {ok, rows, bad_seq} (bad_seq: the first line that does not follow from the one before) */
 export function chainCheck(text){const rows=[];let prev='0'.repeat(64),seq=0;

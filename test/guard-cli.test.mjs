@@ -127,3 +127,18 @@ test('guard init that fails part-way (no C compiler) leaves nothing behind, says
   assert.ok(existsSync(e),'a directory the user made stays');assert.deepEqual(readdirSync(e),[],'and is empty again');
   assert.equal(guard('init','--dir',d).rc,0,'the same command works after the fix');
 });
+
+test('doctor install pin WARN: the next step does not send a migrated workspace to guard init, which refuses a non-empty directory',()=>{
+  const d=join(base,'ws-install-pin');assert.equal(guard('init','--dir',d).rc,0);
+  const mf=join(d,'mcp','guard-mcp.json');const m=JSON.parse(readFileSync(mf,'utf8'));
+  m.guard_wiring.s4_src_sha256='0'.repeat(64);writeFileSync(mf,JSON.stringify(m,null,2)+'\n');
+  const doc=guard('doctor','--dir',d,'--json');const o=JSON.parse(doc.out);
+  const c=o.checks.find((x)=>x.name==='install pin');assert.equal(c.st,'WARN',JSON.stringify(c));
+  assert.equal(c.msg,'this install changed since guard init');
+  assert.doesNotMatch(c.next,/run guard init again/);
+  assert.match(c.next,/guard init refuses a non-empty directory/);
+  assert.match(c.next,/README "Compatibility and protocol identifiers"/);
+  assert.match(c.next,/create a new workspace with guard init --dir NEW_DIR/);
+  const again=guard('init','--dir',d);assert.equal(again.rc,2);assert.match(again.err,/GUARD_DIR_NOT_EMPTY/);
+  const text=guard('doctor','--dir',d);assert.ok(text.out.includes('create a new workspace'),text.out);
+});

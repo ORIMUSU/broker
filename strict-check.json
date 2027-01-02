@@ -4,10 +4,11 @@
   "stateDir": "/var/lib/orimusu-broker",
   "credentialsDir": "/etc/orimusu-broker/credentials",
   "secretFiles": [
-    "/etc/orimusu-broker/credentials/hmac_key",
-    "/etc/orimusu-broker/credentials/service_credentials.json"
+    "/etc/orimusu-broker/credentials/service_token"
   ],
-  "allowedSignersPath": "/etc/orimusu-broker/credentials/allowed_signers",
+  "allowedSignersPath": "/var/lib/orimusu-broker/mcp-gate/owner_signers",
+  "executorPath": "/opt/orimusu-executor/executor.mjs",
+  "channelDir": "/run/orimusu-broker",
   "remoteApproval": {
     "enabled": false
   },

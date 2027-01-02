@@ -22,7 +22,7 @@ const brand=(fn,sock)=>{if(typeof fn==='function'&&typeof sock==='string'&&Deleg
 export function isDelegated(fn,sock){return typeof sock==='string'&&DelegatedBrand.sockOf(fn)===sock&&tamperedIntrinsics().length===0;}
 /** @throws DELEGATION_BRAND_TAMPERED when a built-in the brand checks rely on is not native, or was replaced after load (src/intrinsics.mjs). */
 export function assertBrandIntact(){assertIntrinsicsIntact();}
-// ---- the Discord webhook sink (re-exported by src/webhook-sink.mjs); it is the only builder of a branded sink
+// ---- the Discord webhook sink ; it is the only builder of a branded sink
 // discord: the Guard-side sink for ONE Discord channel reached through the Broker.
 // The Guard (and the agent that starts it) never hold the Webhook URL: this sink names only the destination id (e.g.
 // "discord:trial") and sends {dest_id, content, attempt_id} over its OWN Broker channel (openBrokerChannel: not the

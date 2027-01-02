@@ -36,6 +36,19 @@ export function runA(argv,{input,env,timeoutMs=5000,fd3,cwd}={}){return new Prom
   child.on('error',()=>fin(false));child.on('close',(code)=>fin(code===0));
   if(input!==undefined){child.stdin.on('error',()=>{});child.stdin.end(input);}
 });}
+/** a git child whose output is handed over as it arrives: onData(Buffer) returns false to stop early. {ok,timedOut,stopped} */
+export function streamA(dir,args,{input,timeoutMs=5000,onData}){return new Promise((resolve)=>{
+  const argv=GIT(['--git-dir='+dir,...args]);let child;
+  try{child=spawn(argv[0],argv[1],{env:gitEnv(),stdio:[input===undefined?'ignore':'pipe','pipe','ignore'],detached:true,cwd:'/'});}
+  catch{return resolve({ok:false,timedOut:false,stopped:false});}
+  let done=false,timedOut=false,stopped=false,failed=false,t2=null;
+  const kill=()=>{try{process.kill(-child.pid,'SIGKILL');}catch{try{child.kill('SIGKILL');}catch{}}t2??=setTimeout(()=>fin(false),500);};
+  const fin=(ok)=>{if(done)return;done=true;clearTimeout(t);clearTimeout(t2);resolve({ok:ok&&!timedOut&&!stopped&&!failed,timedOut,stopped});};
+  const t=setTimeout(()=>{timedOut=true;kill();},Math.max(1,timeoutMs));
+  child.stdout.on('data',(d)=>{if(done||stopped||failed||timedOut)return;try{if(onData(d)===false){stopped=true;kill();}}catch{failed=true;kill();}});
+  child.on('error',()=>fin(false));child.on('close',(code)=>fin(code===0));
+  if(input!==undefined){child.stdin.on('error',()=>{});child.stdin.end(input);}
+});}
 /** one async local git call (clean env, own process group): {ok,timedOut,out,raw} */
 export const gitA=(dir,args,o={})=>runA(GIT([...(dir?['--git-dir='+dir]:[]),...args]),{input:o.input,env:o.env,timeoutMs:o.timeoutMs??5000});
 /** https remote config check (no network): {https:true,url,host,repo,tokenPath,ca} | {err:code}. Every refusal sends nothing. */

@@ -1,441 +1,248 @@
 {
-  "format": "ground-guard-sbom-v1",
-  "product": {
-    "name": "@ground/immune-guard",
-    "version": "0.1.0-preview.4",
-    "license": "Apache-2.0",
-    "licenseDecision": "RESOLVED",
-    "licenseFile": "LICENSE",
-    "noticeFile": "NOTICE",
-    "copyright": "Copyright 2026 ORIMUSU Inc."
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "bom-ref": "pkg:npm/orimusu-broker@0.8.0-rc1",
+      "name": "orimusu-broker",
+      "version": "0.8.0-rc1",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "purl": "pkg:npm/orimusu-broker@0.8.0-rc1",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/ORIMUSU/broker.git"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/ORIMUSU/broker#readme"
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "orimusu:runtime-dependencies-count",
+        "value": "0"
+      },
+      {
+        "name": "orimusu:dev-dependencies-count",
+        "value": "0"
+      },
+      {
+        "name": "orimusu:node-engine",
+        "value": ">=22.15.0"
+      },
+      {
+        "name": "orimusu:os",
+        "value": "linux,darwin"
+      },
+      {
+        "name": "orimusu:build-step",
+        "value": "none; guard init compiles the native helpers on the host"
+      },
+      {
+        "name": "orimusu:third-party-notices",
+        "value": "THIRD-PARTY-NOTICES.txt"
+      },
+      {
+        "name": "orimusu:checksums",
+        "value": "SHA256SUMS for the repository, SHA256SUMS.dist for the package"
+      },
+      {
+        "name": "orimusu:container-image",
+        "value": "deploy/docker/Dockerfile builds from node:22-bookworm-slim; no image is distributed"
+      }
+    ]
   },
-  "runtime": {
-    "direct": [],
-    "transitive": [],
-    "bundledThirdPartyPackages": [],
-    "node": {
-      "required": ">=22",
-      "redistributed": false,
-      "license": "Provided with the separately installed Node.js distribution"
-    }
-  },
-  "buildTools": [
+  "components": [
     {
-      "name": "@esbuild/aix-ppc64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-9fJMTNFTWZMh5qwrBItuziu834eOCUcEqymSH7pY+zoMVEZg3gcPuBNxH1EvfVYe9h0x/Ptw8KBzv7qxb7l8dg==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "aix"
-      ],
-      "cpu": [
-        "ppc64"
+      "type": "file",
+      "bom-ref": "file:src/broker-peercred.c",
+      "name": "src/broker-peercred.c",
+      "description": "C source of the peer credential helper, compiled by guard init",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
       ]
     },
     {
-      "name": "@esbuild/android-arm",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-i5D1hPY7GIQmXlXhs2w8AWHhenb00+GxjxRncS2ZM7YNVGNfaMxgzSGuO8o8SJzRc/oZwU2bcScvVERk03QhzA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "android"
-      ],
-      "cpu": [
-        "arm"
+      "type": "file",
+      "bom-ref": "file:src/set-nondumpable.c",
+      "name": "src/set-nondumpable.c",
+      "description": "C source of the library that disables core dumps, compiled by guard init",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
       ]
     },
     {
-      "name": "@esbuild/android-arm64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-YdghPYUmj/FX2SYKJ0OZxf+iaKgMsKHVPF1MAq/P8WirnSpCStzKJFjOjzsW0QQ7oIAiccHdcqjbHmJxRb/dmg==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "android"
-      ],
-      "cpu": [
-        "arm64"
+      "type": "file",
+      "bom-ref": "file:src/actuators/git-credential-fd.sh",
+      "name": "src/actuators/git-credential-fd.sh",
+      "description": "Shell credential helper for git.push over HTTPS",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
       ]
     },
     {
-      "name": "@esbuild/android-x64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-IN/0BNTkHtk8lkOM8JWAYFg4ORxBkZQf9zXiEOfERX/CzxW3Vg1ewAhU7QSWQpVIzTW+b8Xy+lGzdYXV6UZObQ==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "android"
-      ],
-      "cpu": [
-        "x64"
+      "type": "file",
+      "bom-ref": "file:sdk/python/orimusu_broker.py",
+      "name": "sdk/python/orimusu_broker.py",
+      "description": "Python 3 client using only the standard library",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
       ]
     },
     {
-      "name": "@esbuild/darwin-arm64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-Re491k7ByTVRy0t3EKWajdLIr0gz2kKKfzafkth4Q8A5n1xTHrkqZgLLjFEHVD+AXdUGgQMq+Godfq45mGpCKg==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "darwin"
-      ],
-      "cpu": [
-        "arm64"
+      "type": "file",
+      "bom-ref": "file:tools/immune-approve.py",
+      "name": "tools/immune-approve.py",
+      "description": "Python 3 signer-side approval tool using only the standard library",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
       ]
     },
     {
-      "name": "@esbuild/darwin-x64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-vHk/hA7/1AckjGzRqi6wbo+jaShzRowYip6rt6q7VYEDX4LEy1pZfDpdxCBnGtl+A5zq8iXDcyuxwtv3hNtHFg==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "darwin"
+      "type": "file",
+      "bom-ref": "file:CODE_OF_CONDUCT.md",
+      "name": "CODE_OF_CONDUCT.md",
+      "description": "Adapted from the Contributor Covenant, version 2.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "CC-BY-4.0"
+          }
+        }
       ],
-      "cpu": [
-        "x64"
+      "externalReferences": [
+        {
+          "type": "website",
+          "url": "https://www.contributor-covenant.org/version/2/1/code_of_conduct.html"
+        }
       ]
     },
     {
-      "name": "@esbuild/freebsd-arm64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-ipTYM2fjt3kQAYOvo6vcxJx3nBYAzPjgTCk7QEgZG8AUO3ydUhvelmhrbOheMnGOlaSFUoHXB6un+A7q4ygY9w==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "freebsd"
-      ],
-      "cpu": [
-        "arm64"
+      "type": "application",
+      "bom-ref": "host:node",
+      "name": "node",
+      "scope": "required",
+      "description": "Node.js >=22.15.0",
+      "properties": [
+        {
+          "name": "orimusu:bundled",
+          "value": "false"
+        }
       ]
     },
     {
-      "name": "@esbuild/freebsd-x64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-dDk0X87T7mI6U3K9VjWtHOXqwAMJBNN2r7bejDsc+j03SEjtD9HrOl8gVFByeM0aJksoUuUVU9TBaZa2rgj0oA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "freebsd"
-      ],
-      "cpu": [
-        "x64"
+      "type": "application",
+      "bom-ref": "host:git",
+      "name": "git",
+      "scope": "required",
+      "description": "git",
+      "properties": [
+        {
+          "name": "orimusu:bundled",
+          "value": "false"
+        }
       ]
     },
     {
-      "name": "@esbuild/linux-arm",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-s6nPv2QkSupJwLYyfS+gwdirm0ukyTFNl3KTgZEAiJDd+iHZcbTPPcWCcRYH+WlNbwChgH2QkE9NSlNrMT8Gfw==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "arm"
+      "type": "application",
+      "bom-ref": "host:ssh-keygen",
+      "name": "ssh-keygen",
+      "scope": "required",
+      "description": "OpenSSH ssh-keygen at /usr/bin/ssh-keygen",
+      "properties": [
+        {
+          "name": "orimusu:bundled",
+          "value": "false"
+        }
       ]
     },
     {
-      "name": "@esbuild/linux-arm64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-sZOuFz/xWnZ4KH3YfFrKCf1WyPZHakVzTiqji3WDc0BCl2kBwiJLCXpzLzUBLgmp4veFZdvN5ChW4Eq/8Fc2Fg==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "arm64"
+      "type": "application",
+      "bom-ref": "host:cc",
+      "name": "cc",
+      "scope": "required",
+      "description": "C compiler used by guard init for the native helpers",
+      "properties": [
+        {
+          "name": "orimusu:bundled",
+          "value": "false"
+        }
       ]
     },
     {
-      "name": "@esbuild/linux-ia32",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-yGlQYjdxtLdh0a3jHjuwOrxQjOZYD/C9PfdbgJJF3TIZWnm/tMd/RcNiLngiu4iwcBAOezdnSLAwQDPqTmtTYg==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "ia32"
+      "type": "application",
+      "bom-ref": "host:python3",
+      "name": "python3",
+      "scope": "optional",
+      "description": "Python 3 for the Python client, tools/immune-approve.py and the --ssh loopback demo",
+      "properties": [
+        {
+          "name": "orimusu:bundled",
+          "value": "false"
+        }
       ]
     },
     {
-      "name": "@esbuild/linux-loong64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-WO60Sn8ly3gtzhyjATDgieJNet/KqsDlX5nRC5Y3oTFcS1l0KWba+SEa9Ja1GfDqSF1z6hif/SkpQJbL63cgOA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "loong64"
+      "type": "application",
+      "bom-ref": "host:bwrap",
+      "name": "bwrap",
+      "scope": "optional",
+      "description": "bubblewrap at /usr/bin/bwrap for the opt-in agent sandbox on Linux",
+      "properties": [
+        {
+          "name": "orimusu:bundled",
+          "value": "false"
+        }
       ]
-    },
-    {
-      "name": "@esbuild/linux-mips64el",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-APsymYA6sGcZ4pD6k+UxbDjOFSvPWyZhjaiPyl/f79xKxwTnrn5QUnXR5prvetuaSMsb4jgeHewIDCIWljrSxw==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "mips64el"
-      ]
-    },
-    {
-      "name": "@esbuild/linux-ppc64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-eizBnTeBefojtDb9nSh4vvVQ3V9Qf9Df01PfawPcRzJH4gFSgrObw+LveUyDoKU3kxi5+9RJTCWlj4FjYXVPEA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "ppc64"
-      ]
-    },
-    {
-      "name": "@esbuild/linux-riscv64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-3Emwh0r5wmfm3ssTWRQSyVhbOHvqegUDRd0WhmXKX2mkHJe1SFCMJhagUleMq+Uci34wLSipf8Lagt4LlpRFWQ==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "riscv64"
-      ]
-    },
-    {
-      "name": "@esbuild/linux-s390x",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-pBHUx9LzXWBc7MFIEEL0yD/ZVtNgLytvx60gES28GcWMqil8ElCYR4kvbV2BDqsHOvVDRrOxGySBM9Fcv744hw==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "s390x"
-      ]
-    },
-    {
-      "name": "@esbuild/linux-x64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-Czi8yzXUWIQYAtL/2y6vogER8pvcsOsk5cpwL4Gk5nJqH5UZiVByIY8Eorm5R13gq+DQKYg0+JyQoytLQas4dA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "linux"
-      ],
-      "cpu": [
-        "x64"
-      ]
-    },
-    {
-      "name": "@esbuild/netbsd-arm64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-sDpk0RgmTCR/5HguIZa9n9u+HVKf40fbEUt+iTzSnCaGvY9kFP0YKBWZtJaraonFnqef5SlJ8/TiPAxzyS+UoA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "netbsd"
-      ],
-      "cpu": [
-        "arm64"
-      ]
-    },
-    {
-      "name": "@esbuild/netbsd-x64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-P14lFKJl/DdaE00LItAukUdZO5iqNH7+PjoBm+fLQjtxfcfFE20Xf5CrLsmZdq5LFFZzb5JMZ9grUwvtVYzjiA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "netbsd"
-      ],
-      "cpu": [
-        "x64"
-      ]
-    },
-    {
-      "name": "@esbuild/openbsd-arm64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-AIcMP77AvirGbRl/UZFTq5hjXK+2wC7qFRGoHSDrZ5v5b8DK/GYpXW3CPRL53NkvDqb9D+alBiC/dV0Fb7eJcw==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "openbsd"
-      ],
-      "cpu": [
-        "arm64"
-      ]
-    },
-    {
-      "name": "@esbuild/openbsd-x64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-DnW2sRrBzA+YnE70LKqnM3P+z8vehfJWHXECbwBmH/CU51z6FiqTQTHFenPlHmo3a8UgpLyH3PT+87OViOh1AQ==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "openbsd"
-      ],
-      "cpu": [
-        "x64"
-      ]
-    },
-    {
-      "name": "@esbuild/openharmony-arm64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-NinAEgr/etERPTsZJ7aEZQvvg/A6IsZG/LgZy+81wON2huV7SrK3e63dU0XhyZP4RKGyTm7aOgmQk0bGp0fy2g==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "openharmony"
-      ],
-      "cpu": [
-        "arm64"
-      ]
-    },
-    {
-      "name": "@esbuild/sunos-x64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-PanZ+nEz+eWoBJ8/f8HKxTTD172SKwdXebZ0ndd953gt1HRBbhMsaNqjTyYLGLPdoWHy4zLU7bDVJztF5f3BHA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "sunos"
-      ],
-      "cpu": [
-        "x64"
-      ]
-    },
-    {
-      "name": "@esbuild/win32-arm64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-B2t59lWWYrbRDw/tjiWOuzSsFh1Y/E95ofKz7rIVYSQkUYBjfSgf6oeYPNWHToFRr2zx52JKApIcAS/D5TUBnA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "win32"
-      ],
-      "cpu": [
-        "arm64"
-      ]
-    },
-    {
-      "name": "@esbuild/win32-ia32",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-QLKSFeXNS8+tHW7tZpMtjlNb7HKau0QDpwm49u0vUp9y1WOF+PEzkU84y9GqYaAVW8aH8f3GcBck26jh54cX4Q==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "win32"
-      ],
-      "cpu": [
-        "ia32"
-      ]
-    },
-    {
-      "name": "@esbuild/win32-x64",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-4uJGhsxuptu3OcpVAzli+/gWusVGwZZHTlS63hh++ehExkVT8SgiEf7/uC/PclrPPkLhZqGgCTjd0VWLo6xMqA==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "optional-transitive",
-      "os": [
-        "win32"
-      ],
-      "cpu": [
-        "x64"
-      ]
-    },
-    {
-      "name": "esbuild",
-      "version": "0.27.3",
-      "license": "MIT",
-      "integrity": "sha512-8VwMnyGCONIs6cWue2IdpHxHnAjzxnw2Zr7MkVxB2vjmQ2ivqGFb4LEG3SMnv0Gb2F/G/2yA8zUaiL1gywDCCg==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "direct",
-      "os": null,
-      "cpu": null
-    },
-    {
-      "name": "typescript",
-      "version": "5.9.3",
-      "license": "Apache-2.0",
-      "integrity": "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "direct",
-      "os": null,
-      "cpu": null
-    },
-    {
-      "name": "@types/node",
-      "version": "22.19.20",
-      "license": "MIT",
-      "integrity": "sha512-6tELRwSDYWW9EdZhbeZmYGZ1/7Djkt+Ah3/ScEYT9cDord7UJzasR/4D3VONg9tQI5CDp+/CZC1AXj2pCFOvpw==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "direct",
-      "os": null,
-      "cpu": null
-    },
-    {
-      "name": "undici-types",
-      "version": "6.21.0",
-      "license": "MIT",
-      "integrity": "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==",
-      "scope": "BUILD_ONLY_NOT_SHIPPED",
-      "relationship": "transitive",
-      "os": null,
-      "cpu": null
     }
   ],
-  "generatedHelpers": {
-    "tool": "esbuild",
-    "license": "MIT",
-    "notice": "THIRD-PARTY-NOTICES.txt"
-  },
-  "method": "Resolved esbuild outputs from the published source tree (scripts/build.mjs) with pinned esbuild 0.27.3 and TypeScript 5.9.3. Source for Guard + admission kernel is shipped. No unrelated application dependencies are shipped.",
-  "limitations": "Build toolchain inventory covers esbuild/TypeScript, esbuild platform packages, and typings. External Node/npm/OS are not redistributed. This inventory is not a vulnerability assessment.",
-  "derivation": {
-    "from": "published Guard + admission kernel source in this tree (fixed GitHub delegation removed from the credential-broker contract; preview.2 CLI patches applied)",
-    "preview2TarballSha256": "7b8b6bb7a2409e12cf2d7396089e059f728bd4b94a9dd5186aafef4f1d8bb99d",
-    "method": "Fresh esbuild/tsc build from the source in this repository. dist/ is not byte-identical to 0.1.0-preview.2: esbuild source-path comments are stripped and a one-line Apache-2.0 banner is prepended. Public Guard API behavior is unchanged. The kernel evidence-envelope digest (`digest(protocolTransition)`) changed because `protocolTransition.evidence` was rewritten in neutral wording; this is a deliberate preview.3 behaviour note. License, docs and source files are new. The published legacyEvidenceFormats catalog was later reduced to the fact formats this preview writes and reads; digest(protocolTransition) is unchanged by that reduction. Public scripts/allowlist.json holds only the permitted-import allowlist; pre-publication path denials are supplied externally and are not part of this package. The README opening tagline was later aligned to \"Agent operations get a verdict, never a silent allow\"; credential-isolation lead-in wording was removed from that README opening. dist/ is unchanged by that documentation change. docs/assets/architecture.png was later redrawn so the headline and box copy no longer claim credential isolation; the badge is v0.1.0-preview.3 and the footer is Apache-2.0. dist/ is unchanged by that asset and documentation change. docs/assets/guard-limited.gif was later re-recorded from a real CLI run of this preview.3 tarball so the window title and guard --version show v0.1.0-preview.3. dist/ is unchanged by that asset change. 0.1.0-preview.4 changes only the file evidence store (directory flush after rename is skipped on Windows, where a directory handle cannot be flushed) and adds an opt-in GUARD_DEBUG=1 stderr diagnostic to the CLI; Linux behaviour is unchanged."
-  },
-  "sourceIncluded": true
+  "dependencies": [
+    {
+      "ref": "pkg:npm/orimusu-broker@0.8.0-rc1",
+      "dependsOn": [
+        "file:src/broker-peercred.c",
+        "file:src/set-nondumpable.c",
+        "file:src/actuators/git-credential-fd.sh",
+        "file:sdk/python/orimusu_broker.py",
+        "file:tools/immune-approve.py",
+        "file:CODE_OF_CONDUCT.md",
+        "host:node",
+        "host:git",
+        "host:ssh-keygen",
+        "host:cc",
+        "host:python3",
+        "host:bwrap"
+      ]
+    }
+  ]
 }

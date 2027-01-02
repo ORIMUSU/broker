@@ -3,16 +3,51 @@
 // evaluateArgPolicy, enforceAssuranceFloor, inspectOutboundDlp) so CI replay matches runtime behavior.
 import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { classify, checkClasses } from '../mcp/gate-core.mjs';
-import { checkArgRules, evaluateArgPolicy } from '../mcp/arg-policy.mjs';
+import { classify } from '../mcp/gate-core.mjs';
+import { evaluateArgPolicy, findPoisonedKey } from '../mcp/arg-policy.mjs';
+import { assertPolicy } from '../security/policy-verifier.mjs';
 import { getActuatorAssurance, enforceAssuranceFloor, ASSURANCE_FLOOR_RANK } from '../actuators/manifest.mjs';
 import { isOutOfScopeHardDeny } from '../actuators/domain-catalog.mjs';
 import { inspectOutboundDlp } from '../security/dlp.mjs';
+import { resolveGateSettings } from '../security/broker-safety-config.mjs';
+import { canon } from '../canon.mjs';
+
+const DRAFT_DLP = Object.freeze({ enabled: true, mode: 'block', check_secrets: true, check_pii: false });
+const DRAFT_UX = Object.freeze({
+  summary_3s: true,
+  cooldown: Object.freeze({ enabled: false, window_s: 60, max_requests: 5, cooldown_s: 120 }),
+  after_hours: Object.freeze({ enabled: false, timezone_offset_minutes: 0, allowed_start_hour: 9, allowed_end_hour: 18, action: 'deny' }),
+  minimization: Object.freeze({ enabled: false, max_risk: 'low', max_auto_per_session: 10 }),
+});
+// what drafts of earlier versions wrote; such a draft still gives way to gate_safety
+const EARLIER_DRAFT = Object.freeze({ dlp: { check_pii: true }, approval_ux: { cooldown: { enabled: true, window_s: 60, max_requests: 5, cooldown_s: 120 } } });
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+/** a copy of a policy without the drafted settings that guard-broker.json gate_safety supplies; -> settings in force */
+function yieldToBroker(policy, broker, src = policy) {
+  const given = resolveGateSettings({}, broker).fromBroker;
+  if (!given) return { fromBroker: [], settings: null };
+  const drop = (key, def, supplied) => {
+    const own = policy[key];
+    if (!supplied || !isObj(own) || !isObj(src[key])) return;
+    const next = { ...own };
+    for (const [k, v] of Object.entries(supplied)) {
+      if (!Object.hasOwn(next, k)) continue;
+      const old = EARLIER_DRAFT[key];
+      if ((Object.hasOwn(def, k) && canon(next[k]) === canon(def[k])) || (Object.hasOwn(old, k) && canon(next[k]) === canon(old[k])) || canon(next[k]) === canon(v)) delete next[k];
+    }
+    policy[key] = next;
+  };
+  drop('dlp', DRAFT_DLP, given.dlp);
+  drop('approval_ux', DRAFT_UX, given.approval_ux);
+  const settings = resolveGateSettings(policy, broker);
+  const fromBroker = [...Object.keys(given.dlp ?? {}).map((k) => 'dlp.' + k), ...Object.keys(given.approval_ux ?? {}).map((k) => 'approval_ux.' + k), ...(given.cumulative_budget ? ['cumulative_budget'] : [])];
+  return { fromBroker, settings };
+}
 
 const VALID_TIERS = new Set(['ALLOW', 'LOGGED', 'APPROVE', 'DENY']);
 
 function normalizeObservedDecision(rec) {
-  const raw = String(rec.decision ?? rec.tier ?? rec.action ?? rec.verdict ?? '').toUpperCase();
+  const raw = String(rec.decision === 'OBSERVED' && typeof rec.would_decide === 'string' ? rec.would_decide : rec.decision ?? rec.tier ?? rec.action ?? rec.verdict ?? '').toUpperCase();
   if (raw === 'ALLOW' || raw === 'ALLOWED' || raw === 'EXECUTED' || raw === 'DONE') return 'ALLOW';
   if (raw === 'LOGGED' || raw === 'OBSERVED') return 'LOGGED';
   if (raw === 'APPROVE' || raw === 'PENDING_APPROVAL' || raw === 'APPROVAL_REQUIRED') return 'APPROVE';
@@ -50,6 +85,11 @@ export function parseShadowLog(text) {
     }
     // Skip non-call lifecycle entries (like upstream startup or output_fence_opt_out)
     if (rec.event && ['upstream', 'output_fence_opt_out', 'pin_loaded'].includes(rec.event)) {
+      skipped++;
+      continue;
+    }
+    // the intent row of an execution; its outcome row below is the event
+    if (rec.phase === 'intent') {
       skipped++;
       continue;
     }
@@ -91,7 +131,7 @@ function floorToMinimumGateTier(floor) {
   switch (floor) {
     case 'hard_deny':
       return 'DENY';
-    case 'multi_party':
+    case 'critical_approval':
     case 'human_approval':
       return 'APPROVE';
     case 'logged':
@@ -114,6 +154,7 @@ export function generatePolicyDraft(events, {
   principal = 'owner@local',
   owner_signers = './owner_signers',
   generatedAt = new Date().toISOString(),
+  broker = null,
 } = {}) {
   const list = Array.isArray(events) ? events : [];
   const filtered = serverFilter ? list.filter((e) => e.server === serverFilter) : list;
@@ -229,10 +270,9 @@ export function generatePolicyDraft(events, {
 
   classes['*'] = 'DENY';
   // Validate generated classes & arg_rules against the real runtime validators!
-  checkClasses(classes);
-  checkArgRules(arg_rules);
+  assertPolicy({ classes, arg_rules });
 
-  return {
+  const draft = {
     format: 'immune-guard-mcp-gate-v1',
     mode: 'shadow',
     generated_at: generatedAt,
@@ -242,24 +282,17 @@ export function generatePolicyDraft(events, {
     classes,
     arg_rules,
     output_fence: true,
-    dlp: {
-      enabled: true,
-      mode: 'block',
-      check_secrets: true,
-      check_pii: true,
-    },
-    approval_ux: {
-      summary_3s: true,
-      cooldown: { enabled: true, window_s: 60, max_requests: 5, cooldown_s: 120 },
-      after_hours: { enabled: false, timezone_offset_minutes: 0, allowed_start_hour: 9, allowed_end_hour: 18, action: 'deny' },
-      minimization: { enabled: false, max_risk: 'low', max_auto_per_session: 10 },
-    },
+    dlp: { ...DRAFT_DLP },
+    approval_ux: structuredClone({ ...DRAFT_UX }),
     _draft_summary: {
       observed_events: filtered.length,
       distinct_tools: grouped.size,
       tools: tool_notes,
     },
   };
+  const { fromBroker } = yieldToBroker(draft, broker);
+  if (fromBroker.length) draft._draft_summary.from_broker = fromBroker;
+  return draft;
 }
 
 function evaluateOneAgainstPolicy(policy, ev) {
@@ -274,6 +307,12 @@ function evaluateOneAgainstPolicy(policy, ev) {
   // Check out-of-scope hard deny
   if (ev.op_kind && isOutOfScopeHardDeny(ev.op_kind) && decision !== 'DENY') {
     assurance_violation = 'OUT_OF_SCOPE_OP_HARD_DENY';
+  }
+
+  if (decision !== 'DENY' && findPoisonedKey(ev.args)) {
+    decision = 'DENY';
+    rule_id = '_prototype_pollution';
+    reason = 'MCP_ARG_PROTOTYPE_POLLUTION';
   }
 
   // Evaluate arg_rules if present
@@ -335,7 +374,10 @@ export function replayShadowEvents({
   baselinePolicy = null,
   failOnBreaking = false,
   failOnAssuranceViolation = true,
+  raw = null,
+  dlp = undefined,
 } = {}) {
+  const seen = dlp === undefined ? candidatePolicy : { ...candidatePolicy, dlp };
   if (!candidatePolicy || typeof candidatePolicy !== 'object') {
     const e = new Error('POLICY_REPLAY_CANDIDATE_MISSING');
     e.code = 'POLICY_REPLAY_CANDIDATE_MISSING';
@@ -345,8 +387,7 @@ export function replayShadowEvents({
   // First validate candidate policy structure & Wave 1 assurance floors
   let policyValidationError = null;
   try {
-    checkClasses(candidatePolicy.classes);
-    checkArgRules(candidatePolicy.arg_rules);
+    assertPolicy(candidatePolicy, { raw });
   } catch (e) {
     policyValidationError = e?.code || String(e?.message || 'POLICY_INVALID');
   }
@@ -362,7 +403,7 @@ export function replayShadowEvents({
     const before = baselinePolicy
       ? evaluateOneAgainstPolicy(baselinePolicy, ev).decision
       : (VALID_TIERS.has(ev.observed_decision) ? ev.observed_decision : 'OBSERVED');
-    const afterRes = evaluateOneAgainstPolicy(candidatePolicy, ev);
+    const afterRes = evaluateOneAgainstPolicy(seen, ev);
     const after = afterRes.decision;
 
     counts[after] = (counts[after] || 0) + 1;
@@ -470,6 +511,8 @@ export function promotePolicyToEnforce({
   events = null,
   allowBreaking = false,
   outPath = null,
+  beforeWrite = null,
+  broker = null,
 } = {}) {
   if (!draft || typeof draft !== 'object') {
     const e = new Error('POLICY_DRAFT_MISSING');
@@ -478,14 +521,32 @@ export function promotePolicyToEnforce({
   }
 
   // Strict preflight validation (throws on any schema or Wave 1 assurance floor violation)
-  checkClasses(draft.classes);
-  checkArgRules(draft.arg_rules);
+  assertPolicy(draft);
+
+  // Merge cleanly into existing workspace gate.json if supplied
+  const merged = {
+    ...(existingConfig && typeof existingConfig === 'object' ? existingConfig : {}),
+    format: 'immune-guard-mcp-gate-v1',
+    mode: 'enforce',
+    principal: existingConfig?.principal ?? draft.principal ?? 'owner@local',
+    owner_signers: existingConfig?.owner_signers ?? draft.owner_signers ?? './owner_signers',
+    upstreams: existingConfig?.upstreams ?? draft.upstreams ?? {},
+    classes: draft.classes,
+    arg_rules: draft.arg_rules ?? {},
+    output_fence: draft.output_fence !== false,
+    dlp: draft.dlp ?? { ...DRAFT_DLP },
+    ...(draft.approval_ux ? { approval_ux: draft.approval_ux } : {}),
+  };
+  delete merged._draft_summary;
+  delete merged.generated_at;
+  const { fromBroker, settings } = yieldToBroker(merged, broker, { ...draft, dlp: merged.dlp });
 
   let replay = null;
   if (Array.isArray(events)) {
     replay = replayShadowEvents({
       events,
       candidatePolicy: draft,
+      ...(settings ? { dlp: settings.dlp } : {}),
       failOnBreaking: !allowBreaking,
       failOnAssuranceViolation: true,
     });
@@ -501,24 +562,10 @@ export function promotePolicyToEnforce({
     }
   }
 
-  // Merge cleanly into existing workspace gate.json if supplied
-  const merged = {
-    ...(existingConfig && typeof existingConfig === 'object' ? existingConfig : {}),
-    format: 'immune-guard-mcp-gate-v1',
-    mode: 'enforce',
-    principal: existingConfig?.principal ?? draft.principal ?? 'owner@local',
-    owner_signers: existingConfig?.owner_signers ?? draft.owner_signers ?? './owner_signers',
-    upstreams: existingConfig?.upstreams ?? draft.upstreams ?? {},
-    classes: draft.classes,
-    arg_rules: draft.arg_rules ?? {},
-    output_fence: draft.output_fence !== false,
-    dlp: draft.dlp ?? { enabled: true, mode: 'block', check_secrets: true, check_pii: true },
-    ...(draft.approval_ux ? { approval_ux: draft.approval_ux } : {}),
-  };
-  delete merged._draft_summary;
-  delete merged.generated_at;
+  const warnings = assertPolicy(merged);
 
   if (outPath) {
+    if (beforeWrite) beforeWrite();
     mkdirSync(dirname(outPath), { recursive: true, mode: 0o700 });
     writeFileSync(outPath, JSON.stringify(merged, null, 2) + '\n', { mode: 0o600 });
     chmodSync(outPath, 0o600);
@@ -530,5 +577,7 @@ export function promotePolicyToEnforce({
     out_path: outPath,
     replay,
     policy: merged,
+    warnings,
+    ...(fromBroker.length ? { from_broker: fromBroker } : {}),
   };
 }

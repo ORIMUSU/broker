@@ -1,6 +1,6 @@
 // v0.6 polish regression tests for the offline audit findings F1-F4.
 // F1: v0.5.0-rc1 presets ported (presets/, docs/PRESETS.md, "guard presets" CLI, --suite presets).
-// F2: version strings report 0.7.0-rc1.
+// F2: version strings report 0.8.0-rc1.
 // F3: README describes the implemented argument-level policy (--arg-rules, docs/MCP-ARG-POLICY.md).
 // F4: the strict-check.json sample referenced by docs/STRICT-DEPLOY.md ships at the documented path.
 import test from 'node:test';
@@ -14,7 +14,7 @@ import { checkArgRules } from '../src/mcp/arg-policy.mjs';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const GUARD = join(ROOT, 'bin', 'guard.mjs');
 const SCRATCH = process.env.TMPDIR || join(ROOT, '.tmp-run');
-const VERSION = '0.7.0-rc1';
+const VERSION = '0.8.0-rc1';
 const BT = String.fromCharCode(96);
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 const guard = (args, opts = {}) => spawnSync(process.execPath, [GUARD, ...args], { encoding: 'utf8', cwd: ROOT, ...opts });
@@ -27,7 +27,7 @@ test('F1: the three built-in presets ship and pass checkArgRules', () => {
     assert.doesNotThrow(() => checkArgRules(JSON.parse(readFileSync(p, 'utf8'))), n);
   }
   assert.ok(existsSync(join(ROOT, 'docs', 'PRESETS.md')));
-  assert.match(read('docs/PRESETS.md'), /0\.7\.0-rc1/);
+  assert.match(read('docs/PRESETS.md'), /0\.8\.0-rc1/);
   assert.doesNotMatch(read('docs/PRESETS.md'), /0\.5\.0-rc1/);
 });
 
@@ -70,7 +70,7 @@ test('F1: guard presets list / init / help / error paths, alongside v0.6 deploy 
 });
 
 test('F1: README and docs index reference the presets; run-tests knows --suite presets', () => {
-  assert.match(read('README.md'), /## Try it in 5 minutes \(`0\.7\.0-rc1` presets & integration surfaces\)/);
+  assert.match(read('README.md'), /## Try it in 5 minutes \(`0\.8\.0-rc1` presets & integration surfaces\)/);
   assert.match(read('README.md'), /\[docs\/PRESETS\.md\]\(docs\/PRESETS\.md\)/);
   assert.match(read('docs/README.md'), /\(PRESETS\.md\)/);
   assert.match(read('docs/README.md'), /\(REMOTE-APPROVAL\.md\)/);
@@ -81,24 +81,24 @@ test('F1: README and docs index reference the presets; run-tests knows --suite p
 });
 
 // ---------- F2 ----------
-test('F2: package.json, guard --version and guard --help report 0.7.0-rc1', () => {
+test('F2: package.json, guard --version and guard --help report 0.8.0-rc1', () => {
   assert.equal(JSON.parse(read('package.json')).version, VERSION);
   assert.equal(guard(['--version']).stdout.trim(), 'guard ' + VERSION);
-  assert.match(guard(['--help']).stdout.split('\n')[0], /\(ORIMUSU Broker 0\.7\.0-rc1\)/);
+  assert.match(guard(['--help']).stdout.split('\n')[0], /\(ORIMUSU Broker 0\.8\.0-rc1\)/);
   const m = spawnSync(process.execPath, [join(ROOT, 'tools', 'guard-metrics.mjs'), '--version'], { encoding: 'utf8', cwd: ROOT });
-  assert.match(m.stdout, /0\.7\.0-rc1/);
+  assert.match(m.stdout, /0\.8\.0-rc1/);
 });
 
-test('F2: current-version headings in README, QUICKSTART and docs say 0.7.0-rc1, not 0.4.0-rc1', () => {
-  assert.match(read('README.md').split('\n')[0], /`0\.7\.0-rc1`/);
-  assert.match(read('QUICKSTART.md').split('\n')[0], /`0\.7\.0-rc1`/);
-  assert.match(read('docs/README.md').split('\n')[0], /`0\.7\.0-rc1`/);
-  assert.match(read('docs/MCP-QUICKSTART.md').split('\n')[0], /`0\.7\.0-rc1`/);
+test('F2: current-version headings in README, QUICKSTART and docs say 0.8.0-rc1, not 0.4.0-rc1', () => {
+  assert.match(read('README.md').split('\n')[0], /`0\.8\.0-rc1`/);
+  assert.match(read('QUICKSTART.md').split('\n')[0], /`0\.8\.0-rc1`/);
+  assert.match(read('docs/README.md').split('\n')[0], /`0\.8\.0-rc1`/);
+  assert.match(read('docs/MCP-QUICKSTART.md').split('\n')[0], /`0\.8\.0-rc1`/);
   for (const f of ['README.md', 'QUICKSTART.md', 'docs/README.md', 'docs/PRESETS.md']) {
     assert.doesNotMatch(read(f).split('\n')[0], /0\.4\.0-rc1|0\.5\.0-rc1/, f);
   }
   assert.doesNotMatch(read('QUICKSTART.md'), /orimusu-broker-0\.4\.0-rc1/);
-  assert.match(read('docs/VERSIONING.md'), /Linux\): \*\*0\.7\.0-rc1\*\*/);
+  assert.match(read('docs/VERSIONING.md'), /Linux\): \*\*0\.8\.0-rc1\*\*/);
 });
 
 // ---------- F3 ----------
@@ -156,14 +156,19 @@ test('F4: the bundled sample passes (exit 0) once its layout exists with strict 
       credentialsDir: rebase(cfg.credentialsDir),
       secretFiles: cfg.secretFiles.map(rebase),
       allowedSignersPath: rebase(cfg.allowedSignersPath),
+      executorPath: rebase(cfg.executorPath),
+      channelDir: rebase(cfg.channelDir),
     };
     mkdirSync(local.stateDir, { recursive: true, mode: 0o700 });
     chmodSync(local.stateDir, 0o700);
     mkdirSync(local.credentialsDir, { recursive: true, mode: 0o700 });
     chmodSync(local.credentialsDir, 0o700);
     for (const f of local.secretFiles) { writeFileSync(f, 'placeholder-not-a-secret', { mode: 0o400 }); chmodSync(f, 0o400); }
-    writeFileSync(local.allowedSignersPath, 'approver@example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestOnly1234567890\n', { mode: 0o400 });
-    chmodSync(local.allowedSignersPath, 0o400);
+    mkdirSync(dirname(local.allowedSignersPath), { mode: 0o700 }); chmodSync(dirname(local.allowedSignersPath), 0o700);
+    writeFileSync(local.allowedSignersPath, 'approver@example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestOnly1234567890\n', { mode: 0o644 });
+    chmodSync(local.allowedSignersPath, 0o644);
+    mkdirSync(dirname(local.executorPath), { recursive: true }); writeFileSync(local.executorPath, ''); chmodSync(local.executorPath, 0o644);
+    mkdirSync(local.channelDir, { recursive: true }); chmodSync(local.channelDir, 0o2750);
     const cfgPath = join(base, 'strict-check.json');
     writeFileSync(cfgPath, JSON.stringify(local), { mode: 0o600 });
     const r = guard(['deploy', 'check-strict', '--config', cfgPath, '--json']);
@@ -231,8 +236,8 @@ test('L-V1: packaging/build-rc-pack.sh parses, checks guard --version against pa
   const sh = read('packaging/build-rc-pack.sh');
   assert.match(sh, /grep -q "\^guard \$VERSION\$"/);
   assert.match(sh, /MCP_VERSION=\$\(node -p /);
-  assert.match(sh, /grep -q "\^immune-guard-mcp \$MCP_VERSION\$"/);
-  assert.match(sh, /grep -q "\^mcp-shell-admin \$MCP_VERSION\$"/);
+  assert.ok(sh.includes('grep -qxF "immune-guard-mcp $MCP_VERSION (package $VERSION)"'));
+  assert.ok(sh.includes('grep -qxF "mcp-shell-admin $MCP_VERSION (package $VERSION)"'));
   assert.doesNotMatch(sh, /immune-guard-mcp \$VERSION\$"|mcp-shell-admin \$VERSION\$"/);
   assert.match(sh, /grep -q "\^guard-approve-mcp \$VERSION\$"/);
   const serverVersion = read('src/mcp/tool-table.mjs').split('SERVER_VERSION=')[1].split("'")[1];
@@ -242,8 +247,10 @@ test('L-V1: packaging/build-rc-pack.sh parses, checks guard --version against pa
 });
 
 // ---------- I-V1 / I-V2 ----------
-test('I-V1/I-V2: CHANGELOG has a 0.7.0-rc1 section and the README outbound-allowlist row matches docs/PRESETS.md', () => {
-  assert.match(read('CHANGELOG.md').split('\n')[2], /^## 0\.7\.0-rc1/);
+test('I-V1/I-V2: CHANGELOG has a 0.8.0-rc1 section and the README outbound-allowlist row matches docs/PRESETS.md', () => {
+  assert.match(read('CHANGELOG.md'), /^## 0\.8\.0-rc1/m);
+  assert.match(read('CHANGELOG.md'), /^## 0\.8\.0-rc1 — unreleased candidate/m);
+  assert.equal((read('CHANGELOG.md').match(/^## Unreleased/gm) || []).length, 0);
   const row = read('README.md').split('\n').find((l) => l.startsWith('| [' + BT + 'outbound-allowlist' + BT + ']'));
   assert.ok(row.includes(BT + '#release-notes' + BT) && row.includes(BT + '#general' + BT), row);
 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // receiving-side check of one Broker actuate record (src/actuate-record-verify.mjs) as a separate process.
 // Input: ONE JSON object on stdin (no paths or keys in argv, like the Broker):
-//   {journal_path, anchor_path, key_path, statement_path, sig_path, delegation_path,
+//   {journal_path, anchor_path, key_path, statement_path, sig_path, delegation_path, parents_path?,   (parents_path: JSON array holding the parents of a chained delegation)
 //    approval:{mode:'test'|'prod', allowed_signers, krl, test_signers?, founder_pin?, deployment_profile?, sig_dir},   (founder_pin XOR deployment_profile)
 //    expect:{attempt_id, op_kind, target_kind, target_id, content, bind, body_digest, record_ref, delegation_sha},
 //    tier2?:{witness?:{dir, key_path, id?, receipt_path?}, git?:{git_dir, ref?, id?, receipt_path?}}}
@@ -38,7 +38,8 @@ const anchor=readSmall(req.anchor_path,4096,'ANCHOR_UNREADABLE');
 const statement=readSmall(req.statement_path,256<<10,'STATEMENT_UNREADABLE');
 const sig=readSmall(req.sig_path,8<<10,'SIG_UNREADABLE');
 let delegation;try{delegation=JSON.parse(readSmall(req.delegation_path,256<<10,'DELEGATION_UNREADABLE'));}catch{bad('DELEGATION_BAD');}
-const r=await verifyActuateRecord({journal,anchor,hmac:key.hmac,proof:{statement,sig},verifier,mode:ap.mode,delegation,expect:req.expect});
+let parents;if(req.parents_path!==undefined){try{parents=JSON.parse(readSmall(req.parents_path,256<<10,'DELEGATION_UNREADABLE'));}catch{bad('DELEGATION_BAD');}if(!Array.isArray(parents))bad('DELEGATION_BAD');}
+const r=await verifyActuateRecord({journal,anchor,hmac:key.hmac,proof:{statement,sig},verifier,mode:ap.mode,delegation,parents,expect:req.expect});
 if(!r.ok||req.tier2===undefined)out(r,r.ok?0:1);
 // Tier 2: only after the record itself verified
 const t2=req.tier2;if(!t2||typeof t2!=='object'||Array.isArray(t2)||Object.keys(t2).some((k)=>!['witness','git'].includes(k))||!Object.keys(t2).length)bad('TIER2_CONFIG_BAD');

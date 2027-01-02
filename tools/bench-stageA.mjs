@@ -7,11 +7,13 @@
 //   4. budget_reserve - Stateful cumulative budget reservation path
 //   5. strict_spawn   - Cold-start bwrap namespace spawn overhead (strict profile)
 // Usage: node tools/bench-stageA.mjs [--n 200] [--warmup 20] [--write-docs]
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import { createHttpSurfaceServer } from '../src/http/http-surface.mjs';
+import { fileURLToPath } from 'node:url';
 import {
   createUnixSocketHttpBridge,
   probeBwrap,
@@ -56,16 +58,14 @@ function createGateConfig(signersPath) {
     format: 'immune-guard-mcp-gate-v1',
     principal: 'owner@local',
     owner_signers: signersPath,
-    upstreams: {
-      payments: { command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'] },
-    },
+    upstreams: {},
     classes: {
       'payments/pay': 'LOGGED',
       'payments/budgeted': 'LOGGED',
       '*': 'DENY',
     },
     dlp: { enabled: true, mode: 'block', check_secrets: true, check_pii: false },
-    ifc: { enabled: true },
+    ifc: { enabled: true, ttl_s: 3600 },
     cumulative_budget: { enabled: true, max_cumulative: 100000000, window_s: 3600 },
     arg_rules: {
       'payments/pay': {
@@ -99,16 +99,16 @@ const OPS = [
     payload: { server: 'payments', tool: 'pay', args: { amount: 9999, memo: 'over-cap' } },
   },
   {
-    name: 'dlp_ifc',
-    label: 'DLP + IFC inspection (blocked secret)',
-    expectedStatus: 403,
-    payload: { server: 'payments', tool: 'pay', args: { amount: 50, note: 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2' } },
-  },
-  {
     name: 'budget_reserve',
     label: 'Cumulative budget reservation',
     expectedStatus: 200,
     payload: { server: 'payments', tool: 'budgeted', args: { amount: 10 } },
+  },
+  {
+    name: 'dlp_ifc',
+    label: 'DLP + IFC inspection (blocked secret)',
+    expectedStatus: 403,
+    payload: { server: 'payments', tool: 'pay', args: { amount: 50, note: 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2' } },
   },
 ];
 
@@ -275,7 +275,7 @@ function renderMarkdown(report) {
   lines.push('|---|---:|---:|---:|---:|---:|---:|');
   lines.push('| Cold ' + BT + 'bwrap' + BT + ' + Node.js process spawn | ' + sp.samples + ' | ' + sp.opsPerSec + ' | ' + sp.p50Ms + ' | ' + sp.p95Ms + ' | ' + sp.p99Ms + ' | ' + sp.meanMs + ' |');
   lines.push('');
-  lines.push('## Reproduction Command');
+  lines.push('## Reproduction Command (source checkout)');
   lines.push('');
   lines.push(FENCE + 'bash');
   lines.push('node tools/bench-stageA.mjs --n ' + report.config.iterations + ' --warmup ' + report.config.warmup + ' --spawn-n ' + report.config.spawn_iterations);
@@ -303,14 +303,20 @@ async function main() {
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
 
   const signersPath = join(brokerDir, 'allowed_signers');
-  writeFileSync(signersPath, 'owner ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n', { mode: 0o600 });
+  const ownerKey = join(brokerDir, 'owner_ed25519');
+  if (spawnSync('/usr/bin/ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', ownerKey, '-q']).status !== 0) throw new Error('ssh-keygen failed');
+  writeFileSync(signersPath, 'owner@local ' + readFileSync(ownerKey + '.pub', 'utf8').trim() + '\n', { mode: 0o600 });
   writeFileSync(join(gateDir, 'gate.json'), JSON.stringify(createGateConfig(signersPath)), { mode: 0o600 });
 
+  const executorModule = join(brokerDir, 'fixture-executor.mjs');
+  writeFileSync(executorModule, 'export async function execute(req) { return { ok: true, amount: req.args.amount }; }\n', { mode: 0o600 });
+  const pin = spawnSync(process.execPath, [fileURLToPath(new URL('../bin/guard.mjs', import.meta.url)), 'pin', 'http', '--dir', brokerDir, '--key', ownerKey, '--executor', executorModule], { encoding: 'utf8' });
+  if (pin.status !== 0) throw new Error('guard pin http failed: ' + pin.stderr + pin.stdout);
   const srv = createHttpSurfaceServer({
     dir: brokerDir,
     host: '127.0.0.1',
     port: 0,
-    executor: async (req) => ({ ok: true, amount: req.args.amount }),
+    executorModule,
   });
   const started = await srv.start();
   const token = srv.getToken();
@@ -325,6 +331,8 @@ async function main() {
 
   try {
     const light = await runLightBench(baseUrl, token);
+    const cl = spawnSync(process.execPath, [fileURLToPath(new URL('../bin/guard.mjs', import.meta.url)), 'ifc', 'clear', '--dir', brokerDir, '--key', ownerKey], { encoding: 'utf8' });
+    if (cl.status !== 0) throw new Error('guard ifc clear failed: ' + cl.stderr + cl.stdout);
     const strict = await runStrictBench({ agentDir, sockDir, brokerDir, token, brokerPort: started.port });
 
     const cpus = os.cpus();

@@ -13,8 +13,7 @@ import {createActuatorEngine} from '../src/actuate.mjs';
 import {delegationSha} from '../src/delegation.mjs';
 import {buildStatement} from '../src/approval.mjs';
 import {loadEvidenceKey} from '../src/evidence-key.mjs';
-import {anchorPathOf,anchorTextOf,canonLine} from '../src/actuator-journal.mjs';
-import {createLocalAnchorSink} from '../src/anchor/local.mjs';
+import {anchorPathOf,anchorTextOf,readAnchorFile,canonLine} from '../src/actuator-journal.mjs';
 import {createWitnessAnchorSink} from '../src/anchor/witness.mjs';
 import {createAnchorPolicy,parseAnchorConfig} from '../src/anchor/policy.mjs';
 import {compareWithLocal,receiptMatches} from '../src/anchor/sink.mjs';
@@ -48,15 +47,13 @@ const W=(w)=>createWitnessAnchorSink({dir:w.d,key:w.key});
 const tool=(args)=>{const r=spawnSync(process.execPath,[join(ROOT,'tools/guard-anchor.mjs'),'verify','--json',...args],{encoding:'utf8',env:{PATH:'/usr/bin:/bin'}});
   return {status:r.status,out:r.stdout?JSON.parse(r.stdout.trim()):null};};
 
-test('Tier 1: without an anchor policy the engine writes exactly the anchor it always wrote; the local sink reads and rewrites the same bytes',async()=>{
+test('Tier 1: without an anchor policy the engine writes exactly the anchor it always wrote',async()=>{
   const dir=newDir();const kp=keyFile(dir);const L=life(dir,kp);
   for(const t of ['one','two'])assert.equal((await L.ask(t)).outcome,'DELIVERED');
   const file=anchorPathOf(join(dir,JF));const bytes=readFileSync(file);
-  const s=createLocalAnchorSink({journalFile:join(dir,JF),hmac:L.hmac,domain:ADOM});
-  const lt=await s.latest();assert.equal(lt.ok,true);const {mac,...body}=lt.body;
+  const body=readAnchorFile(file,L.hmac,ADOM);assert.ok(body);
   assert.equal(anchorTextOf(body,L.hmac,ADOM),bytes.toString('utf8'),'the anchor text is canonical body + mac, as before');
   assert.equal(body.seq,lines(dir).length);assert.equal(body.last_mac,lines(dir).at(-1).mac);
-  const p=await s.publish(lt.body);assert.equal(p.ok,true);assert.ok(readFileSync(file).equals(bytes),'publishing the same body writes the same bytes');
   assert.equal(lines(dir).filter((l)=>l.type==='anchor-receipt').length,0);assert.deepEqual(L.e.anchor(),{require:'off',sinks:[]});
   // require "off" with a witness configured: nothing is published, nothing changes
   const w=witness();const L2=life(newDir(),kp,{policy:createAnchorPolicy({sinks:[W(w)],config:{require:'off'}})});

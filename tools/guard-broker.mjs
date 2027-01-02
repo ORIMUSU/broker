@@ -63,17 +63,20 @@ import {timingSafeEqual} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import {loadEvidenceKey,EVIDENCE_KEY_ENV} from '../src/evidence-key.mjs';
 import {socketPathMax,darwinCoreZero,darwinProcStart} from '../src/platform.mjs';
-import {parseWebhookConfig,createWebhookService,legacyWebhookSendAllowed} from '../src/webhook-broker.mjs';
+import {parseWebhookConfig,createWebhookService,legacyWebhookSendAllowed,WEBHOOK_JOURNAL_FILE} from '../src/webhook-broker.mjs';
 import {createActuatorEngine,ACTUATOR_JOURNAL} from '../src/actuate.mjs';
+import {BROKER_SAFETY_KEYS,parseBrokerSafety,resolveGateSettings} from '../src/security/broker-safety-config.mjs';
+import {workspaceIfc,ifcPinOf,openActuateIfc} from '../src/security/ifc-taint.mjs';
+import {createInFlightLimit} from '../src/security/backpressure.mjs';
+import {parseKillSwitchConfig,brokerKillSwitchDirs,checkKillSwitchAll} from '../src/security/kill-switch-wiring.mjs';
+import {parseBrokerIdentity,tenantResolver,checkGateTenant} from '../src/security/tenant-isolation.mjs';
 import {loadActuators} from '../src/actuators/load.mjs';
 import {actuatorConfig} from '../src/actuators/config.mjs';
 import {createDelegationStore} from '../src/delegation-store.mjs';
-import {createDenialStore,DENIAL_FILE} from '../src/denial-store.mjs';
 import {withScratchUmask} from '../src/sshsig.mjs';
 import {buildApprovalVerifier} from '../src/approval-config.mjs';
 import {createAnchorPolicy} from '../src/anchor/policy.mjs';
-import {createWitnessAnchorSink} from '../src/anchor/witness.mjs';
-import {buildTier2Sinks} from '../src/anchor/config.mjs';
+import {buildTier2Sinks,buildWitnessSink} from '../src/anchor/config.mjs';
 import {createGrantVerifier} from '../src/grant.mjs';
 import {createNotifyHook} from '../src/notify-hook.mjs';
 import {writeFileSync,renameSync} from 'node:fs';
@@ -152,9 +155,9 @@ if(process.platform==='darwin'){
   catch(e){die(2,'BROKER_DUMPABLE: re-exec failed '+(e.code??''));}
 }
 // every top-level key readConfig() below reads. Anything else in guard-broker.json refuses the start (BROKER_CONFIG_UNKNOWN_KEY).
-const CONFIG_KEYS=new Set(['evidence_key_path','webhook','allowed_uids','delegations_path','agents','actuators','actuator_manifest','approval','guard_host_uids','guard_uids','guard_uid_enabled','prepare_rate','logged_push_uids','anchor','grants','notify']);
+const CONFIG_KEYS=new Set(['evidence_key_path','webhook','allowed_uids','delegations_path','agents','actuators','actuator_manifest','approval','guard_host_uids','guard_uids','guard_uid_enabled','prepare_rate','logged_push_uids','anchor','grants','notify','kill_switch','identity','dlp','approval_ux','cumulative_budget','ifc','gate_safety']);
 // keys that only make sense at the top level; inside actuators[kind] no actuator reads them (checked: src/actuators/*), so they are refused there
-const BROKER_ONLY_KEYS=new Set(['prepare_rate','guard_host_uids','guard_uids','guard_uid_enabled','allowed_uids','evidence_key_path','delegations_path','logged_push_uids','anchor','grants','notify','actuator_manifest']);
+const BROKER_ONLY_KEYS=new Set(['prepare_rate','guard_host_uids','guard_uids','guard_uid_enabled','allowed_uids','evidence_key_path','delegations_path','logged_push_uids','anchor','grants','notify','actuator_manifest','kill_switch','identity','dlp','approval_ux','cumulative_budget','ifc','gate_safety']);
 function readConfig(){
   let dfd;try{dfd=openSync('.',FS.O_RDONLY|FS.O_DIRECTORY);}catch(e){die(2,'BROKER_CONFIG_DIR: '+(e.code??'OPEN_FAILED'));}
   try{const d=fstatSync(dfd);if(!d.isDirectory())die(2,'BROKER_CONFIG_DIR: not a directory');
@@ -201,8 +204,14 @@ function readConfig(){
       // budgeted grants (src/grant.mjs): {owner_signers:'/abs', krl:'/abs', principal, sig_dir?}. Absent = no grant can be registered.
       // sig_dir defaults to approval.sig_dir, else the socket directory (never the system temporary directory); both owner files are read once at start.
       grants:j&&j.grants!==undefined?j.grants:undefined,
-      // metadata-only notification hook (src/notify-hook.mjs): {command:'/abs/executable', timeout_ms?}. Absent = no notifications.
-      notify:j&&j.notify!==undefined?j.notify:undefined};
+      // metadata-only notification hook (src/notify-hook.mjs): {command:'/abs/executable', timeout_ms?, format?:'json'|'otlp'}. Absent = no notifications.
+      notify:j&&j.notify!==undefined?j.notify:undefined,
+      // kill switch (src/security/kill-switch-wiring.mjs): {dir?, required?, witness_path?}; absent = the workspace's or this directory's kill-switch
+      killSwitch:j&&j.kill_switch!==undefined?j.kill_switch:undefined,
+      // server-side tenant mapping for tenant-scoped kill switches: {tenant?, agent_tenants?}
+      identity:j&&j.identity!==undefined?j.identity:undefined,
+    // actuate safety settings (src/security/broker-safety-config.mjs); only those present, so other configs keep their settings record
+    ...(j&&BROKER_SAFETY_KEYS.some((k)=>j[k]!==undefined)?{safety:Object.fromEntries(BROKER_SAFETY_KEYS.filter((k)=>j[k]!==undefined).map((k)=>[k,j[k]]))}:{})};
   }finally{try{closeSync(fd);}catch{}}
 }
 // onboarding: ONE Broker per state directory (its cwd, which also holds webhook-journal.jsonl) and per socket path.
@@ -297,6 +306,11 @@ if(ACT_ON){
   if(CFG.actuatorManifest!==undefined&&typeof CFG.actuatorManifest!=='string')die(2,'BROKER_ACTUATORS: ACTUATOR_MANIFEST_PATH_BAD');
   if(CFG.loggedPushUids!==undefined&&(!Array.isArray(CFG.loggedPushUids)||CFG.loggedPushUids.length>64||!CFG.loggedPushUids.every((x)=>Number.isInteger(x)&&x>=0)))die(2,'BROKER_ACTUATORS: LOGGED_PUSH_UIDS_BAD (logged_push_uids must be [uid,...])');
 }
+let KSCFG,IDENTITY;
+try{KSCFG=parseKillSwitchConfig(CFG.killSwitch);}catch(e){die(2,'BROKER_KILL_SWITCH: '+(e.code??'KILL_SWITCH_CONFIG_BAD'));}
+try{IDENTITY=parseBrokerIdentity(CFG.identity,AGENTS);}catch(e){die(2,'BROKER_IDENTITY: '+(e.code??'IDENTITY_CONFIG_BAD'));}
+let SAFETY;try{SAFETY=parseBrokerSafety(CFG.safety);}catch(e){die(2,'BROKER_SAFETY_CONFIG_BAD: '+(e.detail??'safety'));}
+let KSDIRS;try{KSDIRS=brokerKillSwitchDirs(process.cwd(),KSCFG);}catch(e){die(2,'BROKER_KILL_SWITCH: '+(e.code??'KILL_SWITCH_CONFIG_BAD'));}
 // peercred: answer HMAC / compare only for connecting-peer uids in the
 // allow-list from guard-broker.json ('allowed_uids'). DEFAULT (absent / empty) => deny all keyed answers (health
 // still gives key_id only). If the peer uid cannot be determined => deny. The uid is read, once per connection, by a
@@ -328,7 +342,7 @@ const PEERCRED_HELPER=(()=>{const h=values['peercred-helper'];if(typeof h!=='str
   if(st.mode&0o022)die(2,'BROKER_PEERCRED_HELPER: group/other writable');
   if(!(st.mode&0o100))die(2,'BROKER_PEERCRED_HELPER: not executable by owner');
   return h;})();
-const KEYED_OPS=new Set(['guard_hmac','guard_hmac_many','compare','webhook_health','webhook_send','actuate','denial_append','denial_rows']);   // D9: + the denial store   // + actuate (allowed peer uids; the delegation decides)
+const KEYED_OPS=new Set(['guard_hmac','guard_hmac_many','compare','webhook_health','webhook_send','actuate']);   // + actuate (allowed peer uids; the delegation decides)
 const OWNER_OPS=new Set(['quit','webhook_resolve','webhook_unknown','owner_compare','actuate_pending','actuate_approve','actuate_reject','actuate_resolve','actuate_verify',
   'actuate_approve_batch','actuate_grant_add','actuate_grant_list','actuate_grant_revoke']);   // batch approval and grants: the owner only, never an agent peer   // peer uid must be this Broker's own uid.: + quit (was unauthenticated: any local process could stop the Broker)
 const OWNER_COMPARE_DOMAINS=new Set(['screensha']);   // the only answers gated by peer uid
@@ -360,7 +374,7 @@ function peerUid(c,done){
   return ()=>{if(!fin)end();};
 }
 // metrics: fixed vocabularies only (an unknown op / domain is never echoed)
-const METRIC_OPS=new Set(['health','guard_hmac','guard_hmac_many','compare','quit','hmac','mac','digest','webhook_health','webhook_send','webhook_resolve','webhook_unknown','owner_compare','actuate','actuate_prepare','actuate_status','actuate_pending','actuate_approve','actuate_reject','actuate_resolve','actuate_verify','denial_append','denial_rows','denial_append','denial_rows','actuate_approve_batch','actuate_grant_add','actuate_grant_list','actuate_grant_revoke']);   // webhook / owner ops (fixed names)
+const METRIC_OPS=new Set(['health','guard_hmac','guard_hmac_many','compare','quit','hmac','mac','digest','webhook_health','webhook_send','webhook_resolve','webhook_unknown','owner_compare','actuate','actuate_prepare','actuate_status','actuate_pending','actuate_approve','actuate_reject','actuate_resolve','actuate_verify','actuate_approve_batch','actuate_grant_add','actuate_grant_list','actuate_grant_revoke']);   // webhook / owner ops (fixed names)
 const metric=(o)=>{try{process.stderr.write(JSON.stringify(o)+'\n');}catch{}};
 const COMPARE_DOMAINS=new Set(['secval','secorigin','destid','dest','actionfp','bodyint','decisionfp','hex','newnum','outtok','policy','resendfp','runid','srcpath','srcseal']);
 const COMPARE_MAX=1024;
@@ -380,26 +394,16 @@ if(CFG.anchor!==undefined){const a=CFG.anchor;
   if(!a||typeof a!=='object'||Array.isArray(a))die(2,'BROKER_ANCHOR: ANCHOR_CONFIG_BAD (anchor must be an object)');
   if(!ACT_ON)die(2,'BROKER_ANCHOR: ANCHOR_CONFIG_BAD (anchor needs the actuator settings: delegations_path, agents, actuators)');
   const {witness,witness_socket,git,...pol}=a;const sinks=[];
-  if(witness!==undefined){
-    if(!witness||typeof witness!=='object'||Array.isArray(witness)||Object.keys(witness).some((k)=>!['dir','key_path','id'].includes(k)))die(2,'BROKER_ANCHOR: ANCHOR_CONFIG_BAD (witness takes dir, key_path and id)');
-    for(const k of ['dir','key_path'])if(typeof witness[k]!=='string'||!isAbsolute(witness[k])||normalize(witness[k])!==witness[k])die(2,'BROKER_ANCHOR: ANCHOR_CONFIG_BAD (witness.'+k+' must be an absolute normalised path)');
-    // the witness key: a regular file owned by this uid, mode 0600 or 0400, 32 bytes or more (the same rule as the evidence key)
-    let key=null;{let fd;try{fd=openSync(witness.key_path,FS.O_RDONLY|FS.O_NOFOLLOW);}catch(e){die(2,'BROKER_ANCHOR: WITNESS_KEY_UNREADABLE');}
-      try{const st=fstatSync(fd);const m=st.mode&0o777;if(!st.isFile()||st.uid!==process.getuid()||(m!==0o600&&m!==0o400)||st.size<32||st.size>4096)die(2,'BROKER_ANCHOR: WITNESS_KEY_BAD (a regular file of this uid, mode 0600 or 0400, 32 to 4096 bytes)');
-        const b=Buffer.alloc(st.size);let n=0;while(n<st.size){const r=readSync(fd,b,n,st.size-n,n);if(!r)break;n+=r;}if(n!==st.size)die(2,'BROKER_ANCHOR: WITNESS_KEY_UNREADABLE');key=b;}
-      finally{try{closeSync(fd);}catch{}}}
-    try{sinks.push(createWitnessAnchorSink({dir:witness.dir,key,...(witness.id!==undefined?{id:witness.id}:{})}));}catch(e){die(2,'BROKER_ANCHOR: '+(typeof e?.code==='string'?e.code:'ANCHOR_SINK_BAD'));}
-  }
+  if(witness!==undefined){try{sinks.push(buildWitnessSink(witness));}catch(e){die(2,'BROKER_ANCHOR: '+(typeof e?.code==='string'?e.code:'ANCHOR_SINK_BAD')+(typeof e?.detail==='string'?' ('+e.detail+')':''));}}
   // the witness daemon over its socket and the anchor repository (src/anchor/config.mjs); checked here, before anything is served
   try{sinks.push(...buildTier2Sinks({witness_socket,git}));}catch(e){die(2,'BROKER_ANCHOR: '+(typeof e?.code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(e.code)?e.code:'ANCHOR_CONFIG_BAD')+(typeof e?.detail==='string'?' ('+e.detail+'; use a shorter path)':''));}
   try{ANCHOR_POLICY=createAnchorPolicy({sinks,config:pol});}catch(e){die(2,'BROKER_ANCHOR: '+(typeof e?.code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(e.code)?e.code:'ANCHOR_CONFIG_BAD'));}
 }
 let WEBHOOK=null;
-if(WEBHOOK_CFG){WEBHOOK=createWebhookService(WEBHOOK_CFG,{hmac:EVK.hmac,journalFile:pjoin(process.cwd(),'webhook-journal.jsonl')});
+if(WEBHOOK_CFG){WEBHOOK=createWebhookService(WEBHOOK_CFG,{hmac:EVK.hmac,journalFile:pjoin(process.cwd(),WEBHOOK_JOURNAL_FILE)});
   const h=WEBHOOK.health();if(!h.ready)die(2,'BROKER_WEBHOOK: '+h.refusal);}
 // the common actuator layer. On when the config names delegations/agents/actuators; discord.post uses the webhook above.
 let ENGINE=null;
-const DENIALS=createDenialStore(pjoin(process.cwd(),DENIAL_FILE),EVK.hmac);   // D9: opened on first use
 if(ACT_ON){let acts;try{acts=await loadActuators(undefined,CFG.actuatorManifest!==undefined?{manifestPath:CFG.actuatorManifest}:undefined);}catch(e){die(2,'BROKER_ACTUATORS: '+(e.code??'LOAD_FAILED'));}
   // per-operation config checks that must hold before the Broker serves anything (git.push branch policy: logged_refs / protected_refs)
   for(const [k,m] of acts)if(m.policy&&typeof m.policy.checkConfig==='function'){let r;try{r=m.policy.checkConfig({config:actuatorConfig(k,CFG.actuators?.[k]??null)});}catch{r={ok:false,code:'ACTUATOR_CONFIG_CHECK_FAILED'};}
@@ -409,7 +413,8 @@ if(ACT_ON){let acts;try{acts=await loadActuators(undefined,CFG.actuatorManifest!
   const settingSha=(v)=>{try{return policyHash('sha256').update(JSON.stringify(v===undefined?null:v)).digest('hex');}catch{return 'unreadable';}};
   const POLICY_SETTINGS={};for(const [k,v] of Object.entries(CFG))if(typeof v!=='function')POLICY_SETTINGS['broker.'+k]=settingSha(v);
   for(const k of acts.keys()){let ac;try{ac=actuatorConfig(k,CFG.actuators?.[k]??null);}catch{ac='unreadable';}POLICY_SETTINGS['actuator.'+k]=settingSha(ac);}
-  ENGINE=createActuatorEngine({policySettings:POLICY_SETTINGS,actuators:acts,ctxFor:(k)=>({config:actuatorConfig(k,CFG.actuators?.[k]??null),webhook:WEBHOOK}),journalFile:pjoin(process.cwd(),ACTUATOR_JOURNAL),hmac:EVK.hmac,
+  let IFCS;try{const w=workspaceIfc(process.cwd(),{broker:SAFETY.ifc});try{checkGateTenant(w,CFG.identity);}catch(e){die(2,'BROKER_IDENTITY: '+e.code);}if(CFG.safety?.gate_safety!==undefined)resolveGateSettings(w.gate??{},{...CFG.safety,...(CFG.killSwitch?{kill_switch:CFG.killSwitch}:{})});IFCS=openActuateIfc(process.cwd(),SAFETY.ifc,SAFETY.dlp,w);const ip=ifcPinOf(w);if(ip)POLICY_SETTINGS['broker.ifc_in_force']=settingSha(ip);}catch(e){die(2,(e.code??'IFC_CONFIG_BAD')+': '+(e.detail??'ifc'));}
+  ENGINE=createActuatorEngine({ifcStore:IFCS,policySettings:POLICY_SETTINGS,killSwitchDir:KSDIRS.primary,killSwitchAlsoDirs:KSDIRS.others,killSwitchWitnessPath:KSDIRS.witnessPath,killSwitchRequired:KSDIRS.required,...IDENTITY,dir:process.cwd(),...SAFETY,actuators:acts,ctxFor:(k)=>({config:actuatorConfig(k,CFG.actuators?.[k]??null),webhook:WEBHOOK}),journalFile:pjoin(process.cwd(),ACTUATOR_JOURNAL),hmac:EVK.hmac,
     delegations:createDelegationStore(CFG.delegationsPath),agents:AGENTS,guardHostUids:CFG.guardHostUids,guardUidEnabled:CFG.guardUidEnabled===true,loggedPushUids:CFG.loggedPushUids,selfUid:process.getuid(),verifier:APPROVAL_VERIFIER??undefined,approvalMode:APPROVAL_MODE??undefined,prepareRate:CFG.prepareRate,...(ANCHOR_POLICY?{anchorPolicy:ANCHOR_POLICY}:{}),
     ...(GRANT_VERIFIER?{grantVerifier:GRANT_VERIFIER}:{}),...(NOTIFY?{notify:NOTIFY}:{})});
   if(!ENGINE.ok())die(2,'BROKER_ACTUATORS: '+ENGINE.code());
@@ -417,6 +422,8 @@ if(ACT_ON){let acts;try{acts=await loadActuators(undefined,CFG.actuatorManifest!
   if(ANCHOR_POLICY){const af=await ENGINE.anchorCheck();if(af)die(2,'BROKER_ANCHOR: '+af);}}
 
 await claimSocketPath(sockPath);
+// only the operations that can reach out are limited, so HMAC, health and status traffic keeps flowing under load
+const inFlight=createInFlightLimit();const LIMITED_OPS=new Set(['actuate','actuate_prepare','webhook_send']);
 const server=createServer({allowHalfOpen:true},(c)=>{   // half-open so lines held for the peer uid are still answered after the peer's end()
   c.setEncoding('utf8');
   c.on('error',()=>{});   // a peer reset (e.g. after COMPARE_BUDGET) must not end the Broker process
@@ -442,7 +449,9 @@ const server=createServer({allowHalfOpen:true},(c)=>{   // half-open so lines he
       if(req&&OWNER_OPS.has(req.op)&&!isOwner){out={id,ok:false,error:pUid===null?'PEER_UID_UNKNOWN':'OWNER_ONLY'};chain=chain.then(()=>w(out));continue;}
       if(req&&req.op==='compare'&&++compares>COMPARE_MAX){endQ(JSON.stringify({id,ok:false,error:'COMPARE_BUDGET'})+'\n');buf='';return;}
       // answers stay in request order (a webhook_send is async; the client sends one request at a time anyway)
-      chain=chain.then(async()=>{const ts=performance.now();let o;try{o={id,ok:true,...(await handle(req,{uid:pUid}))};}catch(err){o={id,ok:false,error:err.code??'BROKER_ERROR'};}w(o);
+      const counted=!!req&&LIMITED_OPS.has(req.op);
+      if(counted&&!inFlight.take()){chain=chain.then(()=>w({id,ok:false,error:'BROKER_OVERLOADED'}));continue;}
+      chain=chain.then(async()=>{const ts=performance.now();let o;try{o={id,ok:true,...(await handle(req,{uid:pUid}))};}catch(err){o={id,ok:false,error:err.code??'BROKER_ERROR'};}finally{if(counted)inFlight.release();}w(o);
         const ms=performance.now()-ts,queued=ts-tq;
         if(ms>=SLOW_MS||queued>=SLOW_MS){const op=req&&METRIC_OPS.has(req.op)?req.op:'other';const d=req&&typeof req.domain==='string'&&(GUARD_DOMAINS.has(req.domain)||COMPARE_DOMAINS.has(req.domain))?req.domain:undefined;
           metric({broker_metric:'slow_request',op,...(d?{domain:d}:{}),n:op==='guard_hmac_many'&&Array.isArray(req.raws)?req.raws.length:1,ms:Math.round(ms),queued_ms:Math.round(queued)});}});
@@ -508,7 +517,10 @@ function handle(req,peer){
     // the delegation-free legacy send is for the loopback tests and demos only. A real Discord target is
     // reached through 'actuate' (delegation required). Refused before anything is written or sent.
     if(!legacyWebhookSendAllowed(WEBHOOK_CFG))return {dest_id:WEBHOOK_CFG.destId,outcome:'NOT_SENT',code:'DELEGATION_REQUIRED'};
-    return WEBHOOK.send({dest_id:req.dest_id,content:req.content,attempt_id:req.attempt_id,files:req.files});}   // a Promise: awaited by the loop
+    const hookStop=()=>{const ks=checkKillSwitchAll(KSDIRS.primary,KSDIRS.others,{tenant:tenantResolver(IDENTITY)(undefined),op_kind:'discord.post',tool:'webhook_send'},{witnessPath:KSDIRS.witnessPath,requireInitialized:KSDIRS.required});
+      return ks.blocked?ks.code:null;};
+    {const code=hookStop();if(code)return {dest_id:WEBHOOK_CFG.destId,outcome:'NOT_SENT',code};}
+    return WEBHOOK.send({dest_id:req.dest_id,content:req.content,attempt_id:req.attempt_id,files:req.files},hookStop);}   // a Promise: awaited by the loop
   if(op==='webhook_resolve'){if(!WEBHOOK){const e=Error('WEBHOOK_NOT_CONFIGURED');e.code='WEBHOOK_NOT_CONFIGURED';throw e;}return WEBHOOK.resolve(req);}
   if(op==='webhook_unknown'){if(!WEBHOOK){const e=Error('WEBHOOK_NOT_CONFIGURED');e.code='WEBHOOK_NOT_CONFIGURED';throw e;}return {unknown:WEBHOOK.unknown()};}
   if(op==='owner_compare'){   // the owner checks an exported approval-screen record against its keyed hash in evidence
@@ -517,8 +529,6 @@ function handle(req,peer){
     return {match:a.length===b.length&&timingSafeEqual(a,b)};}
   // common actuator: agent requests (delegation required) and the owner's view / card / resolve / verify
   if(op&&op.startsWith('actuate')&&!ENGINE){const e=Error('ACTUATORS_NOT_CONFIGURED');e.code='ACTUATORS_NOT_CONFIGURED';throw e;}
-  if(op==='denial_append')return DENIALS.append(req.row);
-  if(op==='denial_rows')return {rows:DENIALS.rows()};
   if(op==='actuate')return ENGINE.request(req,peer);
   if(op==='actuate_prepare')return ENGINE.prepare(req,peer);
   if(op==='actuate_status')return ENGINE.status(req,peer);   // hashes for the Guard's v1 statement; writes nothing

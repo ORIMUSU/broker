@@ -8,7 +8,7 @@
 //                                                         (statement = the exact text the owner signs; it includes the card's signed nonce, so the
 //                                                         owner's tool can show and sign it. The nonce is not an approval: approving needs the owner's key.)
 //   {"v":1,"op":"approve","pending_id","op_kind","target","statement_sha256","sig"}
-//                                                         -> {ok:true, status:"executed"|"refused"|"unknown"} | {ok:false, code}
+//                                                         -> {ok:true, status:"executed"|"refused"|"unknown", code?, attempt_ref?, verification?} | {ok:false, code}
 //   {"v":1,"op":"deny","pending_id"}                      -> {ok:true, status:"withdrawn"} | {ok:false, code}
 // Checks for approve, in order (each failure is final; a mismatch also withdraws the card, so a misused card can never be approved later):
 //   shape (only these keys, sizes, an SSH signature block)                     M8_RECEIVER_BAD_REQUEST
@@ -27,6 +27,7 @@
 //   statement, body, target, nonce or signature. tools/guard-metrics.mjs reads it for owner response times.
 import {createServer} from 'node:net';
 import {socketPathMax} from '../platform.mjs';
+import {outcomeFields} from './outcome-view.mjs';
 import {createHash} from 'node:crypto';
 import {lstatSync,unlinkSync,chmodSync,openSync,writeSync,closeSync,fsyncSync,readFileSync,realpathSync,constants as FC} from 'node:fs';
 import {dirname,isAbsolute,normalize,resolve} from 'node:path';
@@ -69,6 +70,15 @@ export function openReceiverJournal(path){
     isRejectedPendingId(pid){if(typeof pid!=='string'||!PID_RE.test(pid))return false;return rejectedIds.has(sha(Buffer.from('m8-request\n'+pid)).slice(0,32));},
   });
 }
+/** check a receiver journal's text -> {ok, rows} */
+export function checkReceiverJournal(text){
+  const rows=[];let prev='0'.repeat(64);
+  if(text&&!text.endsWith('\n'))return {ok:false,rows};
+  for(const l of text.split('\n').filter(Boolean)){let o;try{o=JSON.parse(l);}catch{return {ok:false,rows};}
+    if(!isObj(o))return {ok:false,rows};const {chain,...row}=o;
+    if(chain!==sha(Buffer.from(prev+'\n'+JSON.stringify(row))))return {ok:false,rows};rows.push(o);prev=chain;}
+  return {ok:true,rows};
+}
 /**
  * @param {object} d trusted dependencies from the launcher
  * @param {()=>Array<{nonce:string,pending_id:string,statement:string}>} d.cards  live cards this session issued
@@ -78,7 +88,7 @@ export function openReceiverJournal(path){
  * @param {()=>number} d.now
  * @param {{append:(row:object)=>void}|null} [d.journal]
  */
-export function createApprovalReceiver({cards,approve,withdraw,deny=withdraw,refused,now=Date.now,journal=null}){
+export function createApprovalReceiver({cards,approve,withdraw,deny=withdraw,refused,now=Date.now,journal=null,expired=()=>false}){
   if(typeof cards!=='function'||typeof approve!=='function'||typeof withdraw!=='function'||typeof refused!=='function')throw Object.assign(new Error(C.INTERNAL),{code:C.INTERNAL});
   // usedIds: approved / denied / refused through this receiver; burnedIds: a card on which a misuse was seen. Both are checked BEFORE the
   // card is looked up, so a card whose withdrawal failed (still listed by the Guard) can never be approved afterwards.
@@ -112,6 +122,7 @@ export function createApprovalReceiver({cards,approve,withdraw,deny=withdraw,ref
     const f=statementFacts(c.statement);
     if(!f||f.op_kind!==op_kind||f.target!==target||sha(Buffer.from(c.statement))!==ssha)return burn(c,C.MISMATCH);
     if(now()>=f.expiresAtMs)return burn(c,C.EXPIRED);
+    if(expired())return burn(c,'CHARTER_EXPIRED');
     // fail closed: the intent line is written before anything runs; no journal line, no run (the card stays pending and unused)
     if(journal){try{journal.append({type:'approve_intent',request_id:rid(pid),at:new Date(now()).toISOString()});}catch{return {ok:false,code:C.JOURNAL};}}
     remember(usedIds,pid);remember(usedSigs,sigSha);   // single use, before any await
@@ -120,7 +131,7 @@ export function createApprovalReceiver({cards,approve,withdraw,deny=withdraw,ref
     if(r.ok!==true)return {ok:false,code:typeof r.code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(r.code)?r.code:C.INTERNAL};
     const st=r.status==='executed'||r.status==='started'||r.status==='refused'||r.status==='unknown'?r.status:'unknown';
     if(st==='executed'||st==='started')jot({type:'approve',request_id:rid(pid)});else if(st==='refused')jot({type:'burn',request_id:rid(pid)});
-    return {ok:true,status:st,...(st==='started'&&typeof r.job_id==='string'?{job_id:r.job_id}:{})};
+    return {ok:true,status:st,...(st==='started'&&typeof r.job_id==='string'?{job_id:r.job_id}:{}),...outcomeFields(r)};
   }
   function denyOne(m){
     if(!onlyKeys(m,['v','op','pending_id'])||typeof m.pending_id!=='string'||!PID_RE.test(m.pending_id))return {ok:false,code:C.BAD};

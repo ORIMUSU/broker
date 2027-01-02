@@ -7,6 +7,7 @@
 //   5) Non-TTY fail-closed: "echo y | node bin/guard.mjs approve --dir <ws>" fails closed with GUARD_TTY_REQUIRED on a gate-only workspace
 //   6) Clean teardown with 0 lingering child processes
 import test from 'node:test';
+import { cardStatement } from './helpers/card-statement.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
@@ -294,12 +295,7 @@ test('Unified watch coexistence: handles BOTH approve.sock (mcp-broker) AND mcp-
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const sockPath = join(runDir, 'approve.sock');
   const brokerPendingId = 'p_' + randomBytes(16).toString('hex');
-  const statement = 'IMMUNE_GUARD_APPROVAL_V1\n' + JSON.stringify({
-    op: 'git.push',
-    recipient: { id: 'repo:demo/coexist' },
-    preview: { text: 'push demo commit' },
-    preview_obj: { core_fields: { reversible: true }, adapter_note: 'Push demo commit to coexistence test repo' },
-  });
+  const statement = cardStatement('git.push', 'repo:demo/coexist', 'push demo commit');
   let brokerCardOpen = true;
   let brokerApproved = false;
 
@@ -400,13 +396,13 @@ test('Approval card What happens (mcp-gate): long JSON arguments end with "... (
         out: (s) => { outBuf += s; }, err: (s) => { errBuf += s; },
         isTTY: true, pollMs: 60, attachSignals: false,
       });
-      await waitFor(() => outBuf.includes('=== ORIMUSU Broker Approval Request ===') && outBuf.includes('  What happens : '));
+      await waitFor(() => outBuf.includes('=== ORIMUSU Broker Approval Request ===') && outBuf.includes('  Call arguments (caller-supplied): '));
       stdin.write('q\n');
       assert.equal(await watchPromise, 0, errBuf);
       assert.ok(outBuf.includes('  Summary      : '), outBuf);
-      const line = outBuf.split('\n').find((l) => l.startsWith('  What happens : '));
+      const line = outBuf.split('\n').find((l) => l.startsWith('  Call arguments (caller-supplied): '));
       assert.ok(line, outBuf);
-      const value = line.slice('  What happens : '.length);
+      const value = line.slice('  Call arguments (caller-supplied): '.length);
       assert.ok(value.length <= 160, 'What happens value must fit the 160-char display limit, got ' + value.length);
       if (c.long) {
         assert.ok(value.endsWith(HINT), 'long What happens must end with the hint: ' + value);

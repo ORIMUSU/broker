@@ -1,16 +1,18 @@
 # A compact explanation
 
+> **Historical.** This page describes the earlier Guard CLI package (`0.1.0-preview.x`), not the current ORIMUSU Broker. For the current package, see the [README](../README.md) and [HTTP-SDK.md](HTTP-SDK.md).
+
 All examples below are real output from `0.1.0-preview.1` on Node 22 and Node 24 (re-checked for preview.2). Hashes and timestamps differ per run.
 
 ## `examples/first-operation.mjs`
 
-Prints exactly one JSON line:
+This example runs on the current Broker. It creates a throwaway workspace, adds `file.delete`, starts the Broker and sends three requests over its socket. It prints one JSON line:
 
 ```json
-{"operation":"first","actor":"example-agent","scope":"example-write","decision":"ADMITTED","reason":"AUTHORIZED","execution":"SUCCEEDED","denied":"DENIED","unresolved":"UNRESOLVED","simulatedExecutions":1,"credential":"NONE"}
+{"operation":"file.delete","without_grant":"IFC_PROOF_REQUIRED","with_grant":"DELIVERED","read_back":"MATCH","grant_used_up":"GRANT_BUDGET_EXHAUSTED","files_left":["b.txt"],"journal":"OK"}
 ```
 
-The allowed request is ADMITTED and executes once through the local simulated Broker; the out-of-scope request is DENIED / OUT_OF_SCOPE / NOT_EXECUTED; the request without required independent review is UNRESOLVED and does not execute.
+The request without a grant is refused, the request covered by a one-use grant runs and is read back, and the next request with the same grant is refused. The workspace is removed afterwards.
 
 ## `guard protect`
 

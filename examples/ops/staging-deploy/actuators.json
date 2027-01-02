@@ -10,6 +10,7 @@
       "max_evidence_tier": "E3",
       "settle_delay_s": 0,
       "pending_max_s": 3600,
+      "preview_fields": ["env", "artifact_sha", "expected_current_sha"],
       "reconcile": {
         "lookup": "attempt_key"
       }

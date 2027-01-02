@@ -103,6 +103,7 @@ export function createGitAnchorSink(cfg){
     const P=parseAnchorFile(F.text,journal);if(!P.ok)return P;const last=P.rows.at(-1);return {ok:true,body:last?last.body:null};}
   return Object.freeze({id,tier:2,kind:'git',
     publish:(b)=>serial(()=>publish(b)),latest:(j)=>serial(()=>latest(j)),
+    stamp:()=>serial(async()=>{const ls=await T.ls();if(!ls.ok)return net(ls);return {ok:true,stamp:lsParse(ls.out,branch)??'none'};}),
     health:()=>serial(async()=>{const S=await remoteState();return S.ok?{ok:true}:{ok:false,code:S.code};}),
     checkReceipt(rc){return !!rc&&Object.keys(rc).sort().join(',')===KEYS&&typeof rc.commit==='string'&&SHA_RE.test(rc.commit)&&typeof rc.line_sha256==='string'&&HEX64.test(rc.line_sha256)&&Number.isInteger(rc.n)&&rc.n>=1;},
     describe:()=>({id,tier:2,kind:'git',transport:T.transport,independent:T.transport==='https'})});

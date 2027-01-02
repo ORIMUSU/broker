@@ -5,8 +5,8 @@ import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { createHash } from 'node:crypto';
-import { serveGate, gatePaths, GATE_FORMAT, readCard } from '../../src/mcp/generic-gate.mjs';
-import { sshSign, NS_PIN, NS_CALL, PIN_FORMAT, upstreamSha256, policySha256, toolDigests, serverDigest } from '../../src/mcp/gate-core.mjs';
+import { serveGate, gatePaths, GATE_FORMAT, readCard, loadGateConfig, pinnedPolicySha256, PIN_POLICY } from '../../src/mcp/generic-gate.mjs';
+import { sshSign, NS_PIN, NS_CALL, PIN_FORMAT, upstreamSha256, toolDigests, serverDigest } from '../../src/mcp/gate-core.mjs';
 import { checkArgRules } from '../../src/mcp/arg-policy.mjs';
 import { verifyGateHmacJournal } from '../../src/mcp/gate-hmac-journal.mjs';
 import { buildGrantStatement, GRANT_V2_NS } from '../../src/grant.mjs';
@@ -183,7 +183,7 @@ describe('Phase 5A: wrapped mock upstream MCP E2E (arg rules, WYSIWYS CLI/Web UI
           ],
         },
       };
-      const normalizedArgRules = checkArgRules(argRulesRaw);
+      checkArgRules(argRulesRaw);
 
       const upstreamSpec = {
         command: process.execPath,
@@ -226,7 +226,7 @@ describe('Phase 5A: wrapped mock upstream MCP E2E (arg rules, WYSIWYS CLI/Web UI
         servers: {
           billing: {
             upstream_sha256: upstreamSha256(upstreamSpec),
-            policy_sha256: policySha256(classes, 'billing', undefined, normalizedArgRules),
+            policy_format: PIN_POLICY, policy_sha256: pinnedPolicySha256(wsDir, loadGateConfig(wsDir), 'billing'),
             server_sha256: serverDigest(digests),
             tools: digests,
             decisions: { refund: 'APPROVE' },
@@ -508,7 +508,7 @@ describe('Phase 5A: wrapped mock upstream MCP E2E (arg rules, WYSIWYS CLI/Web UI
         servers: {
           billing: {
             upstream_sha256: upstreamSha256(upstreamSpec),
-            policy_sha256: policySha256(classes, 'billing'),
+            policy_format: PIN_POLICY, policy_sha256: pinnedPolicySha256(wsDir, loadGateConfig(wsDir), 'billing'),
             server_sha256: serverDigest(digests),
             tools: digests,
             decisions: { refund: 'APPROVE' },

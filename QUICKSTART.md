@@ -1,4 +1,4 @@
-# Quickstart: ORIMUSU Broker `0.7.0-rc1`
+# Quickstart: ORIMUSU Broker `0.8.0-rc1`
 
 **Runtime execution control for AI agents.** Enforce scoped delegation, require human approval when policy demands it, and verify outcomes against the target system.
 
@@ -11,22 +11,22 @@ Supported systems: Linux (`light` and `strict`), macOS (`light` only) and Window
 **From a full source release archive (`.tar.gz`) or git checkout:**
 
 ```sh
-tar xzf orimusu-broker-0.7.0-rc1.tar.gz
-cd orimusu-broker-0.7.0-rc1
+tar xzf orimusu-broker-0.8.0-rc1.tar.gz
+cd broker-0.8.0-rc1
 sha256sum -c SHA256SUMS          # macOS: shasum -a 256 -c SHA256SUMS
 ```
 
-Every listed file must report `OK`. If you received a `.sha256` file for the archive, check it first with `sha256sum -c orimusu-broker-0.7.0-rc1.tar.gz.sha256`.
+Every listed file must report `OK`. If you received a `.sha256` file for the archive, check it first with `sha256sum -c orimusu-broker-0.8.0-rc1.tar.gz.sha256`.
 
 **From an npm package tarball (`npm pack` / `.tgz`, which extracts to `package/`):**
 
 ```sh
-tar xzf orimusu-broker-0.7.0-rc1.tgz
+tar xzf orimusu-broker-0.8.0-rc1.tgz
 cd package
-sha256sum -c --ignore-missing SHA256SUMS
+sha256sum -c SHA256SUMS.dist     # macOS: shasum -a 256 -c SHA256SUMS.dist
 ```
 
-The npm tarball intentionally omits repository-only files (`test/`, `.github/`, `packaging/`, etc.), so `--ignore-missing` verifies every shipped file without failing on omitted repository files.
+`SHA256SUMS.dist` lists every file the npm package ships, except the two checksum lists themselves. Every listed file must report `OK`; a missing file is an error. The npm tarball leaves out repository-only files (`test/`, `.github/`, `packaging/` and development tools), so do not use the repository's `SHA256SUMS` here. If you installed the package with `npm install`, run the same command inside `node_modules/orimusu-broker/`.
 
 All commands below run from this directory, written as `node bin/guard.mjs ...`.
 
@@ -38,7 +38,7 @@ node bin/guard.mjs try --dir ~/guard-ws --yes              # card -> owner signa
 node bin/guard.mjs doctor --dir ~/guard-ws                 # PASS / WARN / FAIL with one next step each
 ```
 
-`init` needs a directory that does not exist yet. It writes a client snippet into `~/guard-ws/client/` and never edits your client's files.
+`init` needs a directory that does not exist yet. It writes a client snippet into `~/guard-ws/client/` and never edits your client's files. `try` does not go through the running Broker: it runs the execution engine inside its own process and writes a separate journal under `try-run/`. A successful `try` therefore does not check the path served by `guard up`.
 
 In the default `light` profile every card needs your owner SSH signature, but a program running as the same OS user with a shell (your agent included) can read the Broker's files and any credential it holds. Before adding real credentials, use the `strict` profile on Linux (`node bin/guard.mjs init --profile strict --broker-user <name>`, which prints the root steps and never runs them).
 
@@ -50,7 +50,7 @@ node bin/guard.mjs add slack.post --dir ~/guard-ws --target "slack:ops-*"
 node bin/guard.mjs add deploy.staging_release --dir ~/guard-ws --target "deploy:staging"
 ```
 
-`add --list` shows the 13 built-in operations. `deploy.staging_release` is an async operation: after approval it returns `started`, `guard_status` shows `running` and then the result, and an independent read-back reports `MATCH` (`E3`) or a fail-closed `mismatch` / `failed`. See [examples/ops/staging-deploy/](examples/ops/staging-deploy/README.md). For your own operations, see [docs/ADD-OPERATION-GUIDE.md](docs/ADD-OPERATION-GUIDE.md).
+`add --list` shows the 13 built-in operations. `http.request`, `mail.send`, `payment.refund`, `resource.delete` and `authority.grant` are practice operations that only reach a mock backend on `127.0.0.1`. `deploy.staging_release` is a practice example of an async operation for the bundled mock staging server: after approval it returns `started`, `guard_status` shows `running` and then the result, and an independent read-back reports `MATCH` (`E3`) or a fail-closed `mismatch` / `failed`. See [examples/ops/staging-deploy/](examples/ops/staging-deploy/README.md). For your own operations, see [docs/ADD-OPERATION-GUIDE.md](docs/ADD-OPERATION-GUIDE.md).
 
 ## 4. Start the Broker and the approval terminal
 
@@ -101,11 +101,16 @@ Then run `node bin/guard.mjs pin mcp --dir ~/guard-ws` so the owner key signs th
 node bin/guard.mjs approve --dir ~/guard-ws --list          # the Broker's own cards; approve one by id, --batch ID,ID,... or -i
 node bin/guard.mjs grant issue --dir ~/guard-ws --op git.push_commits --target 'git-commits:refs/heads/feature/*' --uses 5 --ttl 2h
 node bin/guard.mjs journal policy --dir ~/guard-ws          # policy changes the Broker journaled
+node bin/guard.mjs journal gate --dir ~/guard-ws            # verify the MCP gate and HTTP journal
+node bin/guard.mjs kill-switch engage --dir ~/guard-ws --scope global --reason "stop"   # emergency stop on every entry
+node bin/guard.mjs ifc status --dir ~/guard-ws              # information-flow labels held
 ```
+
+The kill switch, secrets DLP and information-flow tracking are on by default. Other protections are opt-in ([defaults and entries](docs/WAVE2-ADOPTION.md#defaults-and-entries)). Releasing the kill switch: [docs/WAVE1-SAFETY.md](docs/WAVE1-SAFETY.md). If you upgrade an earlier workspace, see [compatibility](README.md#compatibility-and-protocol-identifiers).
 
 Limits and first-run errors: [docs/LIMITATIONS.md](docs/LIMITATIONS.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Earlier releases also shipped a separate Guard CLI package (`0.1.0-preview.4`); see [CHANGELOG.md](CHANGELOG.md).
 
 ## Next: Shadow-to-Enforce, Outbound DLP & Framework Recipes
 
-Run `node examples/wave2-quickstart.mjs` for an offline 10-second tour of Shadow -> Policy Draft -> CI Replay -> Enforce, outbound DLP blocking, and 3-second approval summaries.
+Run `node examples/wave2-quickstart.mjs` for a short offline tour of Shadow -> Policy Draft -> CI Replay -> Enforce, outbound DLP blocking, and 3-second approval summaries.
 For full CLI usage and client configs (Claude Desktop, Cursor, LangGraph, OpenAI Agents SDK), see [docs/WAVE2-ADOPTION.md](docs/WAVE2-ADOPTION.md) and [docs/recipes/README.md](docs/recipes/README.md).

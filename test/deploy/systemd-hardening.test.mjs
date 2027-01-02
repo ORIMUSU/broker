@@ -77,7 +77,11 @@ for (const unitName of ['orimusu-broker.service', 'orimusu-broker-remote-approve
     assert.ok(af.length === 1 && af[0].includes('AF_UNIX') && af[0].includes('AF_INET'), 'minimal RestrictAddressFamilies required');
 
     const creds = getValues(svc, 'LoadCredential');
-    assert.ok(creds.length >= 3, `${unitName}: must manage credentials via LoadCredential=`);
+    if (unitName.includes('remote')) assert.ok(creds.length >= 3, unitName + ': must manage credentials via LoadCredential=');
+    else {
+      assert.deepEqual(getValues(svc, 'ReadOnlyPaths'), ['/etc/orimusu-broker/credentials']);
+      assert.match(getValues(svc, 'ExecStart')[0], /--channel-dir \/run\/orimusu-broker --executor \S+ --credentials-dir \/etc\/orimusu-broker\/credentials$/);
+    }
 
     const envs = getValues(svc, 'Environment');
     for (const envLine of envs) {

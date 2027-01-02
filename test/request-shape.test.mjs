@@ -32,7 +32,7 @@ function engineFor(op){
 }
 const known=(op)=>Object.fromEntries(ARG_KEYS[op].filter((k)=>k!=='force').map((k)=>[k,'v']));
 test('request shape: the field list and every built-in kind are covered',()=>{
-  assert.deepEqual([...REQUEST_FIELDS].sort(),['agent','args','delegation_sha','grant_id','id','op','op_kind','proof','request_id']);
+  assert.deepEqual([...REQUEST_FIELDS].sort(),['agent','args','declass_grant_id','delegation_sha','grant_id','id','op','op_kind','proof','request_id']);
   assert.deepEqual(Object.keys(ARG_KEYS).sort(),['authority.grant','discord.post','file.delete','file.move','file.write','git.push','git.push_commits','github.pr_create','github.release','http.request','mail.send','mcp.call','payment.refund','resource.delete','slack.post']);
   const builtin=(op)=>({meta:{op_kind:op,tool:BUILTIN_TOOL[op]}});
   assert.equal(requestShapeBad({op_kind:'git.push',args:{ref:'r',path:'p',content:'c',force_with_lease:true}},'git.push',builtin('git.push')),'ARGS_UNKNOWN_FIELD');

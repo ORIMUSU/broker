@@ -124,6 +124,24 @@ test('guard add --list prints built-in operations including deploy.staging_relea
   assert.ok(parsed.operations.some((o) => o.op_kind === 'deploy.staging_release' && o.mcp_tool === 'deploy_staging_release'));
 });
 
+test('guard add marks the loopback and example operations as practice, local only', () => {
+  const practice = ['http.request', 'mail.send', 'payment.refund', 'resource.delete', 'authority.grant', 'deploy.staging_release'];
+  const ops = JSON.parse(runGuard(['add', '--list', '--json']).stdout).operations;
+  assert.deepEqual(ops.filter((o) => o.practice_only).map((o) => o.op_kind).sort(), [...practice].sort());
+  const text = runGuard(['add', '--list']).stdout.split('\n');
+  for (const o of ops) assert.equal(/Practice only/.test(text.find((l) => l.trim().startsWith(o.op_kind + ' '))), o.practice_only, o.op_kind);
+  const ws = join(TMP_BASE, 'ws-pr');
+  assert.equal(runGuard(['init', '--dir', ws, '--profile', 'light', '--client', 'cursor']).status, 0);
+  for (const op of practice) {
+    const r = runGuard(['add', op, '--dir', ws]);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.match(r.stdout, /use +Practice, local /, op);
+  }
+  const real = runGuard(['add', 'slack.post', '--dir', ws, '--json']);
+  assert.equal(real.status, 0, real.stderr + real.stdout);
+  assert.equal(JSON.parse(real.stdout).practice_only, false);
+});
+
 test('guard add <op> --dir <ws> wires delegation, guard-mcp.json pin, re-signs charter, and keeps guard doctor PASS', () => {
   const ws = join(TMP_BASE, 'ws-add');
   const initRes = runGuard(['init', '--dir', ws, '--profile', 'light', '--client', 'cursor']);
@@ -243,7 +261,7 @@ test('guard add deploy.staging_release --dir <ws> wires manifest, passes guard d
       '--confirm', 'deploy:staging',
     ]);
     assert.equal(ap.rc, 0, ap.out + ' ' + ap.err);
-    assert.equal(ap.out.trim(), 'started');
+    assert.match(ap.out.trim(), /^started\nStarted \(attempt [0-9a-f]{12}\): read-back pending\.$/);
 
     // Poll guard_status -> running -> succeeded (MATCH / E3)
     const st1 = (await mcp.req(4, 'tools/call', { name: 'guard_status', arguments: { pending_id: sc0.pending_id } })).result.structuredContent;

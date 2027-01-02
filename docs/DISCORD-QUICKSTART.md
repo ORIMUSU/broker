@@ -2,7 +2,7 @@
 
 For one developer, one Discord channel, one Linux machine. Every send goes through the Broker's **actuate** operation with a registered delegation. The agent holds **no webhook URL and no key**. A send needs the **owner's approval and signature**; the Broker verifies that same statement before it posts.
 
-Every command, path, flag, field and return value below was read from the code in this repository (`tools/guard-broker.mjs`, `src/webhook-broker.mjs`, `src/webhook-sink.mjs`, `src/actuators/discord-post.mjs`, `tools/guard-webhook-owner.mjs`, `tools/immune-approve.py`, `tools/delegation-sha.mjs`).
+Every command, path, flag, field and return value below was read from the code in this repository (`tools/guard-broker.mjs`, `src/webhook-broker.mjs`, `src/delegated-sink.mjs`, `src/actuators/discord-post.mjs`, `tools/guard-webhook-owner.mjs`, `tools/immune-approve.py`, `src/cli/guard-delegation-cli.mjs`).
 
 **Time and what you need, honestly.** Step 1 (the loopback demo) takes about 2 minutes and posts nothing to Discord. Steps 2–11 are the real setup; nobody has timed them for a first-time user, and they are more than 15 minutes if you start from scratch: they need **sudo** (step 2 creates a second OS user), a Discord server where you have *Manage Webhooks*, a delegation to write, a few files and a config, and a change to your own agent's send tool (step 8). **This document does not send to a real Discord webhook.** The verified send is the loopback demo in step 1. The real-Discord procedure (step 11) stops before any post. If anything fails, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
@@ -141,7 +141,7 @@ umask 077
 cp "$DA/examples/delegations.discord-trial.json.example" ~/.guard-broker/delegations.json
 chmod 600 ~/.guard-broker/delegations.json
 # edit expires_at, then:
-node "$DA/tools/delegation-sha.mjs" ~/.guard-broker/delegations.json
+node "$DA/bin/guard.mjs" delegation sha ~/.guard-broker/delegations.json
 # prints one 64-hex id; the agent names this as DELEGATION_SHA. The Broker looks up the record itself.
 ```
 
@@ -174,7 +174,7 @@ Wire your send tool as in [`examples/discord-agent-sample.mjs`](../examples/disc
 process.env.IMMUNE_GUARD_EVIDENCE_BROKER_SOCKET = '/srv/guard-run/broker.sock';
 const sink = createDiscordWebhookSink({
   destId: 'discord:trial',
-  delegationSha: process.env.DELEGATION_SHA,   // 64 hex from tools/delegation-sha.mjs
+  delegationSha: process.env.DELEGATION_SHA,   // 64 hex from guard delegation sha
   agent: 'agent:a1'
 });
 const verifier = createSshVerifier({mode:'test', allowedSigners:'/srv/guard-run/approver/allowed_signers', krl:'/srv/guard-run/approver/krl'});

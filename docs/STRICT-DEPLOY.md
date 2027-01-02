@@ -1,82 +1,46 @@
-# Strict Profile Deployment Guide (Docker & systemd)
+# Strict Deployment Kits (Docker & systemd)
 
-ORIMUSU Broker's `light` profile runs the agent and the Broker as one OS user for fast local evaluation. Before introducing production or shared-team credentials, deploy in the **`strict` profile on Linux**, where the Broker runs under a dedicated OS user / container UID that isolates service credentials, the HMAC journal key, and `allowed_signers` from the agent.
+> **Reference examples.** The Docker and systemd kits under `deploy/` have not been run under Docker or systemd, and no operation with two real OS users has been verified. What was verified is listed in section 5.
 
-This guide covers the turnkey deployment kits shipped under [`deploy/docker/`](../deploy/docker/README.md) and `deploy/systemd/`, along with the unprivileged fail-closed preflight auditor (`guard deploy`).
+These kits run the HTTP surface (`guard http-serve`) as a dedicated service user and let an agent under another user reach it through one shared channel. They do not start the Broker socket daemon of `guard up`.
 
----
+## 1. What is wired
 
-## 1. Isolation Model & Trust Boundary
+| Part | How it is connected |
+|---|---|
+| Executor | `--executor /opt/orimusu-executor/executor.mjs`, a module you supply. `guard pin http` signs its digest. |
+| Channel | `--channel-dir /run/orimusu-broker` creates `http.sock` (0660), which forwards to the server's `127.0.0.1` port. The directory must belong to the service user and be shared read-only with a client group (`2750`). |
+| Token | `http-token.json` (0640) in the same directory holds the per-start token. Members of the client group can read it. |
+| Credentials | `--credentials-dir DIR` reads one private file per credential and passes them to the executor as `credentials`. |
 
-| Boundary Element | Broker (`orimusu-broker`, e.g. UID `10001`) | Agent (distinct non-root UID, e.g. `10002`) |
-|---|---|---|
-| Service credentials & HMAC key | Read-only `0400` via Docker `secrets:` or systemd `LoadCredential=` | **Zero access** (no mount, no env var, no directory read permission) |
-| `allowed_signers` & KRL | Read-only `0400` (owner/admin managed) | **Zero write/read access** |
-| Broker state (`/var/lib/orimusu-broker`, `0700`) | Read/write (owned by Broker UID only) | **Zero access** |
-| Communication channel | Narrow runtime socket / loopback authenticated HTTP API | Connects only to the narrow runtime channel |
-| Human approval signing | Verifies `sshsig` over Exact Statement + single-use nonce | Cannot forge `sshsig` or approve its own cards |
+`guard pin http` takes the same `--channel-dir` and `--credentials-dir` and signs the channel directory and its group, and the credentials directory and the credential names. `guard http-serve` refuses to start with `HTTP_LAUNCH_MISMATCH` when these differ from the pin, also when both options are left out. If the pin is changed after the start, calls are refused with the same code. Credential values are not pinned, so you can rotate a value without pinning again. See [HTTP-SDK.md](HTTP-SDK.md).
 
-**Non-negotiable invariants:**
-- Neither the Broker nor the agent runs as `root` (UID `0`).
-- Broker UID and agent UID MUST be distinct.
-- Secrets are NEVER baked into container images or passed via plaintext environment variables (`.env` or `Environment=`).
-- Non-loopback remote approval MUST use native HTTPS/mTLS (`--tls-cert` + `--tls-key`, optional `--tls-ca`) or an explicit trusted reverse proxy with `--trust-proxy-https`.
+The owner signer list and the journal key are the ones in `<state>/mcp-gate/` (`owner_signers` and `journal.hmac.key`). Keep the owner's private key outside the state directory.
 
----
+## 2. Docker Compose (reference)
 
-## 2. Option A — Docker Compose Hardened Deployment (Minutes to Deploy)
+Files in [`deploy/docker/`](../deploy/docker/README.md): `Dockerfile`, `Dockerfile.dockerignore`, `docker-compose.strict.yml` and `.env.example`.
 
-Assets in `deploy/docker/`:
-- [`deploy/docker/Dockerfile`](../deploy/docker/Dockerfile) — minimal `node:22-bookworm-slim` image with `openssh-client`, fixed non-root user `10001:10001`, selective `COPY` (zero secrets baked), read-only rootfs compatible, non-secret `HEALTHCHECK`.
-- [`deploy/docker/docker-compose.strict.yml`](../deploy/docker/docker-compose.strict.yml) — `broker` (`10001:10001`) and `agent` (`10002:10002`), both `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit`, restricted `tmpfs`, and an internal network. Only `broker` mounts Docker `secrets:` (`mode: 0400`).
-- [`deploy/docker/.env.example`](../deploy/docker/.env.example) — non-secret placeholders only.
+- `broker` runs as `10001` with the client group `10003`. It mounts `broker_state`, the channel volume, `./executor` and `./secrets` (both read-only).
+- `agent` runs as `10002` with group `10003` and mounts only the channel volume, read-only. `ORIMUSU_BROKER_TOKEN_FILE` names the token file.
+- `channel` shares the agent's network and runs `guard http-relay`, so `127.0.0.1:41880` inside the agent reaches the broker.
 
-### Steps
+1. Render a copy if you need other IDs or another port: `node bin/guard.mjs deploy init-docker --render ./out-docker --broker-uid 10001 --agent-uid 10002 --client-gid 10003`.
+2. Put your executor at `executor/executor.mjs` and each credential in `secrets/<name>`, owned by `10001` with mode `0400` in a `0700` directory.
+3. Create and pin the state inside the container, for example with `docker compose run` and `pin http --dir /var/lib/orimusu-broker --owner-key ... --executor /opt/orimusu-executor/executor.mjs --channel-dir /run/orimusu-broker --credentials-dir /run/credentials --class SERVER/TOOL=LEVEL`. The owner key has to be made available for that one run.
+4. `docker compose -f deploy/docker/docker-compose.strict.yml up -d --build`.
 
-1. Inspect the plan or render customized Compose files locally (unprivileged, zero host writes):
-   ```bash
-   node bin/guard.mjs deploy init-docker --dry-run
-   node bin/guard.mjs deploy init-docker --render ./out-docker --broker-uid 10001 --agent-uid 10002
-   ```
-2. Create the `0700` secrets directory and place `0400` files (`broker_hmac_key`, `allowed_signers`, `service_credentials.json`). Never commit these files.
-3. Run the fail-closed preflight check:
-   ```bash
-   node bin/guard.mjs deploy check-strict --config ./strict-check.json
-   ```
-4. Start on a Docker Engine host:
-   ```bash
-   docker compose -f deploy/docker/docker-compose.strict.yml up -d --build
-   ```
+The broker joins a network with outbound access so that an executor can reach its service; restrict it for your use.
 
----
+## 3. systemd (reference)
 
-## 3. Option B — systemd Hardened Deployment (Linux Host)
+Files in `deploy/systemd/`: `orimusu-broker.service`, `orimusu-broker-remote-approve.service`, `orimusu-broker.sysusers.conf` and `orimusu-broker.tmpfiles.conf`.
 
-Assets in `deploy/systemd/`:
-- [`deploy/systemd/orimusu-broker.service`](../deploy/systemd/orimusu-broker.service) — local Broker daemon.
-- [`deploy/systemd/orimusu-broker-remote-approve.service`](../deploy/systemd/orimusu-broker-remote-approve.service) — HTTPS/mTLS remote approval relay (see [Remote Approval](REMOTE-APPROVAL.md)).
-- [`deploy/systemd/orimusu-broker.sysusers.conf`](../deploy/systemd/orimusu-broker.sysusers.conf) — dedicated `orimusu-broker` system user/group.
-- [`deploy/systemd/orimusu-broker.tmpfiles.conf`](../deploy/systemd/orimusu-broker.tmpfiles.conf) — `0700` state and credentials directories.
+- `orimusu-broker.service` starts `guard http-serve` with the executor, channel and credentials above. Credentials are read in place from `/etc/orimusu-broker/credentials`, so the pin can name that path.
+- `/run/orimusu-broker` is `2750` for the group `orimusu-clients`. Add the agent's user to that group. The agent reads `/run/orimusu-broker/http-token.json` and calls `127.0.0.1:41880` directly.
+- The remote approval unit is unchanged in purpose and keeps its own runtime directory. See [Remote Approval](REMOTE-APPROVAL.md).
 
-Every `.service` unit enforces:
-- `User=orimusu-broker`, `Group=orimusu-broker`, `UMask=0077`
-- `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`
-- `NoNewPrivileges=yes`, `CapabilityBoundingSet=`, `AmbientCapabilities=`
-- `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`
-- `LockPersonality=yes`, `RestrictNamespaces=yes`, `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`
-- Minimal `RestrictAddressFamilies=` and `LoadCredential=` for all secrets
-- `MemoryDenyWriteExecute=no` (documented explicitly because Node.js V8 JIT requires W+X mappings unless `--jitless` is passed to `node`)
-
-### Steps
-
-1. Preview or render parameterized unit files without `sudo` or modifying `/etc`:
-   ```bash
-   node bin/guard.mjs deploy init-systemd --dry-run
-   node bin/guard.mjs deploy init-systemd --render ./out-systemd --allowed-hosts approve.example.internal
-   ```
-2. Review the rendered units, run `node bin/guard.mjs deploy check-strict --config ./strict-check.json`, and then install on your target Linux host as root (`systemd-sysusers`, `systemd-tmpfiles --create`, `systemctl daemon-reload`, `systemctl enable --now`).
-
----
+`node bin/guard.mjs deploy init-systemd --render ./out-systemd --executor /opt/orimusu-executor/executor.mjs` renders adjusted copies of these files. Installing them needs root. Create the state as the service user with `guard pin http` before starting the service.
 
 ## 4. Fail-Closed Preflight Verification (`guard deploy check-strict`)
 
@@ -87,7 +51,9 @@ Every `.service` unit enforces:
 | `STRICT_ROOT_UID_FORBIDDEN` | `brokerUid` or `agentUid` is `0` (root) |
 | `STRICT_UID_COLLISION` | `brokerUid === agentUid` (no OS-user separation) |
 | `STRICT_DIR_PERMS_TOO_OPEN` | `stateDir` or `credentialsDir` has group/other bits set (must be `0700` or stricter) |
-| `STRICT_SECRET_PERMS_TOO_OPEN` | Secret file or `allowed_signers` has group/other/exec bits set (e.g. `0644`; must be `0400` or `0600`) |
+| `STRICT_SECRET_PERMS_TOO_OPEN` | Secret file or `allowed_signers` has group/other/exec bits set (e.g. `0644`; must be `0400` or `0600`). The one exception is `<stateDir>/mcp-gate/owner_signers`, the public-key list `guard pin http` writes as `0644`: it may be readable, never writable by group or others, and `mcp-gate` itself must be `0700` |
+| `STRICT_EXECUTOR_MISSING` / `STRICT_EXECUTOR_WRITABLE` | `executorPath` is not a regular file, or group or others can write it |
+| `STRICT_CHANNEL_BAD` | `channelDir` is not a directory shared read-only with its group (`0750` or `2750`) |
 | `STRICT_SYMLINK_ESCAPE` | Any symbolic link on credentials/state/secret paths or symlink traversal escaping the allowed root (checked via `lstat`, component walk, `realpath`, and `O_NOFOLLOW`) |
 | `STRICT_ALLOWED_SIGNERS_MISSING` / `_EMPTY` / `_INVALID` | Missing, empty, or malformed `allowed_signers` file |
 | `STRICT_REMOTE_PLAINTEXT_FORBIDDEN` | Non-loopback remote approval host without native TLS (`tlsCert` + `tlsKey`) or explicit `trustProxyHttps` + `trustedProxies` |
@@ -111,8 +77,10 @@ The sample describes the systemd host layout from section 3. It contains no secr
 | `agentUid` | integer | OS UID of the agent; must not be `0` (`10002`) |
 | `stateDir` | string | Broker state directory, must exist with mode `0700` or stricter (`/var/lib/orimusu-broker`) |
 | `credentialsDir` | string | Credentials directory, must exist with mode `0700` or stricter (`/etc/orimusu-broker/credentials`) |
-| `secretFiles` | array of strings | Secret files that must exist with mode `0400` or `0600` and must not be symlinks (`hmac_key`, `service_credentials.json`) |
-| `allowedSignersPath` | string | OpenSSH `allowed_signers` file, required, mode `0400` or `0600`, at least one valid signer line |
+| `secretFiles` | array of strings | Secret files that must exist with mode `0400` or `0600` and must not be symlinks (`service_token`) |
+| `allowedSignersPath` | string | The signer list the HTTP surface uses, `<stateDir>/mcp-gate/owner_signers`; required, at least one valid signer line |
+| `executorPath` | string | Optional: the executor module |
+| `channelDir` | string | Optional: the shared channel directory |
 | `remoteApproval` | object | Remote approval settings; the sample sets `enabled: false`. A non-loopback `host` needs native TLS (`tlsCert` + `tlsKey`) or `trustProxyHttps` with `trustedProxies` |
 | `env` | object | Deployment environment keys to audit for plaintext secrets; path-valued keys ending in `_FILE`, `_PATH` or `_DIR` are allowed |
 
@@ -122,16 +90,25 @@ Relative paths in the config are resolved against the current working directory,
 
 On a machine where the strict layout has not been created yet, the sample loads without error and the check reports `STRICT PREFLIGHT: FAIL` with one structured finding per missing directory or file (exit code `1`). That is the expected fail-closed result, not a broken sample. Copy the file, point the paths at your real deployment layout, and rerun it; the check exits `0` only when every invariant passes. A missing or unreadable config file exits `2` with `Failed to load strict config`.
 
----
+## 5. Verification scope
 
-## 5. Verification Scope (Verified Offline vs. Target Host Required)
+**Verified locally, without root (`node tools/run-tests.mjs --suite deploy`, repository-only):**
+- The start commands of both kits, with their paths moved to a scratch directory, run an executor that receives its credentials, through the shared channel.
+- The files the Dockerfile copies are enough to start the server, and `guard http-relay` in a separate network namespace reaches it.
+- Unsafe channel and credential directories are refused, credentials do not appear in output or state, and the pin covers both settings.
+- The kit files' hardening settings, `guard deploy` rendering and `check-strict`.
 
-**Verified locally and offline (`node tools/run-tests.mjs --suite deploy`):**
-- Static and parsed security invariant assertions on `deploy/docker/Dockerfile`, `deploy/docker/.dockerignore`, `deploy/docker/docker-compose.strict.yml`, and `deploy/docker/.env.example`.
-- Strict unit-file parser validation of every required hardening directive in `deploy/systemd/*.service`, `sysusers.conf`, and `tmpfiles.conf`.
-- End-to-end execution of `guard deploy check-strict`, `init-systemd --dry-run/--render`, and `init-docker --dry-run/--render`, including adversarial misconfiguration rejection tests (`0644` secrets, `0755` dirs, UID collisions, root UID, symlink escapes, missing `allowed_signers`, plaintext remote config, env secret leaks, prototype pollution).
+**Reference only, not verified:**
+- Building the image and running the Compose file on a Docker Engine, including volume ownership and the read-only mounts.
+- Starting the units under systemd and creating the users with `systemd-sysusers`.
+- Any operation with two real OS users, including whether the client group separation holds as intended.
+- Host firewalls and kernel or LSM policies. See [Limitations](LIMITATIONS.md) and [Security Model](SECURITY-MODEL.md).
 
-**Requires verification on your real production Linux host (not executed in offline CI):**
-- Running `docker compose up` against a live Docker Engine daemon to confirm runtime container boot, Docker secret mounts, and kernel namespace/seccomp isolation.
-- Running `systemd-analyze verify` and `systemctl start` on a real systemd-booted Linux host with root privileges (unprivileged container sandboxes without systemd PID 1 cannot create `/run/systemd/` or allocate system users).
-- Host-level firewall, kernel/AppArmor/SELinux policies, and physical/VM access controls. See [Limitations](LIMITATIONS.md) and [Security Model](SECURITY-MODEL.md).
+## 6. Separate OS users in a guard init workspace
+
+In the `strict` layout of `guard init --profile strict`, the Broker's state belongs to the Broker user. The MCP gate and the HTTP surface cannot be run there by the workspace owner or any other user:
+
+- The kill switch is in `DIR/broker/kill-switch`. A process that cannot read it treats it as broken, so every gate call and every HTTP proposal is refused (`KILL_SWITCH_STATE_CORRUPT`).
+- Such an entry also keeps its own information-flow store in `DIR/ifc`, apart from `DIR/broker/ifc`, and takes no `ifc`, `gate_safety` or tenant settings from `broker/guard-broker.json`. It prints a `GUARD_WARNING` saying so when it starts.
+
+These stores are private to one OS user, and there is no supported way to share them across users. Run the MCP gate or the HTTP surface as the user that owns the whole state directory, as these kits do. This section was established by reading the code; it was not run with two users.

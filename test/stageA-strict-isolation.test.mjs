@@ -8,6 +8,7 @@ import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createHttpSurfaceServer } from '../src/http/http-surface.mjs';
+import { fixtureSigner, pinnedExecutor } from './helpers/http-pin.mjs';
 import {
   buildStrictBwrapArgs,
   createUnixSocketHttpBridge,
@@ -79,7 +80,7 @@ test('Stage A-1 [L5-06]: Real bwrap strict sandbox blocks 100% of direct file/sy
   const keyFile = join(brokerDir, 'ed25519-private.pem');
   const auditFile = join(gateDir, 'dlp-audit.jsonl');
   const witnessFile = join(brokerDir, 'dlp-witness.json');
-  const taintFile = join(gateDir, 'ifc-taint.json');
+  const taintFile = join(brokerDir, 'ifc-fixture.json');
   const budgetFile = join(gateDir, 'budget-state.json');
 
   const secretContent = 'TOP_SECRET_BROKER_CREDENTIAL_9f8e7d6c';
@@ -98,16 +99,14 @@ test('Stage A-1 [L5-06]: Real bwrap strict sandbox blocks 100% of direct file/sy
 
   // Configure real Broker HTTP Surface gate config inside brokerDir/mcp-gate/gate.json
   const signersPath = join(brokerDir, 'allowed_signers');
-  writeFileSync(signersPath, 'owner ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n', { mode: 0o600 });
+  writeFileSync(signersPath, fixtureSigner(brokerDir, 'owner@local'), { mode: 0o600 });
   writeFileSync(
     join(gateDir, 'gate.json'),
     JSON.stringify({
       format: 'immune-guard-mcp-gate-v1',
       principal: 'owner@local',
       owner_signers: signersPath,
-      upstreams: {
-        payments: { command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'] },
-      },
+      upstreams: {},
       classes: {
         'payments/pay': 'LOGGED',
         '*': 'DENY',
@@ -128,11 +127,12 @@ test('Stage A-1 [L5-06]: Real bwrap strict sandbox blocks 100% of direct file/sy
   const symlinkEscapePath = join(agentDir, 'escape-secret-link');
   symlinkSync(secretFile, symlinkEscapePath);
 
+  const executorModule = pinnedExecutor(brokerDir, 'export async function execute(req) { return { ok: true, executed_tool: req.tool, amount: req.args.amount }; }\n');
   const srv = createHttpSurfaceServer({
     dir: brokerDir,
     host: '127.0.0.1',
     port: 0,
-    executor: async (req) => ({ ok: true, executed_tool: req.tool, amount: req.args.amount }),
+    executorModule,
   });
   const started = await srv.start();
   const brokerToken = srv.getToken();

@@ -142,6 +142,8 @@ function readAll(fs,fd,size){
   while(n<size){const r=fs.readSync(fd,buf,n,size-n,n);if(r<=0)break;n+=r;}
   return n===size?buf:null;
 }
+/** check stored bytes -> {ok, last_h, code?} */
+export function checkBlockStoreBytes(buf){const r=replay(buf,DEFAULT_CAPS);return r.code?{ok:false,code:r.code}:{ok:true,last_h:r.state.lastH};}
 /** Opens (or creates) the block store. cfgStore = config.block_store {path,dir,exists}. Never throws: {ok:true,store} | {ok:false,rc:2,code,stderr}. */
 export function openBlockStoreCore(cfgStore,env){
   const refuse=(code)=>({ok:false,rc:2,code,stderr:code+'\n'});

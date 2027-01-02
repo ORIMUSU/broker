@@ -1,5 +1,7 @@
 # ORIMUSU Broker Stage A-1: Performance Benchmark (`light` vs `strict`)
 
+> The `strict` rows here measure the optional `bwrap` agent sandbox, not the separate-OS-user layout of `guard init --profile strict`.
+
 This report records reproducible throughput and latency measurements comparing the `light` profile (same-namespace loopback HTTP) against the `strict` profile (real Linux `bwrap` mount/PID/IPC/user/network namespace isolation communicating exclusively over a mounted Unix domain socket `/run/broker/broker.sock`).
 
 ## Environment
@@ -32,7 +34,9 @@ This report records reproducible throughput and latency measurements comparing t
 |---|---:|---:|---:|---:|---:|---:|
 | Cold `bwrap` + Node.js process spawn | 25 | 24.1 | 35.411 | 43.57 | 45.619 | 36.745 |
 
-## Reproduction Command
+## Reproduction Command (source checkout)
+
+`tools/bench-stageA.mjs` is repository-only and is not in the release package.
 
 ```bash
 node tools/bench-stageA.mjs --n 200 --warmup 20 --spawn-n 25

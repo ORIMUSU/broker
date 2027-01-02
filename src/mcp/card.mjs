@@ -13,6 +13,7 @@
 //   AUTO in any other shape, for any other tool, or any other decision -> LATCH (no execution without a card for a Broker operation)
 //   APPROVE but the card is not what the Broker path makes (no BROKER_OPERATION reason, unparsable statement, nonce mismatch,
 //   missing / bad bind_sha256, bad expiry, target or body not the one declared from the args)  -> refused + the card is WITHDRAWN
+import {readbackOf} from './outcome-view.mjs';
 import {parseStrict} from './strict-json.mjs';
 import {safeCode,CODE_RE} from './result.mjs';
 import {HEX64,canon,sha256} from './canon.mjs';
@@ -31,12 +32,13 @@ function firstCode(reasons){
  *          |{kind:'executed',attemptRef:string}|{kind:'unknown',code:string,attemptRef:string}}
  */
 /** the Guard's answer for a logged git.push (no card): exactly one of the two shapes the Guard builds, else LATCH */
+const rb=(x)=>x.verification!==undefined?{verification:readbackOf(x.verification)}:{};
 function loggedRun(res){
   const lg=res.logged;
   const ref=lg&&typeof lg==='object'&&!Array.isArray(lg)&&typeof lg.attempt_ref==='string'&&/^[0-9a-f]{12}$/.test(lg.attempt_ref)?lg.attempt_ref:null;
   if(!ref||res.pending!==undefined)return {kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};
-  if(lg.outcome==='DELIVERED'&&res.reasons.length===1)return {kind:'executed',attemptRef:ref};
-  if(lg.outcome==='UNKNOWN'&&res.reasons.length===2&&res.reasons[1]==='UNKNOWN_DELIVERY')return {kind:'unknown',code:'UNKNOWN_DELIVERY',attemptRef:ref};
+  if(lg.outcome==='DELIVERED'&&res.reasons.length===1)return {kind:'executed',attemptRef:ref,...rb(lg)};
+  if(lg.outcome==='UNKNOWN'&&res.reasons.length===2&&res.reasons[1]==='UNKNOWN_DELIVERY')return {kind:'unknown',code:'UNKNOWN_DELIVERY',attemptRef:ref,...rb(lg)};
   return {kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};
 }
 /** the Guard's answer for a grant run (no card): exactly the two shapes the Guard builds, for the grant id this call named, else LATCH */
@@ -44,8 +46,8 @@ function grantRun(res,grantId){
   const g=res.grant;
   const ref=g&&typeof g==='object'&&!Array.isArray(g)&&typeof g.attempt_ref==='string'&&/^[0-9a-f]{12}$/.test(g.attempt_ref)?g.attempt_ref:null;
   if(!ref||res.pending!==undefined||g.grant_id!==grantId)return {kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};
-  if(g.outcome==='DELIVERED'&&res.reasons.length===1)return {kind:'executed',attemptRef:ref,grantId};
-  if(g.outcome==='UNKNOWN'&&res.reasons.length===2&&res.reasons[1]==='UNKNOWN_DELIVERY')return {kind:'unknown',code:'UNKNOWN_DELIVERY',attemptRef:ref,grantId};
+  if(g.outcome==='DELIVERED'&&res.reasons.length===1)return {kind:'executed',attemptRef:ref,grantId,...rb(g)};
+  if(g.outcome==='UNKNOWN'&&res.reasons.length===2&&res.reasons[1]==='UNKNOWN_DELIVERY')return {kind:'unknown',code:'UNKNOWN_DELIVERY',attemptRef:ref,grantId,...rb(g)};
   return {kind:'latch',code:'UNEXPECTED_GUARD_DECISION'};
 }
 export function interpretGuardResult(res,{entry,args,now,grantId}){
@@ -81,6 +83,9 @@ export function interpretGuardResult(res,{entry,args,now,grantId}){
     if(tf.contentArg){const pv=st.preview;if(!pv||typeof pv!=='object'||pv.text!==args[tf.contentArg])return badCard('CARD_BODY_MISMATCH');}
   }
   if(st.preview_sha256!==undefined&&(typeof st.preview_sha256!=='string'||!HEX64.test(st.preview_sha256)))return badCard('CARD_UNVERIFIABLE');
+  if(st.preview_obj!==undefined){const c=st.preview_obj&&st.preview_obj.core_fields;
+    let good=false;try{good=!!c&&sha256(canon(st.preview_obj))===st.preview_sha256&&c.op_kind===st.op_kind&&c.target_id===targetId;}catch{}
+    if(!good)return badCard('CARD_UNVERIFIABLE');}
   const bindSha=noBind?sha256(canon({no_broker_bind:true,target_id:targetId,preview_sha256:sha256(String(st.preview.text))})):st.bind_sha256;
   return {kind:'card',nonce,expiresAtMs:expMs,expires_at:new Date(expMs).toISOString(),targetId,brokerBindSha256:bindSha,...(typeof st.preview_sha256==='string'?{preview_sha256:st.preview_sha256}:{})};
 }

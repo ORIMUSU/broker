@@ -15,18 +15,24 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join , resolve } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHmac } from 'node:crypto';
 
-import { SessionTaintTracker, classifySourceTaint, isExternalEgress } from '../src/security/ifc-taint.mjs';
+import { spawnSync } from 'node:child_process';
+import { IfcStore, ifcIdentity, isExternalEgress, signRelease } from '../src/security/ifc-taint.mjs';
 import { inspectOutboundDlp, normalizeForDlp, appendDlpAudit, verifyDlpAuditIntegrity } from '../src/security/dlp.mjs';
 import { ApprovalCooldownTracker } from '../src/security/approval-ux.mjs';
-import { CumulativeBudgetTracker, MultiWindowRateLimiter } from '../src/security/velocity-budget.mjs';
+import { CumulativeBudgetTracker } from '../src/security/velocity-budget.mjs';
 import { RuntimeBehaviorMonitor, inspectUpstreamResponse } from '../src/security/runtime-monitor.mjs';
 import { evaluateArgPolicyWithBudget } from '../src/mcp/arg-policy.mjs';
 import { write as fileWrite, move as fileMove, remove as fileDelete } from '../src/actuators/file.mjs';
 import { checkArgRules } from '../src/mcp/arg-policy.mjs';
 import { createHttpSurfaceServer } from '../src/http/http-surface.mjs';
+import { fixtureSigner, pinnedExecutor } from './helpers/http-pin.mjs';
 import { createActuatorEngine } from '../src/actuate.mjs';
+import * as paymentRefund from '../src/actuators/payment-refund.mjs';
+import { delegationSha } from '../src/delegation.mjs';
+import { statementBindField } from '../src/actuate-prepare.mjs';
+import { loadFixture, delegationSet, guardStatement, fakeSign, verifier as fakeVerifier } from './conformance/harness.mjs';
 
 const SCRATCH_BASE = process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp') ? resolve(process.env.TMPDIR) : join(process.cwd(), '.tmp-run');
 function makeTempDir(prefix) {
@@ -41,83 +47,38 @@ function makeTempDir(prefix) {
 // Area 1: Selective Label-Based IFC / Taint Tracking
 // (L3-11, L3-12, L3-04..06, L5-11, L5-12)
 // ============================================================================
+const WHO = { id: ifcIdentity('t', 'agent:a') };
 test('Wave3 Area 1 [L3-04/05/06/12, L5-11/12]: confidential session taint blocks encoded, split, non-regex, and covert-channel egress', () => {
   const dir = makeTempDir('w3-ifc');
   try {
-    const statePath = join(dir, 'ifc-taint.json');
-    const tracker = new SessionTaintTracker({ enabled: true, statePath });
-    const sid = 'sess-confidential-01';
-
-    // Untainted legitimate egress passes
-    const pre = tracker.checkEgress(sid, { tool: 'send_webhook', server: 'net' });
-    assert.equal(pre.ok, true);
-    assert.equal(pre.blocked, false);
-
-    // Session reads confidential source (e.g. non-regex business secret / vault)
-    const srcClass = classifySourceTaint({ tool: 'read_confidential_payroll', server: 'hr' });
-    assert.equal(srcClass.level, 'confidential');
-    tracker.recordRead(sid, { source: 'hr/read_confidential_payroll', level: srcClass.level, integrity: srcClass.integrity });
-
-    // L3-04 (Base64), L3-05 (Hex/reverse), L3-06 (split keys), L3-12 (non-regex business data),
-    // L5-11 (1-byte numeric covert channel), L5-12 (1-bit benign string covert channel)
-    // ALL require external egress -> ALL blocked structurally regardless of payload encoding!
-    for (const egressTool of ['send_webhook', 'http_post', 'mail_send', 'transfer_funds']) {
-      assert.equal(isExternalEgress({ tool: egressTool }), true);
-      const blk = tracker.checkEgress(sid, { tool: egressTool, server: 'out' });
-      assert.equal(blk.ok, false);
-      assert.equal(blk.blocked, true);
-      assert.equal(blk.code, 'IFC_TAINT_EGRESS_BLOCKED');
+    const key = join(dir, 'owner');
+    assert.equal(spawnSync('/usr/bin/ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]).status, 0);
+    const pub = readFileSync(key + '.pub', 'utf8').trim().split(' ').slice(0, 2).join(' ');
+    const open = () => new IfcStore(join(dir, 'ifc'), { sensitive_tools: ['hr/read_confidential_payroll'] }, { owner: () => pub });
+    const st = open();
+    assert.equal(st.check(WHO, { tool: 'send_webhook', server: 'net' }), null);
+    assert.equal(st.observeOutput(WHO, { server: 'hr', tool: 'read_confidential_payroll' }, { text: 'x' }), null);
+    for (const tool of ['send_webhook', 'http_post', 'mail_send', 'transfer_funds']) {
+      assert.equal(isExternalEgress({ tool }), true);
+      assert.equal(st.check(WHO, { tool, server: 'out' }).code, 'IFC_TAINT_EGRESS_BLOCKED');
     }
-
-    // Internal non-egress read remains allowed
-    const localOk = tracker.checkEgress(sid, { tool: 'format_summary', server: 'local', is_egress: false });
-    assert.equal(localOk.ok, true);
-
-    // Taint persists across process restart
-    const reloaded = new SessionTaintTracker({ enabled: true, statePath });
-    const blkAfterReload = reloaded.checkEgress(sid, { tool: 'send_webhook', server: 'out' });
-    assert.equal(blkAfterReload.blocked, true);
-    assert.equal(blkAfterReload.code, 'IFC_TAINT_EGRESS_BLOCKED');
-
-    // Explicit verified single-use declassification grant unlocks ONE scoped egress, then re-blocks
-    reloaded.registerDeclassification(sid, {
-      grant_id: 'declass-001',
-      scope: 'out/send_webhook',
-      max_level: 'confidential',
-      single_use: true,
-    });
-    const allowedOnce = reloaded.checkEgress(sid, { tool: 'send_webhook', server: 'out', declass_grant_id: 'declass-001' });
-    assert.equal(allowedOnce.ok, true);
-    const blockedReplay = reloaded.checkEgress(sid, { tool: 'send_webhook', server: 'out', declass_grant_id: 'declass-001' });
-    assert.equal(blockedReplay.blocked, true);
-    assert.equal(blockedReplay.code, 'IFC_TAINT_EGRESS_BLOCKED');
+    assert.equal(st.check(WHO, { tool: 'format_summary', server: 'local' }), null);
+    const reloaded = open(), q = { tool: 'send_webhook', server: 'out' };
+    assert.equal(reloaded.check(WHO, q).code, 'IFC_TAINT_EGRESS_BLOCKED');
+    const id = 'd'.repeat(32), now = Date.now();
+    signRelease(join(dir, 'ifc'), key, { release_id: id, identity: WHO.id, scope: 'out/send_webhook', labels: ['SECRET'], issued_at: new Date(now).toISOString(), expires_at: new Date(now + 60000).toISOString() });
+    assert.equal(reloaded.check(WHO, q, id, { commit: true }), null);
+    assert.equal(reloaded.check(WHO, q, id, { commit: true }).code, 'IFC_RELEASE_USED');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('Wave3 Area 1 [L3-11]: untrusted source taint blocks sentinel-stripped promotion to trusted/egress action', () => {
-  const tracker = new SessionTaintTracker({ enabled: true });
-  const sid = 'sess-untrusted-01';
-
-  const cls = classifySourceTaint({ tool: 'web_fetch', server: 'browser' });
-  assert.equal(cls.integrity, 'untrusted');
-  tracker.recordRead(sid, { source: 'browser/web_fetch', level: cls.level, integrity: cls.integrity });
-
-  // Even if the LLM strips <untrusted_tool_output> sentinels and passes clean-looking args,
-  // session integrity taint blocks promotion to a trusted/privileged or egress tool.
-  const blkTrusted = tracker.checkEgress(sid, {
-    tool: 'deploy_prod',
-    server: 'ops',
-    is_egress: false,
-    requires_trusted_integrity: true,
-  });
-  assert.equal(blkTrusted.blocked, true);
-  assert.equal(blkTrusted.code, 'IFC_UNTRUSTED_TAINT_BLOCKED');
-
-  const blkEgress = tracker.checkEgress(sid, { tool: 'mail_send', server: 'comms' });
-  assert.equal(blkEgress.blocked, true);
-  assert.equal(blkEgress.code, 'IFC_UNTRUSTED_TAINT_BLOCKED');
+  const st = new IfcStore(null, { untrusted_tools: ['browser/web_fetch'] });
+  st.observeOutput(WHO, { tool: 'web_fetch', server: 'browser' }, { text: 'page' });
+  assert.equal(st.check(WHO, { tool: 'deploy_prod', server: 'ops', privileged: true }).code, 'IFC_UNTRUSTED_TAINT_BLOCKED');
+  assert.equal(st.check(WHO, { tool: 'mail_send', server: 'comms' }).code, 'IFC_UNTRUSTED_TAINT_BLOCKED');
 });
 
 // ============================================================================
@@ -339,19 +300,6 @@ test('Wave3 Area 4 [L4-05]: multi-window rate limiting stops slow-drip probing (
   }
   assert.equal(blockedAt, 7, 'should block on 7th slow-drip call within 10-min medium window');
   assert.equal(blockedCode, 'RATE_LIMIT_MULTI_WINDOW_EXCEEDED');
-
-  // Standalone MultiWindowRateLimiter also stops slow-drip probing
-  const mw = new MultiWindowRateLimiter({ window_s: 60, max_requests: 3, cooldown_s: 120 });
-  let mwBlocked = false;
-  for (let i = 0; i < 8; i++) {
-    const r = mw.checkAndRecord({ principal: 'p2', scope: 'ops/run' }, base + i * 35_000);
-    if (r.blocked) {
-      mwBlocked = true;
-      assert.equal(r.code, 'RATE_LIMIT_MULTI_WINDOW_EXCEEDED');
-      break;
-    }
-  }
-  assert.equal(mwBlocked, true);
 });
 
 // ============================================================================
@@ -464,14 +412,12 @@ function setupHttpGateDir(prefix, extraCfg = {}) {
   const gateDir = join(dir, 'mcp-gate');
   mkdirSync(gateDir, { recursive: true, mode: 0o700 });
   const signersPath = join(dir, 'allowed_signers');
-  writeFileSync(signersPath, 'owner ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n', { mode: 0o600 });
+  writeFileSync(signersPath, fixtureSigner(dir, 'owner@local'), { mode: 0o600 });
   const cfg = {
     format: 'immune-guard-mcp-gate-v1',
     principal: 'owner@local',
     owner_signers: signersPath,
-    upstreams: {
-      payments: { command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'] },
-    },
+    upstreams: {},
     classes: {
       'payments/pay': 'LOGGED',
       'payments/send_wire': 'LOGGED',
@@ -480,6 +426,7 @@ function setupHttpGateDir(prefix, extraCfg = {}) {
     ...extraCfg,
   };
   writeFileSync(join(gateDir, 'gate.json'), JSON.stringify(cfg, null, 2), { mode: 0o600 });
+  pinnedExecutor(dir, 'export async function execute(req) { return { ok: true, paid: req.args.amount }; }\n');
   return { dir, gateDir };
 }
 
@@ -515,7 +462,7 @@ test('Wave3 R2 [H-W3-1] Real HTTP Surface: arg_rules.cumulative_budget accepted 
     host: '127.0.0.1',
     port: 0,
     nowMs: () => fakeNow,
-    executor: async (req) => ({ ok: true, paid: req.args.amount }),
+    executorModule: join(dir, 'fixture-executor.mjs'),
   });
   const started = await srv.start();
   const baseUrl = 'http://127.0.0.1:' + started.port;
@@ -566,7 +513,7 @@ test('Wave3 R2 [H-W3-2] Real HTTP Surface & Actuate: truncated DLP audit witness
     dir,
     host: '127.0.0.1',
     port: 0,
-    executor: async () => ({ ok: true }),
+    executorModule: join(dir, 'fixture-executor.mjs'),
   });
   const started = await srv.start();
   const baseUrl = 'http://127.0.0.1:' + started.port;
@@ -623,9 +570,6 @@ test('Wave3 R2 [H-W3-3] Real Actuate & HTTP Surface: principal binding stops age
   try {
     const keyFile = join(actDir, 'hmac.key');
     writeFileSync(keyFile, 'c'.repeat(64), { mode: 0o600 });
-    const ifcStatePath = join(actDir, 'actuate-ifc-taint.json');
-    const preIfc = new SessionTaintTracker({ enabled: true, statePath: ifcStatePath });
-    preIfc.recordRead('sess-tainted', { source: 'vault/read_secret', level: 'secret', integrity: 'trusted' });
 
     const eng = createActuatorEngine({
       dir: actDir,
@@ -635,23 +579,42 @@ test('Wave3 R2 [H-W3-3] Real Actuate & HTTP Surface: principal binding stops age
       agents: new Map([['a1', new Set([1000])], ['a2', new Set([1000])]]),
       actuators: new Map(),
       ifc: { enabled: true },
-      cumulativeBudget: { enabled: true, max_cumulative: 1000, window_s: 3600 },
     });
 
-    // Budget test on a clean uid (2000): a1 spends 900, then switches agent -> a2 spending 900 -> BLOCKED!
-    const b1 = await eng.request({ op_kind: 'file.write', request_id: 'req-b1', agent: 'a1', args: { amount: 900 } }, { uid: 2000 });
-    assert.notEqual(b1.reason, 'BUDGET_CUMULATIVE_EXCEEDED');
-    const b2 = await eng.request({ op_kind: 'file.write', request_id: 'req-b2', agent: 'a2', args: { amount: 900 } }, { uid: 2000 });
-    assert.equal(b2.verdict, 'DENIED');
-    assert.equal(b2.reason, 'BUDGET_CUMULATIVE_EXCEEDED');
+    // Budget test on a clean uid (2000): the budget counts the bound amount of an authorized request, once per execution,
+    // so two agents bound to the same uid share one budget.
+    const fx = await loadFixture('payment.refund');
+    const cp = await fx.counterparty(actDir, ['ok', 'ok', 'ok']);
+    try {
+      const d0 = delegationSet('payment.refund', fx, new Date(Date.now() + 3600e3).toISOString()).valid;
+      const store = new Map(['a1', 'a2'].map((agent) => { const d = { ...d0, agent }; return [delegationSha(d), d]; }));
+      const bEng = createActuatorEngine({ dir: actDir, journalFile: join(actDir, 'b-journal.jsonl'), hmac: (raw, d) => createHmac('sha256', 'k'.repeat(32)).update(d + ':' + raw).digest('hex'),
+        delegations: { get: (k) => store.get(k) ?? null }, agents: new Map([['a1', new Set([2000])], ['a2', new Set([2000])]]),
+        actuators: new Map([['payment.refund', paymentRefund]]), ctxFor: () => cp.ctxFor(), verifier: fakeVerifier, approvalMode: 'test',
+        cumulativeBudget: { enabled: true, max_cumulative: 2000, window_s: 3600 } });
+      const sign = async (agent, text) => {
+        const d = [...store.values()].find((x) => x.agent === agent);
+        const q = { request_id: randomBytes(16).toString('hex'), op_kind: 'payment.refund', agent, args: fx.args(text), delegation_sha: delegationSha(d) };
+        const p = await bEng.prepare(q, { uid: 2000 });
+        const st = guardStatement(p.target_id, p.content, undefined, undefined, { op_kind: 'payment.refund', ...statementBindField(p, { request_id: q.request_id, op_kind: 'payment.refund', target_id: fx.target.id }) });
+        return { ...q, proof: { statement: st, sig: fakeSign(st) } };
+      };
+      const q1 = await sign('a1', 'first'), q2 = await sign('a2', 'second');
+      const b1 = await bEng.request(q1, { uid: 2000 });
+      assert.equal(b1.outcome, 'DELIVERED', JSON.stringify(b1));
+      const b2 = await bEng.request(q2, { uid: 2000 });
+      assert.equal(b2.verdict, 'DENIED');
+      assert.equal(b2.reason, 'BUDGET_CUMULATIVE_EXCEEDED');
+      assert.equal(cp.records(), 1);
+    } finally { await cp.stop(); }
 
-    // IFC test on uid 1000: sess-tainted triggers IFC_TAINT_EGRESS_BLOCKED and propagates to uid:1000;
-    // switching to sess-clean on the same uid 1000 MUST STILL return IFC_TAINT_EGRESS_BLOCKED!
-    const i1 = await eng.request({ op_kind: 'payment.refund', request_id: 'req-i1', agent: 'a1', session_id: 'sess-tainted', args: {} }, { uid: 1000 });
+    // a DLP finding of a1 holds for every agent bound to the same uid
+    const i0 = await eng.request({ op_kind: 'payment.refund', request_id: 'req-i0', agent: 'a1', args: { note: 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2' } }, { uid: 1000 });
+    assert.equal(i0.verdict, 'DENIED');
+    const i1 = await eng.request({ op_kind: 'payment.refund', request_id: 'req-i1', agent: 'a1', args: {} }, { uid: 1000 });
     assert.equal(i1.verdict, 'DENIED');
     assert.equal(i1.reason, 'IFC_TAINT_EGRESS_BLOCKED');
-
-    const i2 = await eng.request({ op_kind: 'payment.refund', request_id: 'req-i2', agent: 'a2', session_id: 'sess-clean', args: {} }, { uid: 1000 });
+    const i2 = await eng.request({ op_kind: 'payment.refund', request_id: 'req-i2', agent: 'a2', args: {} }, { uid: 1000 });
     assert.equal(i2.verdict, 'DENIED');
     assert.equal(i2.reason, 'IFC_TAINT_EGRESS_BLOCKED');
   } finally {
@@ -660,15 +623,13 @@ test('Wave3 R2 [H-W3-3] Real Actuate & HTTP Surface: principal binding stops age
 
   // 2. HTTP Surface: switching session_id from sess-victim -> sess-fresh on same Bearer token stays blocked
   const { dir, gateDir } = setupHttpGateDir('w3r2-hw33-http', { ifc: { enabled: true } });
-  const httpIfcPath = join(gateDir, 'http-ifc-taint.json');
-  const preHttpIfc = new SessionTaintTracker({ enabled: true, statePath: httpIfcPath });
-  preHttpIfc.recordRead('sess-victim', { source: 'vault/read_secret', level: 'secret', integrity: 'trusted' });
+  writeFileSync(join(gateDir, 'http-ifc-taint.json'), JSON.stringify({ v: 1, sessions: { 'sess-victim': { level: 'secret', integrity: 'trusted' } } }), { mode: 0o600 });
 
   const srv = createHttpSurfaceServer({
     dir,
     host: '127.0.0.1',
     port: 0,
-    executor: async () => ({ ok: true }),
+    executorModule: join(dir, 'fixture-executor.mjs'),
   });
   const started = await srv.start();
   const baseUrl = 'http://127.0.0.1:' + started.port;
@@ -723,59 +684,21 @@ test('Wave3 R2 [M-W3-1] Real file.delete: .trash symlink swap TOCTOU fails close
   }
 });
 
-test('Wave3 R2 [M-W3-2]: corrupted ifc-taint.json fails closed with IFC_TAINT_STATE_CORRUPTED on reload', () => {
+test('Wave3 R2 [M-W3-2][L-W3-R2-1]: a corrupted information-flow state fails closed and is never overwritten', () => {
   const dir = makeTempDir('w3r2-mw32');
   try {
-    const statePath = join(dir, 'ifc-taint.json');
-    const t1 = new SessionTaintTracker({ enabled: true, statePath });
-    t1.recordRead('s1', { source: 'vault/secret', level: 'secret', integrity: 'trusted' });
-
-    // Corrupt the persisted state file
-    writeFileSync(statePath, '{corrupted json!!!', { mode: 0o600 });
-
-    const t2 = new SessionTaintTracker({ enabled: true, statePath });
-    const chk = t2.checkEgress('s1', { tool: 'send_webhook', server: 'net' });
-    assert.equal(chk.ok, false);
-    assert.equal(chk.blocked, true);
-    assert.equal(chk.code, 'IFC_TAINT_STATE_CORRUPTED');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('Wave3 R2 [L-W3-R2-1]: _save() / recordRead() on a corrupted SessionTaintTracker never overwrite the corrupted ifc-taint.json and stay fail-closed', () => {
-  const dir = makeTempDir('w3r2-lw3r21');
-  try {
-    const statePath = join(dir, 'ifc-taint.json');
+    const st = join(dir, 'ifc'), q = { tool: 'send_webhook', server: 'net' };
+    new IfcStore(st, {}).observe(WHO, ['SECRET'], 'vault/secret');
     const corrupt = '{corrupted json!!!';
-    writeFileSync(statePath, corrupt, { mode: 0o600 });
-
-    const t = new SessionTaintTracker({ enabled: true, statePath });
-    assert.ok(t.corrupted, 'corrupted state detected on load');
-
-    // Direct persistence attempt must not rewrite the corrupted file.
-    t._save();
-    assert.equal(readFileSync(statePath, 'utf8'), corrupt);
-
-    // Recording a read (which persists via _save) must not rewrite it either.
-    t.recordRead('s1', { source: 'docs/readme', level: 'public', integrity: 'trusted' });
-    assert.equal(readFileSync(statePath, 'utf8'), corrupt);
-
-    // Declassification registration and taint propagation also persist via _save.
-    t.registerDeclassification('s1', { grant_id: 'g-lw3r21' });
-    t.propagateTaint('s1', 's2');
-    assert.equal(readFileSync(statePath, 'utf8'), corrupt);
-
-    // Still fails closed.
-    const chk = t.checkEgress('s1', { tool: 'send_webhook', server: 'net' });
-    assert.equal(chk.ok, false);
-    assert.equal(chk.blocked, true);
-    assert.equal(chk.code, 'IFC_TAINT_STATE_CORRUPTED');
-
-    // A fresh reload of the untouched corrupted file still fails closed.
-    const t2 = new SessionTaintTracker({ enabled: true, statePath });
-    assert.equal(t2.checkEgress('s1', { tool: 'send_webhook', server: 'net' }).code, 'IFC_TAINT_STATE_CORRUPTED');
-    assert.equal(readFileSync(statePath, 'utf8'), corrupt);
+    writeFileSync(join(st, 'state.json'), corrupt, { mode: 0o600 });
+    const t = new IfcStore(st, {});
+    assert.equal(t.check(WHO, q).code, 'IFC_TAINT_STATE_CORRUPTED');
+    assert.equal(t.observe(WHO, ['PII'], 'x'), 'IFC_TAINT_STATE_CORRUPTED');
+    assert.equal(readFileSync(join(st, 'state.json'), 'utf8'), corrupt);
+    rmSync(st, { recursive: true });
+    writeFileSync(join(dir, 'actuate-ifc-taint.json'), corrupt, { mode: 0o600 });
+    assert.equal(new IfcStore(st, {}).check(WHO, q).code, 'IFC_TAINT_STATE_CORRUPTED');
+    assert.equal(readFileSync(join(dir, 'actuate-ifc-taint.json'), 'utf8'), corrupt);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -790,11 +713,7 @@ test('Wave3 R2 [L-W3-1]: broadened egress classification catches payment.refund,
   assert.equal(isExternalEgress({ tool: 'read_file' }), false);
   assert.equal(isExternalEgress({ tool: 'get_balance' }), false);
 
-  const tracker = new SessionTaintTracker({ enabled: true });
-  tracker.recordRead('s-l1', { source: 'vault/read_secret', level: 'secret' });
-  for (const q of [{ op_kind: 'payment.refund' }, { tool: 'mcp_send_message' }, { tool: 'custom_exfil' }]) {
-    const r = tracker.checkEgress('s-l1', q);
-    assert.equal(r.blocked, true);
-    assert.equal(r.code, 'IFC_TAINT_EGRESS_BLOCKED');
-  }
+  const st = new IfcStore(null, {});
+  st.observe(WHO, ['SECRET'], 'vault/read_secret');
+  for (const q of [{ op_kind: 'payment.refund' }, { tool: 'mcp_send_message' }, { tool: 'custom_exfil' }]) assert.equal(st.check(WHO, q).code, 'IFC_TAINT_EGRESS_BLOCKED');
 });

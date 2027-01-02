@@ -21,14 +21,17 @@
 // Refused before anything is sent: GIT_FORCE_REFUSED (force flag or a "+" in the ref), GIT_UNKNOWN_REF, GIT_CREATE_REFUSED (a new ref
 // that is protected or not matched by ref_patterns), GIT_REF_MISSING (no such ref and no create), GIT_REF_EXISTS (create for a ref
 // that exists), GIT_BUNDLE_BAD (not base64, too large, fails verify or fsck, prerequisites missing), GIT_BUNDLE_NO_COMMIT (new_sha
-// is not a head of the bundle), GIT_NOT_FAST_FORWARD, GIT_TOO_MANY_COMMITS / GIT_TOO_MANY_FILES, and every https check of git-common.mjs.
+// is not a head of the bundle), GIT_NOT_FAST_FORWARD, GIT_TOO_MANY_COMMITS / GIT_TOO_MANY_FILES, GIT_SCAN_TOO_LARGE (more new content than the DLP scan reads), and every https check of git-common.mjs.
 // A new_sha that is already on the ref resolves (so a repeated request is matched to its earlier attempt) and runs nothing
 // (NOT_SENT GIT_ALREADY_ON_REF). execute() re-imports the bundle, checks the remote tip again right before the push (TOCTOU) and pushes
 // <new_sha>:<ref> without force; a lost answer is UNKNOWN unless the ref is read back unchanged.
+import {unsent,builtin,publishes} from './unsent.mjs';
 import {createHash,randomBytes} from 'node:crypto';
 import {readFileSync,writeFileSync,lstatSync,realpathSync,existsSync,rmSync,openSync,writeSync,fsyncSync,closeSync,constants as FC} from 'node:fs';
+import {actuatorConfig} from './config.mjs';
 import {join,isAbsolute} from 'node:path';
 import {GIT,SHA_RE,gitA,runA,httpsRemote,netA,lsParse} from './git-common.mjs';
+import {scanPush} from './git-push-scan.mjs';
 import {parseRefPolicy,loggedRefMatch,refNameOk,isProtectedRef} from './git-ref-policy.mjs';
 const sha=(s)=>createHash('sha256').update(s).digest('hex');
 export const meta=Object.freeze({op_kind:'git.push_commits',reversible:false,widens_authority:false,target_ns:Object.freeze(['git-commits:']),tool:'git_push_commits',target_kind:'git_ref',
@@ -48,7 +51,7 @@ const B64_RE=/^[A-Za-z0-9+/]+={0,2}$/;
 const PPATH_RE=/^[A-Za-z0-9._-][A-Za-z0-9._\/-]{0,199}$/;
 /** the raw config object (inline ctx.config, else <cwd>/actuator-config/git.push_commits.json) or null */
 function rawConf(ctx){let c=ctx&&ctx.config&&(typeof ctx.config.bare==='string'||ctx.config.remote!==undefined)?ctx.config:null;
-  if(!c){try{c=JSON.parse(readFileSync(join(process.cwd(),'actuator-config','git.push_commits.json'),'utf8'));}catch{return null;}}
+  if(!c){c=actuatorConfig('git.push_commits',null);if(!c)return null;}
   return c&&typeof c==='object'&&!Array.isArray(c)?c:null;}
 /** the ref part of the config (no git, no network): {ok:true,...} | {ok:false,code} */
 function parsePolicy(c){
@@ -205,11 +208,13 @@ export async function resolveTarget(req,ctx){
     const pv=previewText(a.ref,a.new_sha,d,{create,upToDate});
     const files_sha256=sha(JSON.stringify(d.files.map((f)=>[f.status,f.path,f.add,f.del])));
     const where=c.https?{remote:c.url}:{bare:c.bare};
-    return {ok:true,plan:{target_kind:meta.target_kind,target_id:'git-commits:'+a.ref,
+    const plan={target_kind:meta.target_kind,target_id:'git-commits:'+a.ref,
       facts:{chars:d.chars,commits:d.commits,files:d.files.length,insertions:d.insertions,deletions:d.deletions,bytes:buf.length,new_branch:create?1:0,protected_paths:d.protectedHits.length,preview_truncated:pv.truncated?1:0},
       body:{content:pv.text,ref:a.ref,new_sha:a.new_sha},bundle:a.bundle,bundle_head:im.head,
       body_digest:sha(JSON.stringify(['push_commits',a.ref,a.new_sha])),deny_key:sha(JSON.stringify(['push_commits',a.ref,d.tree])),
-      bind:{...where,ref:a.ref,old_sha:old,base_sha:old?null:(base??null),new_sha:a.new_sha,commits:d.commits,files_sha256,create,up_to_date:upToDate}}};
+      bind:{...where,ref:a.ref,old_sha:old,base_sha:old?null:(base??null),new_sha:a.new_sha,commits:d.commits,files_sha256,create,up_to_date:upToDate}};
+    // the objects stay in the work repository, so actuate can scan them after this resolve
+    return {ok:true,plan:upToDate?plan:publishes(plan,(scan)=>scanPush(c.work,base,a.new_sha,left,scan))};
   }finally{await delRef(c,dBase);await delRef(c,dNew);}
 }
 /** the logged (no-card, audited) path for a resolved plan: only a valid branch policy whose logged_refs match the ref, no protected
@@ -229,7 +234,7 @@ function loggedPush(plan,ctx){const c=conf(ctx);if(!c)return {ok:false,code:'GIT
 function loggedRef(ref,ctx){const c=rawConf(ctx);if(!c)return {ok:false,code:'GIT_NOT_READY'};const P=parsePolicy(c);if(!P.ok)return {ok:false,code:P.code};
   if(typeof ref!=='string'||!refAllowed(P,ref).push)return {ok:false,code:'GIT_UNKNOWN_REF'};
   return loggedRefMatch(ref,P.policy);}
-export async function execute(plan,key,ctx){const no=(code)=>({outcome:'NOT_SENT',record_ref:null,claims:{},code});
+export async function execute(plan,key,ctx){const no=(code)=>unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code});
   const c=conf(ctx);if(!c)return no('GIT_NOT_READY');if(c.err)return no(c.err);const b=plan.bind;
   if(c.https?b.remote!==c.url:b.bare!==c.bare)return no('TARGET_CHANGED');
   if(b.up_to_date===true)return no('GIT_ALREADY_ON_REF');
@@ -259,7 +264,7 @@ export async function execute(plan,key,ctx){const no=(code)=>({outcome:'NOT_SENT
       if(after.err||after.sha===b.new_sha)return unknown();
       if(after.sha===null&&b.old_sha!==null)return unknown();
       if(p.timedOut&&after.sha!==(b.old_sha??null))return unknown();
-      return no(p.timedOut?'GIT_TIMEOUT':'GIT_PUSH_REJECTED');
+      return {...no(p.timedOut?'GIT_TIMEOUT':'GIT_PUSH_REJECTED')};
     }
     {const f2=nextFault(c);if(f2==='error_created')return unknown();if(f2==='hang_created')return new Promise(()=>{});}
     return {outcome:'DELIVERED',record_ref:b.new_sha,claims:{on_ref:true,new_sha:b.new_sha}};
@@ -275,6 +280,7 @@ export async function execute(plan,key,ctx){const no=(code)=>({outcome:'NOT_SENT
 // found keeps its meaning (the commit exists on the counterparty), so "pushed, but not on the approved ref" is MISMATCH, not NOT_FOUND.
 const targetRefOf=(rc,P)=>{const t=rc&&typeof rc.target_id==='string'&&rc.target_id.startsWith('git-commits:')?rc.target_id.slice('git-commits:'.length):null;
   return t&&refNameOk(t)&&refAllowed(P,t).push?t:null;};
+builtin(meta.op_kind,execute);
 export async function verify(rc,ctx){const c=conf(ctx);if(!c||c.err)return {reachable:false,found:false,observed:{}};
   if(!rc||typeof rc.record_ref!=='string'||!SHA_RE.test(rc.record_ref))return {reachable:true,found:false,observed:{}};
   const s=rc.record_ref;const tr=targetRefOf(rc,c.P);

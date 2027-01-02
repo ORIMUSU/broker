@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ORIMUSU Broker Stage B-2: Governance Core Invariant Checker CLI
+// ORIMUSU Broker governance invariants CLI: offline verification of the source tree, not a run-time protection.
 // Usage:
 //   node tools/check-governance-invariants.mjs [--json] [--manifest <path>] [--diff <patch-or-git-range>]
 //                                              [--pubkey <pem>] [--require-signature] [--write-manifest]
@@ -8,6 +8,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  GOVERNANCE_SCOPE,
   buildGovernanceManifest,
   inspectGovernanceChange,
   verifyGovernanceInvariants,
@@ -91,6 +92,7 @@ const ok = invariantResult.ok && (!diffResult || diffResult.ok);
 const report = {
   ok,
   code: ok ? 'OK' : 'GOVERNANCE_INVARIANT_VIOLATION',
+  scope: GOVERNANCE_SCOPE,
   manifest_sha256: invariantResult.manifest_sha256,
   checked_files: invariantResult.checked_files,
   diff_inspected: Boolean(diffResult),
@@ -102,6 +104,7 @@ if (asJson) {
   process.stdout.write(JSON.stringify(report, null, 2) + '\n');
 } else {
   process.stdout.write('=== ORIMUSU Broker Governance Core Invariants ===\n');
+  process.stdout.write('Scope            : offline verification of the source tree (not a run-time protection)\n');
   process.stdout.write('Manifest SHA-256 : ' + (report.manifest_sha256 || 'n/a') + '\n');
   process.stdout.write('Core files pinned: ' + report.checked_files + '\n');
   if (diffResult) {

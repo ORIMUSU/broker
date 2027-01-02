@@ -121,15 +121,15 @@ async function main(){
   if(spawnSync('cc',[...HS.pcFlags,'-o',pc,join(WT,'src/broker-peercred.c')]).status!==0)throw new Error('cc peercred failed');
 
   // ---------------------------------------------------------------- STEP 2
-  step('Delegation: delegation_sha via tools/delegation-sha.mjs --manifest, then out-of-scope rejection');
+  step('Delegation: delegation_sha via guard delegation sha --manifest, then out-of-scope rejection');
   const exp=new Date(Date.now()+3600000).toISOString();
   const delBase={v:1,delegator:'owner:local',agent:AGENT,op_kind:OP,target:{kind:'demo_ticket',id_pattern:'demoticket:tkt_ok_*'},conditions:[{fact:'priority',cmp:'le',value:3}],expires_at:exp};
   const delPre={...delBase,approval:'pre'},delCard={...delBase,approval:'card'};
   const delPath=join(B,'delegations.json');put(delPath,JSON.stringify([delPre,delCard]));
-  const dsCli=join(WT,'tools/delegation-sha.mjs');
-  const off=runNode(dsCli,[delPath]);
+  const dsCli=join(WT,'bin/guard.mjs');
+  const off=runNode(dsCli,['delegation','sha',delPath]);
   check('default OFF: without a manifest, demo.ticket is refused by delegation-sha',off.rc!==0&&/DELEGATION_MALFORMED OP_KIND/.test(off.err),`exit ${off.rc} ${off.err.trim()}`);
-  const ds=runNode(dsCli,['--manifest',manifestPath,delPath]);
+  const ds=runNode(dsCli,['delegation','sha','--manifest',manifestPath,delPath]);
   check('delegation-sha --manifest accepts the manifest-defined op',ds.rc===0,ds.err.trim());
   const [delPreSha,delCardSha]=ds.out.trim().split('\n');
   info('delegation (pre , approval:pre ) sha',delPreSha);

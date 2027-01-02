@@ -157,6 +157,9 @@ function sha256Prefix(value) {
   return createHash('sha256').update(String(value)).digest('hex').slice(0, 12);
 }
 
+/** the DLP defaults every entry uses when its settings leave a field out */
+export const ENTRY_DLP_DEFAULTS = Object.freeze({ enabled: true, mode: 'block', check_secrets: true, check_pii: false });
+
 export function normalizeDlpConfig(rawCfg, defaults = {}) {
   if (rawCfg === false) {
     return Object.freeze({ enabled: false, mode: 'off', check_secrets: false, check_pii: false });
@@ -255,6 +258,14 @@ function scanStringValue(text, path, detectors, findings, doSanitize) {
   return current;
 }
 
+/** array of structural values: request_ids -> request_id, digests -> digest */
+function pluralField(k) {
+  if (/_ids$/.test(k)) return k.slice(0, -1);
+  if (k === 'ids') return 'id';
+  if (k === 'digests') return 'digest';
+  return null;
+}
+
 function isBinaryBuffer(val) {
   return Buffer.isBuffer(val) || val instanceof Uint8Array;
 }
@@ -272,6 +283,11 @@ function scanBinaryValue(val, path, detectors, findings, doSanitize) {
   return Buffer.isBuffer(val) ? Buffer.from(scanned, 'utf8') : new TextEncoder().encode(scanned);
 }
 
+// a key such as __proto__ stays an own data property of the copy
+function setOwn(dst, key, value) {
+  Object.defineProperty(dst, key, { value, enumerable: true, configurable: true, writable: true });
+}
+
 function uniqueSanitizedKey(dst, baseKey) {
   if (!Object.hasOwn(dst, baseKey)) return baseKey;
   let n = 2;
@@ -285,7 +301,7 @@ function uniqueSanitizedKey(dst, baseKey) {
  * Cycle-safe iterative traversal; fails closed (DLP_SCAN_ERROR) on throwing getters;
  * never includes raw matched values or raw sensitive keys in findings, paths, or logs.
  */
-export function inspectOutboundDlp(payload, rawCfg = {}, defaults = {}) {
+export function inspectOutboundDlp(payload, rawCfg = {}, defaults = {}, options = {}) {
   const cfg = normalizeDlpConfig(rawCfg, defaults);
   if (!cfg.enabled || cfg.mode === 'off') {
     return {
@@ -316,6 +332,9 @@ export function inspectOutboundDlp(payload, rawCfg = {}, defaults = {}) {
     };
   }
 
+  // only the evidence bundle passes preservePii: structural IDs, digests and timestamps skip PII detectors, never secret detectors
+  const preservePii = options && typeof options.preservePii === 'function' ? options.preservePii : null;
+  const secretOnly = preservePii ? detectors.filter((d) => d.kind !== 'pii') : detectors;
   const doSanitize = cfg.mode === 'sanitize';
   const findings = [];
   const visited = new Set();
@@ -339,7 +358,7 @@ export function inspectOutboundDlp(payload, rawCfg = {}, defaults = {}) {
   if (doSanitize) cloneMap.set(payload, rootOut);
   visited.add(payload);
 
-  const stack = [{ src: payload, dst: rootOut, path: '$' }];
+  const stack = [{ src: payload, dst: rootOut, path: '$', field: null, userContent: false }];
   let nodes = 0;
 
   while (stack.length > 0) {
@@ -390,7 +409,8 @@ export function inspectOutboundDlp(payload, rawCfg = {}, defaults = {}) {
           break;
         }
         if (typeof val === 'string') {
-          const next = scanStringValue(val, childPath, detectors, findings, doSanitize);
+          const keep = preservePii && !frame.userContent && frame.field !== null && preservePii(frame.field, val);
+          const next = scanStringValue(val, childPath, keep ? secretOnly : detectors, findings, doSanitize);
           if (doSanitize) frame.dst[i] = next;
         } else if (isBinaryBuffer(val)) {
           const next = scanBinaryValue(val, childPath, detectors, findings, doSanitize);
@@ -406,7 +426,7 @@ export function inspectOutboundDlp(payload, rawCfg = {}, defaults = {}) {
             cloneMap.set(val, childDst);
             frame.dst[i] = childDst;
           }
-          stack.push({ src: val, dst: childDst, path: childPath });
+          stack.push({ src: val, dst: childDst, path: childPath, field: Array.isArray(val) ? frame.field : null, userContent: frame.userContent });
         } else if (doSanitize) {
           frame.dst[i] = val;
         }
@@ -463,25 +483,26 @@ export function inspectOutboundDlp(payload, rawCfg = {}, defaults = {}) {
           break;
         }
         if (typeof val === 'string') {
-          const next = scanStringValue(val, childPath, detectors, findings, doSanitize);
-          if (doSanitize) frame.dst[dstKey] = next;
+          const keep = preservePii && !frame.userContent && preservePii(k, val);
+          const next = scanStringValue(val, childPath, keep ? secretOnly : detectors, findings, doSanitize);
+          if (doSanitize) setOwn(frame.dst, dstKey, next);
         } else if (isBinaryBuffer(val)) {
           const next = scanBinaryValue(val, childPath, detectors, findings, doSanitize);
-          if (doSanitize) frame.dst[dstKey] = next;
+          if (doSanitize) setOwn(frame.dst, dstKey, next);
         } else if (val && typeof val === 'object') {
           if (visited.has(val)) {
-            if (doSanitize) frame.dst[dstKey] = cloneMap.get(val) ?? '[CIRCULAR]';
+            if (doSanitize) setOwn(frame.dst, dstKey, cloneMap.get(val) ?? '[CIRCULAR]');
             continue;
           }
           visited.add(val);
           const childDst = doSanitize ? makeContainer(val) : null;
           if (doSanitize) {
             cloneMap.set(val, childDst);
-            frame.dst[dstKey] = childDst;
+            setOwn(frame.dst, dstKey, childDst);
           }
-          stack.push({ src: val, dst: childDst, path: childPath });
+          stack.push({ src: val, dst: childDst, path: childPath, field: Array.isArray(val) ? pluralField(k) : null, userContent: frame.userContent || k === 'args' || k === 'args_summary' });
         } else if (doSanitize) {
-          frame.dst[dstKey] = val;
+          setOwn(frame.dst, dstKey, val);
         }
       }
       if (scanError) break;
@@ -694,4 +715,19 @@ export function formatDlpMessage(res) {
     res.findings.length +
     ' finding(s); raw values omitted from logs; nothing was sent)'
   );
+}
+
+/** Record a DLP finding for one entry. Returns null when the caller may go on (or keep its own refusal), else { code, message }
+ *  when the call must stop: a witness or integrity failure, or a finding that would go on without being recorded. */
+export function auditDlpFinding(journalPath, res, where, witnessPath = null) {
+  try {
+    appendDlpAudit(journalPath, { ...where, mode: res.mode, action: res.blocked ? 'blocked' : 'sanitized', code: res.code, findings: res.findings, ...(witnessPath ? { witnessPath } : {}) });
+    return null;
+  } catch (e) {
+    if (witnessPath || e?.code === 'DLP_AUDIT_INTEGRITY_VIOLATION' || e?.code === 'DLP_AUDIT_TAMPERED') {
+      return { code: e?.code || 'DLP_AUDIT_INTEGRITY_VIOLATION', message: e?.message || null };
+    }
+    if (!res.blocked) return { code: 'DLP_AUDIT_WRITE_FAILED', message: 'the DLP finding could not be recorded' };
+    return null;
+  }
 }

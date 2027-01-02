@@ -1,4 +1,4 @@
-// Shared helpers for the ORIMUSU Broker v0.6.0-rc2 integration recipes.
+// Shared helpers for the ORIMUSU Broker v0.8.0-rc1 integration recipes.
 // Zero external dependencies (Node.js >= 22.15 built-ins only). Never writes into the Broker tree.
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
@@ -126,13 +126,13 @@ export function makePrivateTempDir(prefix) {
 export const RECIPES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const POLISH_DIR = resolve(RECIPES_DIR, '..', '..');
 /**
- * Locate the extracted ORIMUSU Broker v0.6.0-rc2 directory. No machine-specific path is built in.
+ * Locate the extracted ORIMUSU Broker v0.8.0-rc1 directory. No machine-specific path is built in.
  * Resolution order:
  *   1. CLI flag  --broker-dir <dir>
  *   2. env ORIMUSU_BROKER_DIR
  *   3. env ORIMUSU_BROKER_ROOT (kept for compatibility)
  *   4. relative candidates next to this recipes/ directory (for example a sibling
- *      orimusu-broker-0.6.0-rc2/ directory, or recipes/ placed inside the Broker tree)
+ *      orimusu-broker-0.8.0-rc1/ directory, or recipes/ placed inside the Broker tree)
  * If none contains bin/guard.mjs, a clear error asks for --broker-dir or ORIMUSU_BROKER_DIR.
  */
 export function cliOption(name, argv = process.argv.slice(2)) {
@@ -153,7 +153,7 @@ export function brokerRoot() {
   const bin = join(root, 'bin', 'guard.mjs');
   if (!existsSync(bin)) {
     throw new Error('ORIMUSU Broker not found' + (explicit ? ' at ' + root : ' next to ' + RECIPES_DIR)
-      + '. Pass --broker-dir <dir> or set ORIMUSU_BROKER_DIR to the extracted orimusu-broker-0.6.0-rc2 directory.');
+      + '. Pass --broker-dir <dir> or set ORIMUSU_BROKER_DIR to the extracted orimusu-broker-0.8.0-rc1 directory.');
   }
   const v = spawnSync(process.execPath, [bin, '--version'], { encoding: 'utf8' });
   const version = (v.stdout || '').trim();

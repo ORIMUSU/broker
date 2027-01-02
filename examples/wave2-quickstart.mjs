@@ -51,5 +51,6 @@ console.log('Attempt to minimize payment.refund:', minAttempt.minimized, '| code
 
 console.log('\n=== Step 6: 7-Domain Adapter Audit & Out-of-Scope Hard-Deny ===');
 const audit = auditSevenDomainCoverage();
-console.log('7-Domain audit ok:', audit.ok, '| domains:', audit.domain_count, '| built-in ops:', audit.total_builtin_ops, '| hard-denied:', audit.total_hard_denied_ops);
+console.log('7-Domain audit ok:', audit.ok, '| domains:', audit.domain_count, '| registered operation kinds:', audit.total_builtin_ops, '| hard-denied:', audit.total_hard_denied_ops);
+console.log('  (the registry has 15 kinds: the 13 operations that guard add --list shows, except deploy.staging_release, which is loaded from an external manifest, plus file.write, file.move and mcp.call, which guard add does not offer)');
 console.log('payment.transfer hard-denied:', isOutOfScopeHardDeny('payment.transfer'));

@@ -130,8 +130,8 @@ test('approveAndRecord: a durable write that fails stops the shell (M8_RECORD_FA
   const fg=fakeGuardFactory();const {env}=seamEnv({createGuard:fg.factory});const io=mkIo();
   const r=await runShellProcess([fx.cfgPath],env,io.io);assert.equal(r.ok,true);const s=r.session;
   for(const m of INIT)io.send(m);io.send(callMsg(2));assert.equal(sc(await io.reply(2)).status,'pending_approval');
-  const nonce=nonceOf(fg);chmodSync(fx.blockPath,0o640);   // the live check before the write fails
-  fg.approveRet={decision:'DENY',reasons:['SINK_FAILED']};
+  const nonce=nonceOf(fg);
+  fg.approveRet=()=>{chmodSync(fx.blockPath,0o640);return {decision:'DENY',reasons:['SINK_FAILED']};};   // the live check before the write fails
   assert.deepEqual(await s.approveAndRecord(nonce,'SIG',{}),{ok:false,code:G.RECORD});
   await io.waitFor(()=>io.rc()!==null);assert.equal(io.rc(),2);assert.deepEqual(io.errs,[G.RECORD+'\n']);assert.equal(s.stopped(),G.RECORD);
   assert.deepEqual(await s.approveAndRecord(nonce,'SIG',{}),{ok:false,code:G.DEAD});chmodSync(fx.blockPath,0o600);
@@ -188,4 +188,22 @@ test('stale lock: a lock left by a dead process refuses the shell (STARTUP_LOCK_
   const r=node(ARUN,['release-stale-lock',fx.cfgPath]);assert.deepEqual([r.status,r.stdout,r.stderr],[0,'LOCK_RELEASED DEAD\n','']);
   assert.equal(existsSync(fx.lockPath),false);
   const ok=await start(fx);assert.equal(ok.r.ok,true,JSON.stringify(ok.r));ok.r.session.close();
+});});
+
+test('approveAndRecord: a tampered store or a block on the same request stops the approval before the Guard',async()=>{await withU9Fx(async(fx)=>{
+  const a=await withCard(fx);
+  // a second card for the same request while the first is out of the pending list
+  const first=a.fg.guard.pending.get(a.nonce);a.fg.guard.pending.delete(a.nonce);
+  assert.equal((await a.d.call(3)).status,'pending_approval');
+  const second=nonceOf(a.fg);assert.notEqual(second,a.nonce);a.fg.guard.pending.set(a.nonce,first);
+  assert.equal(a.s.denyAndRecord(second),true);
+  assert.deepEqual(await a.s.approveAndRecord(a.nonce,'SIG',{}),{ok:true,status:'refused'});
+  assert.equal(a.fg.approves.length,0,'approve() not called');
+  const o=readFileSync(fx.blockPath,'utf8').split('\n').filter(Boolean).map((l)=>JSON.parse(l)).find((l)=>l.type==='outcome'&&l.nh===sha(a.nonce));
+  assert.equal(o.code,G.HUMAN_REJECTED);
+  assert.equal((await a.d.call(4,{...PUSH,content:'other'})).status,'pending_approval');
+  chmodSync(fx.noncePath,0o640);
+  assert.deepEqual(await a.s.approveAndRecord(nonceOf(a.fg),'SIG',{}),{ok:false,code:G.INTEGRITY});
+  assert.equal(a.fg.approves.length,0);assert.equal(a.s.stopped(),G.INTEGRITY);
+  chmodSync(fx.noncePath,0o600);a.s.close();
 });});

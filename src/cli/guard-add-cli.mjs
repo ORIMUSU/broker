@@ -12,16 +12,20 @@ import {
 import { join, dirname, basename, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { TARGET_NS } from '../actuators/index.mjs';
+import { pathToFileURL } from 'node:url';
+import { REGISTRY, TARGET_NS } from '../actuators/index.mjs';
 import { delegationSha } from '../delegation.mjs';
 import { computeListSha256 } from '../mcp/tool-table.mjs';
+import { guardToolOf } from '../mcp/prod-host.mjs';
 import { loadMcpManifestTools } from '../mcp/manifest-tools.mjs';
 import { checkSupportedOs } from '../platform.mjs';
 
+// The delegation target kind is not repeated here: targetKindOf reads meta.target_kind of the actuator that runs the operation.
+const LOOPBACK = 'Practice, local only: talks only to a mock backend on 127.0.0.1, never to a real service.';
+const EXAMPLE = 'Practice, local example: written for the bundled mock staging server in examples/ops/staging-deploy; not an integration with a real deployment service.';
 export const BUILTIN_OPS = Object.freeze({
   'slack.post': Object.freeze({
     mcpTool: 'slack_post',
-    targetKind: 'slack_channel',
     defaultTarget: 'slack:*',
     approval: 'card',
     description: 'Post a message to a configured Slack channel (owner card required)',
@@ -30,16 +34,14 @@ export const BUILTIN_OPS = Object.freeze({
   }),
   'discord.post': Object.freeze({
     mcpTool: 'discord_post',
-    targetKind: 'discord_dest',
     defaultTarget: 'discord:*',
     approval: 'card',
     description: 'Post a message to a configured Discord webhook destination (owner card required)',
-    starterConfig: { destinations: {} },
-    configHint: 'add Discord destination IDs and webhook file path in broker/actuator-config/discord.post.json',
+    starterConfig: null,
+    configHint: 'add a "webhook" object to broker/guard-broker.json with dest_id (discord:NAME), url_path (a 0600 file holding the webhook URL), mode (observe or enforce), trial_expires_at and test_loopback_only (false for Discord); see docs/DISCORD-QUICKSTART.md section 5',
   }),
   'github.release': Object.freeze({
     mcpTool: 'github_release',
-    targetKind: 'github_repo',
     defaultTarget: 'github:*',
     approval: 'card',
     description: 'Publish a GitHub release on a configured repository (owner card required)',
@@ -48,7 +50,6 @@ export const BUILTIN_OPS = Object.freeze({
   }),
   'github.pr_create': Object.freeze({
     mcpTool: null,
-    targetKind: 'github_repo',
     defaultTarget: 'github-pr:*',
     approval: 'card',
     description: 'Create a GitHub pull request via Broker direct path (owner card required)',
@@ -57,25 +58,24 @@ export const BUILTIN_OPS = Object.freeze({
   }),
   'http.request': Object.freeze({
     mcpTool: 'http_request',
-    targetKind: 'http_endpoint',
     defaultTarget: 'http:*',
     approval: 'card',
-    description: 'Send one HTTP request to a named endpoint (owner card required)',
+    practice: LOOPBACK,
+    description: 'Practice only: send one HTTP request to a loopback mock endpoint (owner card required)',
     starterConfig: { endpoints: {} },
-    configHint: 'add named endpoints in broker/actuator-config/http.request.json',
+    configHint: 'fill in the loopback (127.0.0.1) practice backend in broker/actuator-config/http.request.json (endpoints, token_path)',
   }),
   'mail.send': Object.freeze({
     mcpTool: 'mail_send',
-    targetKind: 'mail_recipient',
     defaultTarget: 'mail:*',
     approval: 'card',
-    description: 'Send one email to an allowed recipient (owner card required)',
+    practice: LOOPBACK,
+    description: 'Practice only: send one email to a local SMTP sink on 127.0.0.1 (owner card required)',
     starterConfig: { recipients: [] },
-    configHint: 'add SMTP/mail transport settings in broker/actuator-config/mail.send.json',
+    configHint: 'fill in the loopback (127.0.0.1) practice backend in broker/actuator-config/mail.send.json (smtp_port, from, recipients, password_path, maildir)',
   }),
   'git.push': Object.freeze({
     mcpTool: 'git_push',
-    targetKind: 'git_ref',
     defaultTarget: 'git:refs/heads/*',
     approval: 'card',
     description: 'Push a git ref to a configured repository (owner card required)',
@@ -84,7 +84,6 @@ export const BUILTIN_OPS = Object.freeze({
   }),
   'git.push_commits': Object.freeze({
     mcpTool: 'git_push_commits',
-    targetKind: 'git_ref',
     defaultTarget: 'git-commits:refs/heads/*',
     approval: 'pre',
     description: 'Push fast-forward git commits via git bundle (included by guard init)',
@@ -93,7 +92,6 @@ export const BUILTIN_OPS = Object.freeze({
   }),
   'file.delete': Object.freeze({
     mcpTool: 'file_delete',
-    targetKind: 'broker_dir',
     defaultTarget: 'broker-dir:*',
     approval: 'card',
     description: 'Move one file inside the Broker root to .trash/ (owner card required)',
@@ -102,40 +100,40 @@ export const BUILTIN_OPS = Object.freeze({
   }),
   'payment.refund': Object.freeze({
     mcpTool: 'payment_refund',
-    targetKind: 'payment_intent',
     defaultTarget: 'stripe:pi_*',
     approval: 'card',
-    description: 'Refund a payment intent with signed amount and currency (owner card required)',
+    practice: LOOPBACK,
+    description: 'Practice only: refund through a loopback Stripe-compatible mock (owner card required)',
     starterConfig: { payment_intents: {} },
-    configHint: 'configure Stripe credentials and payment intents in broker/actuator-config/payment.refund.json',
+    configHint: 'fill in the loopback (127.0.0.1) practice backend in broker/actuator-config/payment.refund.json (api_base, key_path, payment_intents)',
   }),
   'resource.delete': Object.freeze({
     mcpTool: 'resource_delete',
-    targetKind: 'external_resource',
     defaultTarget: 'db:*',
     approval: 'card',
-    description: 'Delete a configured external database, bucket, or branch (owner card required)',
+    practice: LOOPBACK,
+    description: 'Practice only: delete a resource through a loopback mock API (owner card required)',
     starterConfig: { resources: {} },
-    configHint: 'configure external resources in broker/actuator-config/resource.delete.json',
+    configHint: 'fill in the loopback (127.0.0.1) practice backend in broker/actuator-config/resource.delete.json (api_base, token_path, resources)',
   }),
   'authority.grant': Object.freeze({
     mcpTool: 'authority_grant',
-    targetKind: 'authority_scope',
     defaultTarget: 'apikey:*',
     approval: 'card',
-    description: 'Issue an API key or grant IAM/OAuth scopes (owner card required; never grantable)',
+    practice: LOOPBACK,
+    description: 'Practice only: grant scopes or keys through a loopback mock API (owner card required; never grantable)',
     starterConfig: { principals: {} },
-    configHint: 'configure target principals in broker/actuator-config/authority.grant.json',
+    configHint: 'fill in the loopback (127.0.0.1) practice backend in broker/actuator-config/authority.grant.json (api_base, token_path, targets)',
   }),
   'deploy.staging_release': Object.freeze({
     mcpTool: 'deploy_staging_release',
-    targetKind: 'deploy_env',
     defaultTarget: 'deploy:*',
     allowedPrefixes: Object.freeze(['deploy:']),
     approval: 'card',
-    description: 'Async staging deployment with independent artifact SHA read-back verification (owner card required)',
+    practice: EXAMPLE,
+    description: 'Practice only: async deployment against the bundled mock staging server, with artifact SHA read-back (owner card required)',
     starterConfig: { api_base: '', token_file: '', http_timeout_ms: 5000 },
-    configHint: 'set api_base and token_file in broker/actuator-config/deploy.staging_release.json (or set GUARD_STAGING_DEPLOY_URL and GUARD_STAGING_DEPLOY_TOKEN)',
+    configHint: 'point broker/actuator-config/deploy.staging_release.json at the mock staging server with api_base and token_file (or set GUARD_STAGING_DEPLOY_URL and GUARD_STAGING_DEPLOY_TOKEN)',
     externalManifest: Object.freeze({
       sourceModule: join('examples', 'ops', 'staging-deploy', 'staging-deploy.mjs'),
       moduleName: 'staging-deploy.mjs',
@@ -149,10 +147,21 @@ export const BUILTIN_OPS = Object.freeze({
         settle_delay_s: 0,
         pending_max_s: 3600,
         reconcile: Object.freeze({ lookup: 'attempt_key' }),
+        preview_fields: Object.freeze(['env', 'artifact_sha', 'expected_current_sha']),
       }),
     }),
   }),
 });
+
+/** meta.target_kind of the actuator definition that runs op; null when there is none */
+export async function targetKindOf(op, root) {
+  const spec = BUILTIN_OPS[op];
+  let mod;
+  if (spec.externalManifest) mod = await import(pathToFileURL(join(root, spec.externalManifest.sourceModule)).href);
+  else { const load = REGISTRY.find(([k]) => k === op)?.[1]; mod = load ? await load() : null; }
+  const m = mod?.meta;
+  return m && m.op_kind === op && typeof m.target_kind === 'string' && m.target_kind ? m.target_kind : null;
+}
 
 function atomicWrite(p, data, mode = 0o600) {
   const t = join(dirname(p), '.' + basename(p) + '.guard-tmp-' + randomBytes(6).toString('hex'));
@@ -254,14 +263,16 @@ export async function addCmd(v, positionals, deps) {
 
   if (v.list) {
     if (v.json) {
-      const ops = Object.entries(BUILTIN_OPS).map(([op, s]) => ({
+      const ops = await Promise.all(Object.entries(BUILTIN_OPS).map(async ([op, s]) => ({
         op_kind: op,
         mcp_tool: s.mcpTool,
-        target_kind: s.targetKind,
+        target_kind: await targetKindOf(op, ROOT),
         default_target: s.defaultTarget,
         approval: s.approval,
         description: s.description,
-      }));
+        practice_only: !!s.practice,
+        practice_note: s.practice ?? null,
+      })));
       say(JSON.stringify({ operations: ops }));
       return 0;
     }
@@ -334,6 +345,9 @@ export async function addCmd(v, positionals, deps) {
     }
   }
 
+  const targetKind = await targetKindOf(op, ROOT);
+  if (!targetKind) fail('GUARD_ADAPTER_MISSING', 'no actuator definition with a target kind for ' + op);
+
   const tx = createFileTransaction();
   const actCfgPath = join(P.broker, 'actuator-config', op + '.json');
   let createdStarter = false;
@@ -346,7 +360,7 @@ export async function addCmd(v, positionals, deps) {
     delegator: 'owner:local',
     agent: w.agent,
     op_kind: op,
-    target: { kind: spec.targetKind, id_pattern: targetPattern },
+    target: { kind: targetKind, id_pattern: targetPattern },
     conditions: [],
     expires_at: exp,
     approval: spec.approval,
@@ -412,7 +426,7 @@ export async function addCmd(v, positionals, deps) {
     // 5. Re-init & re-sign charter with all current delegations and exposed tools
     tx.snapshotDirTree(P.charter);
     const charterId = w.charter_id || 'local';
-    const charterTools = [...new Set([...mcpCfg.expose, 'answer'])];
+    const charterTools = [...new Set([...mcpCfg.expose.map(guardToolOf), 'answer'])];
     const delFlags = [];
     for (const dItem of updatedDels) {
       if (dItem && typeof dItem.op_kind === 'string') {
@@ -465,11 +479,15 @@ export async function addCmd(v, positionals, deps) {
       charter_resigned: true,
       actuator_manifest: manifestPath,
       starter_config_created: createdStarter ? actCfgPath : null,
+      next_step: spec.configHint,
+      practice_only: !!spec.practice,
+      practice_note: spec.practice ?? null,
     }));
     return 0;
   }
 
   say('guard add: enabled ' + op + (spec.mcpTool ? ' (MCP tool: ' + spec.mcpTool + ')' : ' (Broker direct)') + ' in ' + d);
+  if (spec.practice) say('  use               ' + spec.practice);
   say('  target pattern    ' + targetPattern + '  (approval: ' + spec.approval + ', expires ' + exp.slice(0, 10) + ')');
   say('  delegation sha    ' + delSha);
   say('  tool table pin    ' + mcpCfg.tool_table_pin + '  (expose: ' + mcpCfg.expose.join(', ') + ')');

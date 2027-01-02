@@ -1,5 +1,7 @@
 # GitHub: Shadow first
 
+> **Historical.** This page describes the earlier Guard CLI package (`0.1.0-preview.x`), not the current ORIMUSU Broker. For the current package, see the [README](../README.md) and [HTTP-SDK.md](HTTP-SDK.md).
+
 The shipped `/github` entry maps validated metadata to a protected operation. It does not fetch GitHub data, authenticate a caller or send a write. `examples/github-shadow.mjs` is a local mapping example with synthetic numeric identity and revisions, explicitly not a real observation. Run it in the same fresh consumer as the first example.
 
 ## Shadow integration

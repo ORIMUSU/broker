@@ -1,4 +1,4 @@
-// LangGraph-style tool node that routes every tool call through ORIMUSU Broker v0.6.0-rc2
+// LangGraph-style tool node that routes every tool call through ORIMUSU Broker v0.8.0-rc1
 // (loopback HTTP API via the zero-dependency JS SDK). Zero external dependencies.
 //
 // LangGraph's prebuilt ToolNode calls each tool with the arguments of an AIMessage tool_call and
@@ -51,7 +51,7 @@ export class OrimusuBrokerToolNode {
         }
       } catch (e) {
         if (e instanceof this.sdk.BrokerDeniedError) {
-          receipt = { status: 'denied', decision: 'DENY', http_status: e.status, code: e.code, reason_code: e.reasonCode, do_not_retry: e.doNotRetry };
+          receipt = { status: 'denied', decision: 'DENY', http_status: e.status, code: e.code, reason_code: e.reasonCode, reason: e.body?.reason ?? null, do_not_retry: e.doNotRetry };
         } else {
           receipt = { status: 'error', code: e.code || 'BROKER_ERROR', message: String(e.message || e) };
         }

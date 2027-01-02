@@ -11,6 +11,7 @@ import {
   chmodSync,
   closeSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -21,7 +22,7 @@ import {
   writeSync,
   constants as FS,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const SLEEP_SAB = new SharedArrayBuffer(4);
 const SLEEP_IA = new Int32Array(SLEEP_SAB);
@@ -55,9 +56,25 @@ export function fsyncDirBestEffort(dirPath) {
   }
 }
 
+// mkdir -p at 0700. The Broker runs under umask 0177, so a directory made here that lacks an owner bit gets 0700.
+export function mkdirPrivateTree(dir) {
+  const missing = [];
+  for (let p = resolve(dir); ; p = dirname(p)) {
+    try { statSync(p); break; } catch (err) { if (err?.code !== 'ENOENT') { mkdirSync(dir, { recursive: true, mode: 0o700 }); return; } }
+    missing.push(p);
+    if (dirname(p) === p) break;
+  }
+  for (const p of missing.reverse()) {
+    try { mkdirSync(p, { mode: 0o700 }); } catch (err) { if (err?.code !== 'EEXIST') throw err; continue; }
+    const st = lstatSync(p);
+    if (st.isDirectory() && (st.mode & 0o700) !== 0o700) chmodSync(p, 0o700);
+  }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
 export function atomicWriteFsync(filePath, content, { mode = 0o600, tmpPrefix = '.tmp-' } = {}) {
   const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  mkdirPrivateTree(dir);
   const tmp = join(dir, tmpPrefix + process.pid + '-' + randomBytes(6).toString('hex'));
   const fd = openSync(tmp, 'w', mode);
   try {
@@ -226,7 +243,7 @@ export function withProcessLock(
     timeoutCode = 'PROCESS_LOCK_TIMEOUT',
   } = {}
 ) {
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  mkdirPrivateTree(dirname(lockPath));
   const deadline = Date.now() + Math.max(50, Number(timeoutMs) || 15_000);
   const myToken = randomBytes(16).toString('hex');
   let acquired = false;
@@ -263,4 +280,41 @@ export function withProcessLock(
   } finally {
     releaseLockIfOwned(lockPath, myToken);
   }
+}
+
+/** takes lockPath without waiting: a release function, or null when another live process holds it */
+export function tryHoldProcessLock(lockPath) {
+  const corruptGraceMs = 250;
+  const token = randomBytes(16).toString('hex');
+  for (let i = 0; i < 2; i++) {
+    try { writeLockFileExclusive(lockPath, token); return () => releaseLockIfOwned(lockPath, token); } catch (err) { if (!err || err.code !== 'EEXIST') throw err; }
+    const info = readLockInfo(lockPath);
+    if (!(isLockInfoStale(info, corruptGraceMs) && tryReapStaleLock(lockPath, { corruptGraceMs }))) return null;
+  }
+  return null;
+}
+
+const asyncQueues = new Map();
+/** withProcessLock for an asynchronous section. Waiters of this process queue in order; the directory of lockPath must exist. */
+export async function withAsyncProcessLock(lockPath, fn, { timeoutMs = 60_000, timeoutCode = 'PROCESS_LOCK_TIMEOUT' } = {}) {
+  const corruptGraceMs = 250;
+  const deadline = Date.now() + timeoutMs;
+  const before = asyncQueues.get(lockPath);
+  let done;
+  const mine = new Promise((r) => { done = r; });
+  const tail = before ? before.then(() => mine) : mine;
+  asyncQueues.set(lockPath, tail);
+  const late = () => Object.assign(new Error(timeoutCode), { code: timeoutCode });
+  try {
+    if (before) await before;
+    const token = randomBytes(16).toString('hex');
+    for (;;) {
+      try { writeLockFileExclusive(lockPath, token); break; } catch (err) { if (!err || err.code !== 'EEXIST') throw err; }
+      const info = readLockInfo(lockPath);
+      if (isLockInfoStale(info, corruptGraceMs) && tryReapStaleLock(lockPath, { corruptGraceMs })) continue;
+      if (Date.now() >= deadline) throw late();
+      await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 15)));
+    }
+    try { return await fn(Boolean(before)); } finally { releaseLockIfOwned(lockPath, token); }
+  } finally { done(); if (asyncQueues.get(lockPath) === tail) asyncQueues.delete(lockPath); }
 }

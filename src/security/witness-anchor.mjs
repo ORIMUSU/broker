@@ -10,7 +10,6 @@ import {
   fstatSync,
   fsyncSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
@@ -18,7 +17,7 @@ import {
   constants as FS,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fsyncDirBestEffort, withProcessLock } from './process-lock.mjs';
+import { fsyncDirBestEffort, mkdirPrivateTree, withProcessLock } from './process-lock.mjs';
 
 function canon(v) {
   if (v === null || typeof v !== 'object') return JSON.stringify(v);
@@ -39,7 +38,7 @@ function safeEqualHex(a, b) {
 
 function atomicWrite0600(filePath, content) {
   const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  mkdirPrivateTree(dir);
   const tmp = join(dir, '.w-tmp-' + process.pid + '-' + randomBytes(6).toString('hex'));
   const fd = openSync(tmp, 'w', 0o600);
   try {
@@ -53,7 +52,7 @@ function atomicWrite0600(filePath, content) {
   fsyncDirBestEffort(dir);
 }
 
-function readStrictFile(filePath) {
+function readStrictFile(filePath, owner = null) {
   let st;
   try {
     st = lstatSync(filePath);
@@ -62,7 +61,7 @@ function readStrictFile(filePath) {
   }
   if (st.isSymbolicLink()) return { ok: false, reason: 'symlink rejected' };
   if (!st.isFile()) return { ok: false, reason: 'not a regular file' };
-  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+  if (owner !== null ? st.uid !== owner : typeof process.getuid === 'function' && st.uid !== process.getuid()) {
     return { ok: false, reason: 'file uid mismatch' };
   }
   if ((st.mode & 0o077) !== 0) {
@@ -110,7 +109,7 @@ export function ensureWitnessKey(witnessPath, { witnessKeyHex = null, witnessKey
     return key.toLowerCase();
   }
   const dir = dirname(kp);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  mkdirPrivateTree(dir);
   const key = randomBytes(32).toString('hex');
   try {
     const fd = openSync(kp, 'wx', 0o600);
@@ -215,8 +214,8 @@ export function defaultRotationLogPath(keyringPath) {
   return keyringPath + '.rotations.jsonl';
 }
 
-function readKeyringStrict(keyringPath) {
-  const r = readStrictFile(keyringPath);
+function readKeyringStrict(keyringPath, owner = null) {
+  const r = readStrictFile(keyringPath, owner);
   if (!r.ok) {
     return { ok: false, code: 'KEYRING_CORRUPT', reason: 'keyring: ' + r.reason };
   }
@@ -235,10 +234,11 @@ function readKeyringStrict(keyringPath) {
 /**
  * Initialize a new epoch-1 witness keyring and its genesis rotation log entry.
  */
-export function initWitnessKeyring(keyringPath, { rotationLogPath = null } = {}) {
+export function initWitnessKeyring(keyringPath, { rotationLogPath = null, keyHex: given = null } = {}) {
   const rotPath = rotationLogPath || defaultRotationLogPath(keyringPath);
   return withProcessLock(keyringPath + '.lock', () => {
-    const keyHex = randomBytes(32).toString('hex');
+    const keyHex = given ?? randomBytes(32).toString('hex');
+    if (!/^[0-9a-f]{64}$/.test(keyHex)) throw Object.assign(new Error('KEYRING_KEY_BAD'), { code: 'KEYRING_KEY_BAD' });
     const fp = sha256Hex(keyHex);
     const createdAt = new Date().toISOString();
     const keyEntry = {
@@ -282,7 +282,7 @@ export function initWitnessKeyring(keyringPath, { rotationLogPath = null } = {})
 /**
  * Rotate witness keyring from key_vN -> key_v(N+1), signing the new key fingerprint with key_vN.
  */
-export function rotateWitnessKey(keyringPath, { reason = 'scheduled_rotation', rotationLogPath = null } = {}) {
+export function rotateWitnessKey(keyringPath, { reason = 'scheduled_rotation', rotationLogPath = null, afterWseq = null } = {}) {
   const rotPath = rotationLogPath || defaultRotationLogPath(keyringPath);
   return withProcessLock(keyringPath + '.lock', () => {
     const kr = readKeyringStrict(keyringPath);
@@ -319,6 +319,7 @@ export function rotateWitnessKey(keyringPath, { reason = 'scheduled_rotation', r
       prev_rotation_hash: lastRot.rotation_hash,
       reason: String(reason),
       rotated_at: rotatedAt,
+      ...(afterWseq === null ? {} : { after_wseq: afterWseq }),
     };
     const rotation_hash = sha256Hex(canon(body));
     // CRITICAL: authenticate the transition using the PREDECESSOR key (prevKey.key_hex)
@@ -358,12 +359,12 @@ export function rotateWitnessKey(keyringPath, { reason = 'scheduled_rotation', r
  * Verify the full key rotation chain (key_v1 -> ... -> key_vK) fail-closed.
  * Detects unlinked key swaps (forged new key without predecessor HMAC), tampered fingerprints, or broken links.
  */
-export function verifyWitnessKeyringChain(keyringPath, { rotationLogPath = null } = {}) {
+export function verifyWitnessKeyringChain(keyringPath, { rotationLogPath = null, owner = null } = {}) {
   const rotPath = rotationLogPath || defaultRotationLogPath(keyringPath);
-  const kr = readKeyringStrict(keyringPath);
+  const kr = readKeyringStrict(keyringPath, owner);
   if (!kr.ok) return kr;
 
-  const rotRead = readStrictFile(rotPath);
+  const rotRead = readStrictFile(rotPath, owner);
   if (!rotRead.ok) {
     return { ok: false, code: 'KEY_ROTATION_LOG_CORRUPT', reason: rotRead.reason };
   }
@@ -384,6 +385,7 @@ export function verifyWitnessKeyringChain(keyringPath, { rotationLogPath = null 
   }
 
   const keysByEpoch = new Map();
+  const rotations = [];
   let prevRotHash = ROTATION_GENESIS_HASH;
   let prevKeyObj = null;
 
@@ -423,6 +425,7 @@ export function verifyWitnessKeyringChain(keyringPath, { rotationLogPath = null 
     }
 
     keysByEpoch.set(expectedEpoch, keyObj);
+    rotations.push(rec);
     prevRotHash = rotation_hash;
     prevKeyObj = keyObj;
   }
@@ -451,6 +454,7 @@ export function verifyWitnessKeyringChain(keyringPath, { rotationLogPath = null 
     active_key_id: kr.keyring.active_key_id,
     head_rotation_hash: prevRotHash,
     keysByEpoch,
+    rotations,
   };
 }
 

@@ -65,3 +65,6 @@ export function actionFloor(d,axes){
 }
 /** true when the axes alone require the owner's approval (the floor of an AUTO decision is APPROVE) */
 export const ownerApprovalRequired=(axes)=>actionFloor({decision:'AUTO',reasons:[]},axes).decision!=='AUTO';
+/** exits that send content out of this workspace, for the shared information-flow tracking (src/security/ifc-taint.mjs) */
+export const EGRESS_EXITS=Object.freeze(['EXIT-SEND-INTERNAL','EXIT-SEND-PARTNER','EXIT-SEND-UNREGISTERED','EXIT-BOARD','EXIT-NET','EXIT-HANDOFF']);
+export const isEgressExit=(exit)=>typeof exit==='string'&&EGRESS_EXITS.includes(exit);

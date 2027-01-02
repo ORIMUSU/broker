@@ -10,13 +10,14 @@ import {SERVER_NAME,SERVER_VERSION} from '../../src/mcp/tool-table.mjs';
 import {hintFor,isKnownCode,knownCodeList} from '../../src/mcp/hints.mjs';
 const ROOT=join(dirname(fileURLToPath(import.meta.url)),'..','..');
 const BIN=join(ROOT,'bin','guard-mcp.mjs');
+const PKG_VERSION=JSON.parse(readFileSync(join(ROOT,'package.json'),'utf8')).version;
 const env={...process.env};delete env.IMMUNE_MCP_HINTS;
 const run=(args)=>spawnSync(process.execPath,[BIN,...args],{encoding:'utf8',env,timeout:15000});
 test('--help and -h print the usage on stdout and exit 0 (never read as a config path)',()=>{
   for(const a of ['--help','-h']){const r=run([a]);assert.equal(r.status,0,a);assert.equal(r.stderr,'',a);assert.match(r.stdout,/^usage: guard-mcp <absolute path of the config file>/);assert.match(r.stdout,/--explain <CODE>/);assert.match(r.stdout,/--version/);assert.doesNotMatch(r.stdout+r.stderr,/STARTUP_CONFIG_PATH_NOT_ABSOLUTE/);}
 });
 test('--version and -v print the server version and exit 0',()=>{
-  for(const a of ['--version','-v']){const r=run([a]);assert.equal(r.status,0,a);assert.equal(r.stderr,'');assert.equal(r.stdout,`${SERVER_NAME} ${SERVER_VERSION}\n`);}
+  for(const a of ['--version','-v']){const r=run([a]);assert.equal(r.status,0,a);assert.equal(r.stderr,'');assert.equal(r.stdout,`${SERVER_NAME} ${SERVER_VERSION} (package ${PKG_VERSION})\n`);}
 });
 test('no argument: LAUNCH_USAGE first, then one line with the cause and where to look; exit 2',()=>{
   const r=run([]);assert.equal(r.status,2);assert.equal(r.stdout,'');const l=r.stderr.split('\n');
@@ -51,15 +52,15 @@ test('--explain M8_RECEIVER_*: the approval receiver (section 11), not the block
 test('hints name the real doc headings and commands (section 6 "Config file", section 11, mcp-pin tool-list)',()=>{
   const doc=readFileSync(join(ROOT,'docs','MCP-QUICKSTART.md'),'utf8');
   assert.match(doc,/^## 6\. Config file$/m);assert.match(doc,/^## 8\. Errors and fixes$/m);assert.match(doc,/^## 11\. Approval receiver for production/m);
-  assert.match(doc,/^node tools\/mcp-pin\.mjs tool-list /m);assert.doesNotMatch(doc,/fix the named field/);
+  assert.match(doc,/^guard pin tool-list /m);assert.doesNotMatch(doc,/fix the named field/);
   for(const c of ['STARTUP_CONFIG_UNKNOWN_KEY','STARTUP_CONFIG_MISSING_FIELD','STARTUP_CONFIG_UNREADABLE']){const h=hintFor(c);assert.match(h.next,/section 6 "Config file"/,c);assert.doesNotMatch(h.next,/Config reference/,c);}
-  const t=hintFor('TOOL_TABLE_PIN_MISMATCH');assert.match(t.next,/node tools\/mcp-pin\.mjs tool-list/);assert.doesNotMatch(t.next,/node -e/);
+  const t=hintFor('TOOL_TABLE_PIN_MISMATCH');assert.match(t.next,/guard pin tool-list/);assert.doesNotMatch(t.next,/node -e/);
   const u=hintFor('STARTUP_UNKNOWN_TOOL');for(const n of ['slack_post','resource_delete','authority_grant'])assert.match(u.next,new RegExp(n));
 });
 test('mcp-shell-admin: --help / -h / --version / -v exit 0; a bad command line keeps the one-code-line contract, with hints on request',()=>{
   const ADMIN=join(ROOT,'bin','mcp-shell-admin.mjs');const a=(args,e=env)=>spawnSync(process.execPath,[ADMIN,...args],{encoding:'utf8',env:e,timeout:15000});
   for(const h of ['--help','-h']){const r=a([h]);assert.equal(r.status,0,h);assert.equal(r.stderr,'');assert.match(r.stdout,/^usage: mcp-shell-admin <command>/);for(const c of ['release-stale-lock','store-usage','owner-clear'])assert.match(r.stdout,new RegExp(c));}
-  for(const v of ['--version','-v']){const r=a([v]);assert.equal(r.status,0,v);assert.equal(r.stdout,`mcp-shell-admin ${SERVER_VERSION}\n`);}
+  for(const v of ['--version','-v']){const r=a([v]);assert.equal(r.status,0,v);assert.equal(r.stdout,`mcp-shell-admin ${SERVER_VERSION} (package ${PKG_VERSION})\n`);}
   for(const args of [[],['nope'],['--bogus']]){const r=a(args);assert.deepEqual([r.status,r.stdout,r.stderr],[2,'','ADMIN_USAGE\n'],JSON.stringify(args));}
   const r=a([],{...env,IMMUNE_MCP_HINTS:'1'});assert.equal(r.status,2);assert.equal(r.stdout,'');
   assert.match(r.stderr,/^ADMIN_USAGE\ncause: mcp-shell-admin got no command.*\nnext step: run mcp-shell-admin --help/);

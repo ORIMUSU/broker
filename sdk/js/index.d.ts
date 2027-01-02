@@ -4,6 +4,7 @@ export type ReadbackStatus = 'MATCH' | 'MISMATCH' | 'UNVERIFIED';
 
 export interface ReadbackResult {
   status: ReadbackStatus;
+  source?: 'readback_hook' | 'executor' | 'none';
   detail?: string;
   observed?: unknown;
   at?: string;
@@ -146,7 +147,7 @@ export class OrimusuBrokerClient {
   health(): Promise<HealthResponse>;
   listGrants(): Promise<GrantSummary[]>;
   listDenies(): Promise<DenySummary[]>;
-  proposeAction(input: { server: string; tool: string; args: Record<string, unknown> }): Promise<ProposeActionResponse>;
+  proposeAction(input: { server: string; tool: string; args: Record<string, unknown>; idempotencyKey?: string }): Promise<ProposeActionResponse>;
   getApproval(cardId: string, opts?: { waitMs?: number }): Promise<ApprovalStatusResponse>;
   waitForApproval(cardId: string, opts?: { timeoutMs?: number; pollIntervalMs?: number }): Promise<ApprovalStatusResponse>;
   executeApproved(cardId: string, opts?: { expectedArgsSha256?: string }): Promise<ExecutedActionResponse>;
@@ -154,6 +155,7 @@ export class OrimusuBrokerClient {
     server: string;
     tool: string;
     args: Record<string, unknown>;
+    idempotencyKey?: string;
     waitForApproval?: boolean;
     timeoutMs?: number;
   }): Promise<ExecutedActionResponse>;

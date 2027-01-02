@@ -1,9 +1,13 @@
-# Threat model — Technical Preview
+# Threat model
 
-Assets: write credentials, exact target mutation, authority decision and local evidence. Untrusted actor: an Agent supplying operation intent. Trusted actors/components: authenticated Admission host, independent authority/evidence providers, Broker, storage/clock and remote enforcement.
+**Assets:** service credentials, the owner SSH key, the exact operation that runs, approvals and grants, policy and pins, and the journals.
 
-Tested locally: out-of-scope requests are denied; missing authority/evidence is unresolved; stale or repeated decisions do not execute; operation substitution fails; Guard/store/Broker failures do not become an allow. These reduce unsafe execution through the configured path.
+**Untrusted:** the AI agent and the content it handles, including output from upstream tools. An upstream MCP server may change its tool definitions or responses.
 
-Deployment goal, not yet real-host proof: an Agent cannot read or obtain a reusable write credential when the dedicated Broker architecture is correctly qualified. In-process tests alone cannot establish that property.
+**Trusted:** the owner, the Broker process and its OS user, the host, configured executors and external adapters, storage and the clock.
 
-Out of scope: full Broker-host root compromise, malicious platform administrators, compromised platform rules, kernel/hardware compromise, every supply-chain attack, and every prompt injection or model attack. In-scope metadata does not imply that file content is safe or that the business intent is wise. Local finite tests and controlled repository writes are not hostile-production attack detection measurements.
+**Tested locally and offline on Linux** through the normal entries: out-of-scope and unapproved requests are refused; approvals and requests are not reused; kill-switch stops hold on every entry; recognized secrets are blocked; outward calls after a recorded secret are held; changed tool definitions are refused; journal tampering is detected within the documented limits. See [WAVE1-MATRIX-REPORT.md](WAVE1-MATRIX-REPORT.md).
+
+**Deployment goal, not yet proven on a real host:** in the `strict` profile an agent cannot obtain the Broker's credentials. In `light` a same-user agent with a shell can read them.
+
+**Out of scope:** root or host compromise, malicious administrators, kernel or hardware compromise, actions that bypass the Broker, and every prompt injection. An approved operation can still be unwise. Local tests are not measurements of detection against hostile production traffic.

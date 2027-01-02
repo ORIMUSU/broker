@@ -18,7 +18,7 @@
 //   journal more than ONE line ahead of the anchor             -> codes.behind (one line ahead = a crash between the line's fsync
 //                                                                 and the anchor rename; the anchor is then rewritten)
 // checkAnchor() is the same decision for a receiver (src/actuate-record-verify.mjs).
-// This per-line anchor file is Tier 1 of the anchor sinks (src/anchor/): createLocalAnchorSink reads and writes the same bytes; an
+// This per-line anchor file is Tier 1 of the anchors (src/anchor/sink.mjs); an
 // external (Tier 2) sink holds copies of the same body somewhere this process cannot rewrite (src/anchor/policy.mjs).
 import {lstatSync,openSync,fstatSync,writeSync,fsyncSync,readFileSync,existsSync,renameSync,closeSync,unlinkSync,constants as FS} from 'node:fs';
 import {dirname,basename,join} from 'node:path';

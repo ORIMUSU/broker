@@ -6,10 +6,12 @@
 //   3. Configurable After-Hours / Quiet-Hours Lock (deterministic clock injection; Fail-Closed)
 //   4. Risk-Linked Approval Minimization (strictly bounded by Wave 1 3-axis assurance floor)
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { readWitnessAnchor, writeWitnessAnchor } from './witness-anchor.mjs';
-import { dirname } from 'node:path';
-import { getActuatorAssurance, enforceAssuranceFloor } from '../actuators/manifest.mjs';
+import { withProcessLock, atomicWriteFsync } from './process-lock.mjs';
+import { getActuatorAssurance, enforceAssuranceFloor, ASSURANCE_FLOOR_RANK } from '../actuators/manifest.mjs';
+import { GRANT_HIGH_RISK_OPS } from '../grant.mjs';
+import { getPathValue } from '../mcp/arg-policy.mjs';
 import { inspectOutboundDlp } from './dlp.mjs';
 
 const OP_DESCRIPTIONS = Object.freeze({
@@ -53,6 +55,16 @@ function oneLine(val, maxLen = 120) {
   return s.length <= maxLen ? s : s.slice(0, maxLen - 3) + '...';
 }
 
+export const CALL_ARGS_LABEL = 'Call arguments (caller-supplied)';
+
+/** a target-like argument, used only to count repeated requests for the cooldown */
+export function cooldownTargetFromArgs(args) {
+  return sanitizedTarget(inferTargetFromArgs(args, null));
+}
+function sanitizedTarget(raw) {
+  return oneLine(inspectOutboundDlp(raw, { enabled: true, mode: 'sanitize', check_secrets: true, check_pii: true }).sanitized, 96);
+}
+
 function inferTargetFromArgs(args, explicitTarget) {
   if (typeof explicitTarget === 'string' && explicitTarget.trim()) {
     return oneLine(explicitTarget, 96);
@@ -72,17 +84,64 @@ function inferTargetFromArgs(args, explicitTarget) {
   return keys.length ? oneLine('args(' + keys.join(', ') + ')', 96) : 'none';
 }
 
-function inferImpact(args, risk, assurance) {
+const UNIT_RE = /^[A-Za-z0-9_.-]{1,32}$/;
+/** 'N UNIT' of a structured amount, or null */
+export function declaredAmountText(amount) {
+  if (!amount || typeof amount !== 'object') return null;
+  const n = amount.value;
+  if (!Number.isSafeInteger(n) || n < 0) return null;
+  if (amount.unit === undefined || amount.unit === null) return String(n);
+  return typeof amount.unit === 'string' && UNIT_RE.test(amount.unit) ? n + ' ' + amount.unit : null;
+}
+
+/** what the owner's policy declares about one tool's operation: its kind and where its amount is */
+export function declaredOperation(toolPolicy) {
+  if (!toolPolicy || typeof toolPolicy !== 'object') return null;
+  const g = toolPolicy.grant && typeof toolPolicy.grant === 'object' ? toolPolicy.grant : null;
+  const op_kind = toolPolicy.op_kind ?? g?.op_kind;
+  if (typeof op_kind !== 'string') return null;
+  return { op_kind, ...(g && typeof g.amount_path === 'string' ? { amount_path: g.amount_path, ...(typeof g.unit === 'string' ? { unit: g.unit } : {}) } : {}) };
+}
+
+/** the amount named by a declared operation in args: {value, unit} or null */
+export function declaredAmount(declared, args) {
+  if (!declared || typeof declared !== 'object' || typeof declared.amount_path !== 'string') return null;
+  const r = getPathValue(args, declared.amount_path);
+  if (!r.found || !Number.isSafeInteger(r.value) || r.value < 1) return null;
+  const a = { value: r.value, ...(typeof declared.unit === 'string' && UNIT_RE.test(declared.unit) ? { unit: declared.unit } : {}) };
+  return declaredAmountText(a) ? a : null;
+}
+
+function manifestHigh(op_kind, assurance) {
+  if (!op_kind) return false;
+  if (!assurance || !assurance.registered) return true;
+  const ax = assurance.axes;
+  return GRANT_HIGH_RISK_OPS.has(op_kind) || ax.widens_authority !== false || ax.risk_class === 'money' || ax.risk_class === 'delete'
+    || ax.reversibility === 'irreversible' || ASSURANCE_FLOOR_RANK[assurance.floor] >= ASSURANCE_FLOOR_RANK.critical_approval;
+}
+
+/** the 3-second summary of an MCP gate or HTTP call; amount only from the owner's declaration */
+export function buildGateSummary({ declared = null, policyRisk = null, server, tool, args, review = false }) {
+  const op_kind = declared && typeof declared.op_kind === 'string' ? declared.op_kind : null;
+  const assurance = op_kind ? getActuatorAssurance(op_kind) : null;
+  const own = typeof policyRisk === 'string' && policyRisk ? policyRisk.toUpperCase() : null;
+  const risk = own === 'HIGH' || review || manifestHigh(op_kind, assurance) ? 'HIGH' : own ?? (op_kind ? 'NORMAL' : 'UNDECLARED');
+  return buildThreeSecondSummary({ op_kind, server, tool, args, amount: declaredAmount(declared, args), risk, review, toolTarget: true });
+}
+
+/** false when a card's declared operation is not the one the owner policy declares now */
+export function declaredOperationMatches(declared, toolPolicy) {
+  if (declared === undefined) return true;
+  const want = declaredOperation(toolPolicy);
+  if (!want || !declared || typeof declared !== 'object' || Array.isArray(declared)) return false;
+  const ks = Object.keys(want);
+  return Object.keys(declared).length === ks.length && ks.every((k) => Object.hasOwn(declared, k) && declared[k] === want[k]);
+}
+
+function impactOf(amount, risk, assurance) {
   const parts = [];
-  if (args && typeof args === 'object') {
-    if (typeof args.amount === 'number' || typeof args.amount_cents === 'number') {
-      const amt = args.amount_cents !== undefined ? (args.amount_cents / 100).toFixed(2) : String(args.amount);
-      const cur = typeof args.currency === 'string' ? sanitizeTerminalText(args.currency).toUpperCase() : '';
-      parts.push('amount=' + amt + (cur ? ' ' + cur : ''));
-    }
-    if (typeof args.count === 'number') parts.push('count=' + args.count);
-    if (typeof args.force === 'boolean' && args.force) parts.push('force=true');
-  }
+  const shown = declaredAmountText(amount);
+  if (shown) parts.push('amount=' + shown);
   const normRisk = sanitizeTerminalText(risk || 'normal').toUpperCase() || 'NORMAL';
   parts.push('risk=' + normRisk);
   if (assurance?.axes?.widens_authority) parts.push('WIDENS_AUTHORITY');
@@ -100,8 +159,10 @@ export function buildThreeSecondSummary({
   tool = null,
   target = null,
   args = null,
+  amount = null,
   risk = 'normal',
   review = false,
+  toolTarget = false,
 } = {}) {
   const assurance = op_kind ? getActuatorAssurance(op_kind) : null;
   const safeServer = server ? sanitizeTerminalText(server) : null;
@@ -111,11 +172,14 @@ export function buildThreeSecondSummary({
     : (safeServer && safeTool ? 'Run MCP tool ' + safeServer + '/' + safeTool : (safeTool ? 'Run tool ' + safeTool : 'Execute guarded operation'));
   const what = oneLine(review ? '[DEFINITION CHANGED] ' + rawWhat : rawWhat, 120);
 
-  const rawTarget = inferTargetFromArgs(args, target);
-  const safeTargetRes = inspectOutboundDlp(rawTarget, { enabled: true, mode: 'sanitize', check_secrets: true, check_pii: true });
-  const safeTarget = oneLine(safeTargetRes.sanitized, 96);
+  const safeTarget = sanitizedTarget(toolTarget ? oneLine('mcp://' + (safeServer ?? '') + '/' + (safeTool ?? ''), 96) : inferTargetFromArgs(args, target));
+  let callArgs;
+  if (toolTarget) {
+    const text = args && typeof args === 'object' ? JSON.stringify(args) : '{}';
+    callArgs = { label: CALL_ARGS_LABEL, text: oneLine(inspectOutboundDlp(text, { enabled: true, mode: 'sanitize', check_secrets: true, check_pii: true }).sanitized, 200) };
+  }
 
-  const impact = inferImpact(args, risk, assurance);
+  const impact = impactOf(amount, risk, assurance);
 
   let reversibility;
   let floor = 'human_approval';
@@ -141,7 +205,8 @@ export function buildThreeSecondSummary({
     'IMPACT:        ' + impact,
     'REVERSIBILITY: ' + reversibility,
   ];
-  const one_liner = oneLine(what + ' -> ' + safeTarget + ' [' + impact + '; ' + (assurance?.axes?.reversibility ?? 'undeclared') + ']', 140);
+  const head = '[' + impact + '; ' + (assurance?.axes?.reversibility ?? 'undeclared') + ']';
+  const one_liner = oneLine(head + ' ' + what + ' -> ' + safeTarget, Math.max(140, head.length + 60));
 
   return Object.freeze({
     what,
@@ -152,6 +217,7 @@ export function buildThreeSecondSummary({
     axes: assurance ? assurance.axes : null,
     one_liner,
     lines,
+    ...(callArgs ? { arguments: callArgs } : {}),
   });
 }
 
@@ -214,6 +280,8 @@ export class ApprovalCooldownTracker {
       this.extraWindows = [];
     }
     this.buckets = new Map();
+    this.strictState = opts.strictState === true;
+    this.shared = opts.shared === true;
     if (this.statePath) this._load();
   }
 
@@ -238,8 +306,10 @@ export class ApprovalCooldownTracker {
   }
 
   _load() {
+    this.holdFrom = null;
     let rawText = null;
-    if (existsSync(this.statePath)) {
+    const present = existsSync(this.statePath);
+    if (present) {
       try { rawText = readFileSync(this.statePath, 'utf8'); } catch { rawText = null; }
     }
     const wChk = this._verifyWitness(rawText);
@@ -247,10 +317,12 @@ export class ApprovalCooldownTracker {
       this.tampered = wChk;
       return;
     }
-    if (!rawText) return;
+    if (!rawText) { if (this.strictState && present) this.tampered = { ok: false, code: 'COOLDOWN_STATE_UNREADABLE', reason: 'cooldown state unreadable' }; return; }
     try {
       const raw = JSON.parse(rawText);
+      if (this.strictState && !(raw && typeof raw === 'object' && raw.buckets && typeof raw.buckets === 'object')) throw new Error('shape');
       if (raw && typeof raw === 'object' && raw.buckets && typeof raw.buckets === 'object') {
+        if (Number.isFinite(raw.hold_from)) this.holdFrom = raw.hold_from;
         for (const [k, v] of Object.entries(raw.buckets)) {
           if (v && Array.isArray(v.timestamps)) {
             this.buckets.set(k, {
@@ -263,6 +335,8 @@ export class ApprovalCooldownTracker {
     } catch {
       if (this.witnessPath) {
         this.tampered = { ok: false, code: 'COOLDOWN_STATE_TAMPERED', reason: 'cooldown state unreadable' };
+      } else if (this.strictState) {
+        this.tampered = { ok: false, code: 'COOLDOWN_STATE_UNREADABLE', reason: 'cooldown state unreadable' };
       }
     }
   }
@@ -270,16 +344,17 @@ export class ApprovalCooldownTracker {
   _save() {
     if (!this.statePath) return;
     try {
-      mkdirSync(dirname(this.statePath), { recursive: true, mode: 0o700 });
-      const obj = { v: 1, buckets: Object.fromEntries(this.buckets.entries()) };
+      const obj = { v: 1, ...(this.holdFrom ? { hold_from: this.holdFrom } : {}), buckets: Object.fromEntries(this.buckets.entries()) };
       const rawText = JSON.stringify(obj) + '\n';
-      writeFileSync(this.statePath, rawText, { mode: 0o600 });
+      atomicWriteFsync(this.statePath, rawText, { tmpPrefix: '.cd-tmp-' });
       if (this.witnessPath) {
         writeWitnessAnchor(this.witnessPath, { state_sha256: this._sha256(rawText) }, { witnessKeyHex: this.witnessKeyHex });
       }
     } catch {
-      // Non-fatal persistence error; in-memory state still enforces cooldown
+      // Non-fatal persistence error; in-memory state still enforces cooldown (strictState refuses the request instead)
+      return false;
     }
+    return true;
   }
 
   _maxRetentionMs() {
@@ -347,7 +422,21 @@ export class ApprovalCooldownTracker {
     return { ok: true, blocked: false, code: null, retry_after_s: 0, count: shortCount };
   }
 
-  checkAndRecord({ principal = null, agent = 'unknown', scope = 'unknown', target = '' } = {}, nowMs = Date.now()) {
+  checkAndRecord(input = {}, nowMs = Date.now()) {
+    if (!this.shared || !this.statePath || !this.enabled) return this._checkAndRecord(input, nowMs);
+    try {
+      return withProcessLock(this.statePath + '.lock', () => {
+        this.buckets = new Map();
+        this.tampered = null;
+        this._load();
+        return this._checkAndRecord(input, nowMs);
+      }, { timeoutMs: 5000 });
+    } catch {
+      return { ok: false, blocked: true, code: 'COOLDOWN_STATE_LOCKED', retry_after_s: Math.max(1, Math.ceil(this.cooldownMs / 1000)), count: 0, reason: 'cooldown state is unavailable' };
+    }
+  }
+
+  _checkAndRecord({ principal = null, agent = 'unknown', scope = 'unknown', target = '' } = {}, nowMs = Date.now()) {
     if (!this.enabled) {
       return { ok: true, blocked: false, code: null, retry_after_s: 0, count: 0 };
     }
@@ -376,6 +465,8 @@ export class ApprovalCooldownTracker {
         };
       }
     }
+    if (this.holdFrom) { const until = this.holdFrom + Math.max(this._maxRetentionMs(), this.cooldownMs);
+      if (nowMs < until) return { ok: false, blocked: true, code: 'COOLDOWN_RESTORE_HOLD', retry_after_s: Math.max(1, Math.ceil((until - nowMs) / 1000)), count: 0, reason: 'the cooldown state was restored from a backup and is held for one window' }; }
     const authPrincipal = typeof principal === 'string' && principal ? principal : String(agent || 'unknown');
     const normScope = String(scope || 'unknown');
     const normTarget = String(target || '');
@@ -391,7 +482,9 @@ export class ApprovalCooldownTracker {
     // 2. Fine-grained per-principal/scope/target bucket
     const targetKey = 'target|' + authPrincipal + '|' + normScope + '|' + normTarget;
     const targetRes = this._evalBucket(targetKey, this.maxRequests, normScope, nowMs);
-    this._save();
+    if (this._save() === false && this.strictState && !targetRes.blocked) {
+      return { ok: false, blocked: true, code: 'COOLDOWN_STATE_WRITE_FAILED', retry_after_s: Math.max(1, Math.ceil(this.cooldownMs / 1000)), count: 0, reason: 'cooldown state could not be written' };
+    }
     return targetRes;
   }
 }

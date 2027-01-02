@@ -29,9 +29,11 @@
 // first). policy.loggedRef() answers the same question for a ref alone (no git, no token, no network), before resolveTarget.
 // Force is never possible: the agent names a ref only (no refspec, a "+" or a force flag is GIT_FORCE_REFUSED), the commit is
 // made on top of the approved old tip and pushed without --force, and the tip is re-checked right before the push.
+import {unsent,builtin} from './unsent.mjs';
 import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {readFileSync,writeFileSync,lstatSync,realpathSync,existsSync,rmSync,openSync,closeSync,fstatSync,readSync,constants as FC} from 'node:fs';
+import {actuatorConfig} from './config.mjs';
 import {join,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gitEnv} from './git-env.mjs';
@@ -78,7 +80,7 @@ function runA(argv,{input,env,timeoutMs=5000,fd3,cwd}={}){return new Promise((re
 });}
 /** the raw git.push config object (inline ctx.config, else <cwd>/actuator-config/git.push.json) or null */
 function rawConf(ctx){let c=ctx&&ctx.config&&(typeof ctx.config.bare==='string'||ctx.config.remote!==undefined)?ctx.config:null;
-  if(!c){try{c=JSON.parse(readFileSync(join(process.cwd(),'actuator-config','git.push.json'),'utf8'));}catch{return null;}}
+  if(!c){c=actuatorConfig('git.push',null);if(!c)return null;}
   return c&&typeof c==='object'&&!Array.isArray(c)?c:null;}
 function conf(ctx){const c=rawConf(ctx);if(!c)return null;
   const pol=parseRefPolicy(c);if(!pol.ok)return {err:pol.code};
@@ -153,8 +155,8 @@ function loggedPush(plan,ctx){const c=conf(ctx);if(!c)return {ok:false,code:'GIT
 function loggedRef(ref,ctx){const c=rawConf(ctx);if(!c)return {ok:false,code:'GIT_NOT_READY'};const p=parseRefPolicy(c);if(!p.ok)return {ok:false,code:p.code};
   if(typeof ref!=='string'||!Array.isArray(c.refs)||!c.refs.includes(ref))return {ok:false,code:'GIT_UNKNOWN_REF'};
   return loggedRefMatch(ref,p);}
-export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'GIT_NOT_READY'};const b=plan.bind;
-  const no=(code)=>({outcome:'NOT_SENT',record_ref:null,claims:{},code});
+export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:'GIT_NOT_READY'});const b=plan.bind;
+  const no=(code)=>unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code});
   if(c.err)return no(c.err);
   // the approved remote must be the configured one (a plan approved for another remote, or for the other mode, sends nothing)
   if(c.https?b.remote!==c.url:b.remote!==undefined)return no('TARGET_CHANGED');
@@ -194,7 +196,7 @@ export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return {outc
       if(t===cm.out)return unknown();
       if(t===null)return unknown();
       if(p.timedOut&&t!==b.old_sha)return unknown();
-      return no(p.timedOut?'GIT_TIMEOUT':'GIT_PUSH_REJECTED');
+      return {...no(p.timedOut?'GIT_TIMEOUT':'GIT_PUSH_REJECTED')};
     }
     {const f2=nextFault(c);if(f2==='error_created')return unknown();if(f2==='hang_created')return new Promise(()=>{});}
     return {outcome:'DELIVERED',record_ref:cm.out,claims:{on_ref:true,content_sha256:b.content_sha256}};}
@@ -207,6 +209,7 @@ export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return {outc
 // else between our push and this read gives a false MISMATCH; that fails closed (listed for the owner), which is acceptable. No target
 // in the receipt, or a ref this config does not list: on_ref false (MISMATCH), never true.
 const targetRefOf=(rc,refs)=>{const t=rc&&typeof rc.target_id==='string'&&rc.target_id.startsWith('git:')?rc.target_id.slice(4):null;return t&&refNameOk(t)&&refs.has(t)?t:null;};
+builtin(meta.op_kind,execute);
 export async function verify(rc,ctx){const c=conf(ctx);if(!c||c.err)return {reachable:false,found:false,observed:{}};if(!rc||typeof rc.record_ref!=='string'||!/^[0-9a-f]{40,64}$/.test(rc.record_ref))return {reachable:true,found:false,observed:{}};
   if(c.https)return verifyHttps(rc,c);
   const G=(args,o)=>runA(GIT(['--git-dir='+c.bare,...args]),{timeoutMs:c.stepMs,...o});

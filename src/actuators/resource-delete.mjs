@@ -6,8 +6,10 @@
 // POST /v1/deletions (Idempotency-Key = the attempt id) -> {id:"del_..."}; read back with GET /v1/deletions/{id}. Not reversible.
 // count_estimate is a SIGNED ESTIMATE shown to the owner for review (and refused here above the resource's max_count); it is sent to
 // the deletion endpoint but is NOT a hard upper bound that the endpoint enforces: the backend and the scope decide what is deleted.
+import {unsent,builtin} from './unsent.mjs';
 import {createHash} from 'node:crypto';
 import {readFileSync,lstatSync} from 'node:fs';
+import {actuatorConfig} from './config.mjs';
 import {join,isAbsolute} from 'node:path';
 import {deletionLine} from '../actuator-lines.mjs';
 const sha=(s)=>createHash('sha256').update(s).digest('hex');
@@ -17,7 +19,7 @@ export const RESOURCE_TYPES=Object.freeze(['db','bucket','branch']);
 const TARGET=/^(db|bucket|branch):([A-Za-z0-9._\/-]{1,128})$/, SCOPE=/^[A-Za-z0-9._:\/*=-]{1,128}$/, REC=/^del_[A-Za-z0-9]{1,64}$/;
 export const MAX_COUNT=1_000_000_000;
 function conf(ctx){let c=ctx&&ctx.config&&typeof ctx.config.api_base==='string'?ctx.config:null;
-  if(!c){try{c=JSON.parse(readFileSync(join(process.cwd(),'actuator-config','resource.delete.json'),'utf8'));}catch{return null;}}
+  if(!c){c=actuatorConfig('resource.delete',null);if(!c)return null;}
   let u;try{u=new URL(c.api_base);}catch{return null;}if(u.protocol!=='http:'||u.hostname!=='127.0.0.1'||u.pathname!=='/'||u.search||u.hash)return null;
   if(typeof c.token_path!=='string'||!isAbsolute(c.token_path)||!c.resources||typeof c.resources!=='object'||Array.isArray(c.resources))return null;
   let st;try{st=lstatSync(c.token_path);}catch{return null;}if(!st.isFile()||(st.mode&0o077)||st.uid!==process.getuid())return null;
@@ -35,12 +37,13 @@ export function resolveTarget(req,ctx){const c=conf(ctx);if(!c)return {ok:false,
   return {ok:true,plan:{target_kind:meta.target_kind,target_id:a.target,facts:{count_estimate:a.count_estimate},body:{content:line,resource_type:type,name,scope:a.scope,count_estimate:a.count_estimate},
     body_digest:sha(JSON.stringify(['resource.delete',type,name,a.scope,a.count_estimate])),deny_key:sha(JSON.stringify([a.target,a.scope])),
     bind:{resource_type:type,target_id:a.target,scope:a.scope,count_estimate:a.count_estimate,api_base:c.base}}};}
-export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'RESOURCE_NOT_READY'};const b=plan.body;
+export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:'RESOURCE_NOT_READY'});const b=plan.body;
   let r;try{r=await call(c,'POST','/v1/deletions',{resource_type:b.resource_type,target_id:b.name,scope:b.scope,count_estimate:b.count_estimate},key);}
   catch{return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'RESOURCE_NO_ANSWER'};}
   if(r.status===200&&r.j&&typeof r.j.id==='string'&&REC.test(r.j.id))return {outcome:'DELIVERED',record_ref:r.j.id,claims:{target_id:plan.target_id,scope:b.scope},detail:{http_status:200}};
   if(r.status>=500||r.status<200)return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'RESOURCE_5XX',detail:{http_status:r.status}};
   return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'RESOURCE_REFUSED',detail:{http_status:r.status}};}
+builtin(meta.op_kind,execute);
 export async function verify(rc,ctx){const c=conf(ctx);if(!c)return {reachable:false,found:false,observed:{}};if(!rc||typeof rc.record_ref!=='string'||!REC.test(rc.record_ref))return {reachable:true,found:false,observed:{}};
   let r;try{r=await call(c,'GET','/v1/deletions/'+rc.record_ref);}catch{return {reachable:false,found:false,observed:{}};}
   if(r.status!==200||!r.j||typeof r.j.resource_type!=='string'||typeof r.j.target_id!=='string')return {reachable:true,found:false,observed:{}};

@@ -7,12 +7,20 @@
 //   guard anchor verify   check a Broker journal and its anchors (tools/guard-anchor.mjs).
 //   guard harden  write the strict Broker config (a required Tier 2 anchor); guard doctor --profile strict checks its invariants.
 // Everything stays inside the workspace directory and this machine: no sudo, no network, nothing under /tmp.
+import { randomIdHex } from '../id-random.mjs';
 import {spawn,spawnSync} from 'node:child_process';
 import {accessSync,constants as FS,mkdirSync,writeFileSync,readFileSync,existsSync,chmodSync,rmSync,statSync,readdirSync,openSync,closeSync,realpathSync,lstatSync} from 'node:fs';
 import {join,resolve,dirname,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomBytes,createHash} from 'node:crypto';
 import {checkMkdirTarget,safeMkdirSync,nearestExistingAncestor} from '../safe-mkdir.mjs';
+import {initKillSwitch} from '../security/kill-switch.mjs';
+import {actuatorConfig} from '../actuators/config.mjs';
+import {parseBrokerSafety,resolveGateSettings} from '../security/broker-safety-config.mjs';
+import {brokerKillSwitchDirs,parseKillSwitchConfig} from '../security/kill-switch-wiring.mjs';
+import {parseBrokerIdentity,checkGateTenant} from '../security/tenant-isolation.mjs';
+import {AGENT_SANDBOX_FILE,writeAgentSandboxMarker,agentSandboxRow} from './guard-agent-sandbox-cli.mjs';
+import {DEFAULT_BWRAP_PATH,probeStrictSandbox} from '../security/strict-sandbox.mjs';
 import {socketPathMax,helperSpec,formatCcFailure,checkSupportedOs,checkProfilePlatform,isSupportedPlatform,checkWslDrvFs,checkPosixModeEnforced} from '../platform.mjs';
 export const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..','..');
 const PKG=JSON.parse(readFileSync(join(ROOT,'package.json'),'utf8'));
@@ -88,6 +96,8 @@ export function init(v){
   if(agentUser!==undefined){if(agentUser===v['broker-user'])fail('GUARD_USAGE','the agent user and the Broker user must be different OS users');
     const a=spawnSync('/usr/bin/id',['-u','--',agentUser],{encoding:'utf8'});const au=a.status===0&&/^[0-9]+$/.test(String(a.stdout).trim())?Number(String(a.stdout).trim()):null;
     if(au!==null&&au===process.getuid())fail('GUARD_RUNNING_AS_AGENT','guard init --profile strict is running as the agent user '+agentUser+' (uid '+au+'); nothing was created. Run it as the owner, not as the user the agent runs as');}
+  if(v['agent-sandbox']){if(profile!=='strict')fail('GUARD_USAGE','--agent-sandbox needs the strict profile');
+    const sb=probeStrictSandbox();if(!sb.ok)fail(sb.code,sb.reason+'; nothing was created. Install bubblewrap at '+DEFAULT_BWRAP_PATH+' and allow unprivileged user namespaces, or leave out --agent-sandbox');}
   if(existsSync(d)&&readdirSync(d).length)fail('GUARD_DIR_NOT_EMPTY','pass --dir with a new or empty directory (guard doctor --dir '+d+' checks an existing workspace)');
   const P=paths(d);if(Buffer.byteLength(P.sock)>SOCK_MAX)fail('GUARD_DIR_TOO_LONG','the Broker socket path would exceed '+SOCK_MAX+' bytes on '+process.platform+'; pass a shorter --dir');
   for(const [what,ok] of [['ssh-keygen',existsSync('/usr/bin/ssh-keygen')],['git',existsSync('/usr/bin/git')]])if(!ok)fail('GUARD_PREREQ_MISSING',what+' is required (install it, then run guard init again)');
@@ -137,6 +147,10 @@ function initSteps(v,d,P,profile,client){
     agents:{[AGENT]:[process.getuid()]},actuators:{'git.push_commits':{}},guard_uids:[],
     approval:{mode:'test',allowed_signers:join(P.owner,'allowed_signers'),krl:join(P.owner,'krl'),sig_dir:join(P.broker,'sig')},
     grants:{owner_signers:join(P.owner,'grant_signers'),krl:join(P.owner,'krl'),principal:'owner@guard.local',sig_dir:join(P.broker,'sig')}};
+  // the kill switch, with this owner key pinned as the only key that may release it (strict: inside the Broker's own directory)
+  const ksDir=profile==='strict'?join(P.broker,'kill-switch'):join(d,'kill-switch');
+  initKillSwitch(ksDir,{owner:{publicKey:kt+' '+blob}});
+  brokerCfg.kill_switch={dir:ksDir,required:true};
   put(join(P.broker,'guard-broker.json'),JSON.stringify(brokerCfg),0o600);
   const helpers=buildHelpers(P);
   // the owner-signed charter
@@ -152,9 +166,10 @@ function initSteps(v,d,P,profile,client){
   const mcpCfg=mcpConfig(P,profile,delegationShaOf(DEL),principal);put(join(P.mcp,'guard-mcp.json'),JSON.stringify(mcpCfg,null,2)+'\n',0o600);
   const snippet=clientSnippet(client,P);put(join(P.client,snippet.file),snippet.text,0o644);
   const w={format:'immune-guard-workspace-v1',version:VERSION,profile,created_at:new Date().toISOString(),install_root:ROOT,owner_key:key,owner_key_generated:generated,
-    owner_fingerprint:fingerprint(pub),agent:AGENT,charter_id:'local',client,...(profile==='strict'?{broker_user:v['broker-user'],...(typeof v['agent-user']==='string'?{agent_user:v['agent-user']}:{})}:{}),
+    owner_fingerprint:fingerprint(pub),agent:AGENT,charter_id:'local',client,...(profile==='strict'?{broker_user:v['broker-user'],...(typeof v['agent-user']==='string'?{agent_user:v['agent-user']}:{}),...(v['agent-sandbox']?{agent_sandbox:true}:{})}:{}),
     broker:{dir:P.broker,socket:P.sock},sandbox:bare,helpers,delegation_sha:delegationShaOf(DEL),tool_table_pin:mcpCfg.tool_table_pin};
   put(join(d,'guard.json'),JSON.stringify(w,null,2)+'\n',0o600);
+  if(w.agent_sandbox)writeAgentSandboxMarker(d,w);
   say('guard init '+VERSION+' (profile: '+profile+')');
   say('  workspace         '+d+'  (0700)');
   say('  owner key         '+(generated?key+'  (new, no passphrase: for practice; use --owner-key for your own key)':key)+'  '+w.owner_fingerprint);
@@ -200,12 +215,16 @@ function strictSteps(w,P){const u=w.broker_user;return ['Strict profile: the Bro
   ...(typeof w.agent_user==='string'?['  chgrp "$(id -gn '+w.agent_user+')" '+P.run+' && chmod 2750 '+P.run+'   # the agent ('+w.agent_user+') may reach the Broker socket; only '+u+' writes there']:[]),
   '  runuser -u '+u+' -- node '+join(ROOT,'tools','guard-broker.mjs')+' --socket '+P.sock+(typeof w.agent_user==='string'?' --socket-mode 0660':'')+' --serve-guard --preload '+w.helpers.so+' --peercred-helper '+w.helpers.pc,
   'Check the layout as the Broker user:  runuser -u '+u+' -- node '+join(ROOT,'bin','guard.mjs')+' doctor --profile strict --dir '+P.d,
-  'Then install the MCP shell root-owned as described in docs/MCP-QUICKSTART.md and point your client at it.',
+  'Then install the MCP shell root-owned as described in docs/MCP-QUICKSTART.md and '+(w.agent_sandbox?'start the agent as below.':'point your client at it.'),
+  ...(w.agent_sandbox?['Agent sandbox (opt-in): start the agent'+(w.agent_user?' as '+w.agent_user:' as the user the agent runs as')+' with:',
+    '  node '+join(ROOT,'bin','guard.mjs')+' agent-sandbox run --dir '+P.d+' --work <agent folder> -- <agent command>',
+    '  Inside, GUARD_BROKER_SOCKET names the Broker socket. There is no network unless --network is given. The agent user must be able to read '+join(P.d,AGENT_SANDBOX_FILE)+'.',]:[]),
   'Until then, guard doctor reports the posture honestly.'].join('\n');}
 
 // ---------------------------------------------------------------- isolation probes (read-only)
-// What this host offers for the strict profile, found without changing anything: no sudo, no package manager, nothing installed.
-// bwrap / unshare are run once with a no-op command inside new unprivileged namespaces (nothing is mounted or written outside them);
+// The strict profile isolates the Broker by running it as its own OS user. useradd and runuser, which its printed root steps use, are only looked up.
+// No sudo, no package manager, nothing installed.
+// bwrap (used by the optional guard agent-sandbox) and unshare are reported; they are run once with a no-op command inside new unprivileged namespaces (nothing is mounted or written outside them);
 // podman is only looked up, never run (running it would create per-user state).
 const findExe=(n)=>{for(const p of String(process.env.PATH||'/usr/local/bin:/usr/bin:/bin').split(':').filter((x)=>x.startsWith('/'))){const f=join(p,n);try{const s=statSync(f);if(s.isFile()&&(s.mode&0o111))return f;}catch{}}return null;};
 const readSys=(f)=>{try{return readFileSync(f,'utf8').trim();}catch{return null;}};
@@ -217,19 +236,23 @@ export function isolationProbes(){
     bwrap:{path:bw,...(bw?run(bw,['--ro-bind','/','/','--dev','/dev','--proc','/proc','--unshare-all','--die-with-parent','--',t]):{works:false,detail:'not installed'})},
     unshare:{path:us,...(us?run(us,['--user','--map-root-user','--pid','--net','--fork','--',t]):{works:false,detail:'not installed'})},
     podman:{path:pm,works:null,detail:pm?'installed (not run by guard doctor)':'not installed'}};
-  out.no_network_sandbox=!!(out.bwrap.works||out.unshare.works);return out;}
-function isolationRows(add,probe){
+  const sys=(n)=>findExe(n)??['/usr/sbin','/sbin','/usr/bin','/bin'].map((d)=>join(d,n)).find((f)=>{try{const s=statSync(f);return s.isFile()&&!!(s.mode&0o111);}catch{return false;}})??null;
+  out.method='separate-os-user';out.os_users={useradd:sys('useradd'),runuser:sys('runuser')};
+  out.no_network_sandbox=!!(out.bwrap.works||out.unshare.works);out.sandbox_used=false;return out;}
+function isolationRows(add,probe,w=null){
   if(process.platform==='darwin'){
-    add('INFO','isolation (macOS)','Linux namespace sandboxes (bwrap / unshare) and --profile strict OS-user isolation are Linux-only; macOS supports --profile light for local evaluation/development');
+    add('INFO','isolation (macOS)','--profile strict isolates the Broker with a separate OS user and is Linux-only; macOS supports --profile light for local evaluation/development');
     return;}
-  const b=probe.bwrap,u=probe.unshare,p=probe.podman;
-  add(b.works?'PASS':'WARN','isolation: bwrap',b.path?(b.works?b.path+' runs a process in new namespaces without root (no network inside)':b.path+' present but the probe failed: '+b.detail):'not installed',
-    b.works?'':b.path?'unprivileged user namespaces look restricted on this host; ask the host owner, or use separate OS users (--broker-user)':'install bubblewrap from your distribution (as the host owner), or use separate OS users (--broker-user)');
-  add(u.works?'PASS':'WARN','isolation: unshare',u.path?(u.works?u.path+' --user --net works without root':u.path+' present but the probe failed: '+u.detail):'not installed','separate OS users (--broker-user) work without either');
-  // podman is only looked up, never run: an informational row, never a PASS
-  add('INFO','isolation: podman',p.path?p.path+' (rootless containers possible; not run by doctor)':'not installed (optional)');
-  add(probe.no_network_sandbox?'PASS':'WARN','strict profile readiness',probe.no_network_sandbox?'this host can start an agent or an upstream without network and with a private view of the system (bwrap / unshare), next to separate OS users (--broker-user)':'no unprivileged sandbox here: the strict profile relies on separate OS users only (--broker-user)',
-    probe.no_network_sandbox?'':'guard init --profile strict --broker-user <name>');}
+  const os=probe.os_users,missing=Object.entries(os).filter(([,x])=>!x).map(([k])=>k);
+  add(missing.length?'WARN':'INFO','strict profile readiness',missing.length?'the strict profile runs the Broker as its own OS user; not found here: '+missing.join(', ')+', which the printed root steps use':
+    'the strict profile runs the Broker as its own OS user (--broker-user); useradd and runuser, used by the printed root steps, are present. This host check does not set anything up',
+    missing.length?'install the missing shadow-utils or util-linux tool as the host owner before the strict-profile steps':'guard init --profile strict --broker-user <name>');
+  const unused='not used by guard init --profile strict or by any guard command; optional for your own sandboxing';
+  {const x=probe.bwrap;const state=x.path?x.path+(x.works?' works without root':' present but the probe failed: '+x.detail):'not installed';
+    if(w&&w.agent_sandbox===true){probe.sandbox_used=true;add('INFO','isolation: bwrap',state+' (used by guard agent-sandbox, which this workspace turned on)');}
+    else add('INFO','isolation: bwrap',state+' (not used by guard init --profile strict by default; '+DEFAULT_BWRAP_PATH+' is used when the optional --agent-sandbox is chosen)');}
+  for(const n of ['unshare']){const x=probe[n];add('INFO','isolation: '+n,(x.path?x.path+(x.works?' works without root':' present but the probe failed: '+x.detail):'not installed')+' ('+unused+')');}
+  const p=probe.podman;add('INFO','isolation: podman',(p.path?p.path+' (not run by doctor)':'not installed')+' ('+unused+')');}
 
 // ---------------------------------------------------------------- doctor
 export async function doctor(v){{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}const d=wsDir(v);const rows=[];const add=(st,name,msg,next)=>rows.push({st,name,msg,next});
@@ -238,9 +261,11 @@ export async function doctor(v){{const os=checkSupportedOs();if(!os.ok)fail(os.c
   add(isSupportedPlatform()?'PASS':'FAIL','platform',process.platform==='darwin'?'darwin (light profile supported for local evaluation; strict OS-user isolation requires Linux)':process.platform,'ORIMUSU Broker supports Linux (light and strict) and macOS (light only)');
   add(existsSync('/usr/bin/ssh-keygen')?'PASS':'FAIL','ssh-keygen','/usr/bin/ssh-keygen','install the OpenSSH client tools');
   add(existsSync('/usr/bin/git')?'PASS':'FAIL','git','/usr/bin/git','install git');
-  const probe=isolationProbes();isolationRows(add,probe);v.__probe=probe;
-  let w=null;try{w=readWorkspace(d);add('PASS','workspace',d+' (profile '+w.profile+', created '+String(w.created_at).slice(0,10)+')');}
-  catch(e){add('FAIL','workspace',e.code,e.next);return report(rows,null,v);}
+  let w=null,wErr=null;try{w=readWorkspace(d);}catch(e){wErr=e;}
+  const probe=isolationProbes();isolationRows(add,probe,w);v.__probe=probe;
+  if(wErr){add('FAIL','workspace',wErr.code,wErr.next);return report(rows,null,v);}
+  add('PASS','workspace',d+' (profile '+w.profile+', created '+String(w.created_at).slice(0,10)+')');
+  if(w.profile==='strict'){const [st,msg,next]=agentSandboxRow(d,w);add(st,'agent sandbox',msg,next);}
   const P=paths(d);
   const st=statSync(d);add((st.mode&0o077)===0&&st.uid===process.getuid()?'PASS':'FAIL','workspace permissions',((st.mode&0o777).toString(8)),'chmod 700 '+d);
   if(w.profile==='light')add('WARN','parent folders','one OS user: the folders above this workspace belong to this user (or root), and anything running as this user can replace them. guard init made the workspace level by level through open directories, which stops a swapped link, but with one user the ownership of the parent folders cannot be guaranteed','use the strict profile (a separate Broker user) so the parent folders can be checked');
@@ -259,8 +284,8 @@ export async function doctor(v){{const os=checkSupportedOs();if(!os.ok)fail(os.c
     let extraGated;
     if(typeof c.actuator_manifest==='string'&&c.actuator_manifest){const {loadMcpManifestTools}=await import('../mcp/manifest-tools.mjs');extraGated=(await loadMcpManifestTools(c.actuator_manifest)).extraGated;}
     const want=pinOf(c.expose,extraGated);add(c.tool_table_pin===want?'PASS':'FAIL','tool table pin',c.tool_table_pin===want?'matches the exposed tools':(!extraGated&&c.tool_table_pin===legacyPinOf(c.expose))?'made by an earlier version (names and input schemas only)':'differs',
-      c.tool_table_pin!==want&&!extraGated&&c.tool_table_pin===legacyPinOf(c.expose)?'replace tool_table_pin in '+join(P.mcp,'guard-mcp.json')+' with the output of  node tools/mcp-pin.mjs tool-list '+(Array.isArray(c.expose)?c.expose.join(' '):'<expose names>'):'run guard init in a new directory');
-    const s4=s4PinOf();add(c.guard_wiring&&c.guard_wiring.s4_src_sha256===s4?'PASS':'WARN','install pin',c.guard_wiring&&c.guard_wiring.s4_src_sha256===s4?'matches this install':'this install changed since guard init','run guard init again after an upgrade');}
+      c.tool_table_pin!==want&&!extraGated&&c.tool_table_pin===legacyPinOf(c.expose)?'replace tool_table_pin in '+join(P.mcp,'guard-mcp.json')+' with the output of  guard pin tool-list '+(Array.isArray(c.expose)?c.expose.join(' '):'<expose names>'):'run guard init in a new directory');
+    const s4=s4PinOf();add(c.guard_wiring&&c.guard_wiring.s4_src_sha256===s4?'PASS':'WARN','install pin',c.guard_wiring&&c.guard_wiring.s4_src_sha256===s4?'matches this install':'this install changed since guard init','expected after an upgrade or when the workspace was made by a Broker in another directory; no command updates it in an existing workspace (guard init refuses a non-empty directory). See README "Compatibility and protocol identifiers", or create a new workspace with guard init --dir NEW_DIR');}
   catch{add('FAIL','MCP shell config','unreadable','run guard init in a new directory');}
   add(existsSync(w.helpers?.so??'')&&existsSync(w.helpers?.pc??'')?'PASS':'FAIL','Broker helpers','built','run guard init again (needs cc)');
   // Broker process
@@ -270,6 +295,7 @@ export async function doctor(v){{const os=checkSupportedOs();if(!os.ok)fail(os.c
    if(!f)add('PASS','journal','none yet (guard try writes one)');
    else{const r=spawnSync(process.execPath,[join(ROOT,'tools','guard-anchor.mjs'),'verify','--journal',f,'--key',join(P.broker,'evidence-hmac.key'),'--json'],{encoding:'utf8'});
      let o=null;try{o=JSON.parse(r.stdout);}catch{}add(o&&o.ok?'PASS':'FAIL','journal and anchor',o?(o.ok?'chain and local anchor OK ('+(o.lines??0)+' lines, '+(f===j?'Broker':'guard try')+')':o.code):'no answer','run guard anchor verify --dir '+d+' for details');}}
+  await (await import('./guard-journal-cli.mjs')).doctorGateJournal(d,add);
   // isolation posture: the honest line
   if(w.profile==='light')add('WARN','isolation','light profile: one OS user. The owner signature is enforced, but credentials are NOT isolated from an agent that runs as this user with a shell.',
     'before production credentials: guard init --profile strict --broker-user <name>');
@@ -286,6 +312,9 @@ function report(rows,w,v){
   const f=rows.filter((r)=>r.st==='FAIL').length,wn=rows.filter((r)=>r.st==='WARN').length;say('');say('result: '+(f?'FAIL':'OK')+' ('+f+' fail, '+wn+' warn)');return f?1:0;}
 
 // ---------------------------------------------------------------- try
+/** the Broker's actuate safety settings for the practice engine: its own state directory, never the Broker's witness anchors */
+function trySafety(s,dir){const drop=(o)=>{if(!o)return o;const {witness_path,witnessPath,...rest}=o;return rest;};
+  return {dir,...(s.ifc?{ifc:s.ifc}:{}),...(s.dlp?{dlp:drop(s.dlp)}:{}),...(s.approvalUx?{approvalUx:{...s.approvalUx,...(s.approvalUx.cooldown?{cooldown:drop(s.approvalUx.cooldown)}:{})}}:{}),...(s.cumulativeBudget?{cumulativeBudget:drop(s.cumulativeBudget)}:{})};}
 export async function tryRun(v){{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}const d=wsDir(v);const w=readWorkspace(d);const P=paths(d);const T0=Date.now();
   const step=(n,m)=>say('['+((Date.now()-T0)/1000).toFixed(1)+'s] '+n+' '+m);
   const [{createActuatorEngine},A,{loadEvidenceKey},{createSshVerifier},{buildStatement},{declaredBind,bindSha256},{delegationSha}]=await Promise.all([
@@ -293,14 +322,20 @@ export async function tryRun(v){{const os=checkSupportedOs();if(!os.ok)fail(os.c
   // the journal (and its anchor) from earlier runs is kept and extended; only this run's scratch is cleared
   dir(P.tryRun);for(const x of ['agent','broker-work.git','push.bundle','sig'])rmSync(join(P.tryRun,x),{recursive:true,force:true});
   const runTag=new Date().toISOString()+' '+randomBytes(3).toString('hex');   // every run pushes new content, so a second run has something to commit
-  const cfg={...JSON.parse(readFileSync(join(P.broker,'actuator-config','git.push_commits.json'),'utf8')),work:join(P.tryRun,'broker-work.git')};
+  const acfg=actuatorConfig('git.push_commits',null,P.broker);if(!acfg)fail('GUARD_ACTUATOR_CONFIG_BAD','check '+join(P.broker,'actuator-config','git.push_commits.json')+': a regular file owned by this user, mode 0600, holding one JSON object');
+  const cfg={...acfg,work:join(P.tryRun,'broker-work.git')};
   const dels=JSON.parse(readFileSync(join(P.broker,'delegations.json'),'utf8'));const del=dels[0];
   const evk=loadEvidenceKey(join(P.broker,'evidence-hmac.key'));
   const verifier=createSshVerifier({mode:'test',allowedSigners:join(P.owner,'allowed_signers'),krl:join(P.owner,'krl'),sigDir:dir(join(P.tryRun,'sig'))});
   const journal=join(P.tryRun,'actuator-journal.jsonl');
-  const engine=createActuatorEngine({actuators:new Map([['git.push_commits',A]]),ctxFor:()=>({config:cfg}),journalFile:journal,hmac:evk.hmac,
+  let ksc,ident,safety,rid;try{const bc=JSON.parse(readFileSync(join(P.broker,'guard-broker.json'),'utf8'));rid=bc.identity;ksc=parseKillSwitchConfig(bc.kill_switch);ident=parseBrokerIdentity(bc.identity,new Set(Object.keys(bc.agents??{})));safety=parseBrokerSafety(bc);}
+  catch(e){fail(e.code??'GUARD_BROKER_CONFIG_BAD','check '+join(P.broker,'guard-broker.json'));}
+  const IFC=await import('../security/ifc-taint.mjs');let ifcStore;
+  try{const iw=IFC.workspaceIfc(P.broker);checkGateTenant(iw,rid);resolveGateSettings(iw.gate??{},iw.broker);ifcStore=new IFC.IfcStore(join(P.tryRun,'ifc'),iw.config,{dlp:safety.dlp?{...safety.dlp}:{}});}catch(e){fail(e.code??'IFC_CONFIG_BAD',e.detail??'ifc');}
+  let ksd;try{ksd=brokerKillSwitchDirs(P.broker,ksc);}catch(e){fail(e.code??'KILL_SWITCH_CONFIG_BAD',e.detail??'kill switch');}
+  const engine=createActuatorEngine({killSwitchDir:ksd.primary,killSwitchAlsoDirs:ksd.others,killSwitchWitnessPath:ksd.witnessPath,killSwitchRequired:ksd.required,...ident,...trySafety(safety,P.tryRun),ifcStore,actuators:new Map([['git.push_commits',A]]),ctxFor:()=>({config:cfg}),journalFile:journal,hmac:evk.hmac,
     delegations:{get:(s)=>s===delegationSha(del)?del:null},agents:new Map([[AGENT,new Set([process.getuid()])]]),approvalMode:'test',verifier});
-  const ask=(args,proof)=>engine.request({request_id:randomBytes(16).toString('hex'),agent:AGENT,op_kind:'git.push_commits',delegation_sha:delegationSha(del),args,...(proof?{proof}:{})},{uid:process.getuid()});
+  const ask=(args,proof)=>engine.request({request_id:randomIdHex(16),agent:AGENT,op_kind:'git.push_commits',delegation_sha:delegationSha(del),args,...(proof?{proof}:{})},{uid:process.getuid()});
   say('guard try '+VERSION+' (profile '+w.profile+'): one protected push to the local practice repository; nothing leaves this machine');
   // 1. the agent side: a clone, two commits (three files, one dotfile), a bundle
   const agent=join(P.tryRun,'agent');git(['clone','-q','--no-tags',cfg.bare,agent]);const gi=(...a)=>git(['-C',agent,...a]);
@@ -311,7 +346,7 @@ export async function tryRun(v){{const os=checkSupportedOs();if(!os.ok)fail(os.c
   const args={ref:MAIN,new_sha:head,bundle:readFileSync(bf).toString('base64')};
   step('1.','agent made 2 commits (3 files) on main and asks to push them');
   // 2. no signature: a card, nothing pushed
-  const r0=await ask(args);if(r0.verdict!=='DENIED'||r0.reason!=='IFC_PROOF_REQUIRED')fail('GUARD_TRY_UNEXPECTED','unexpected answer without a card: '+([r0.verdict,r0.reason,...(Array.isArray(r0.reasons)?r0.reasons:[])].filter(Boolean).join(' ')||'no verdict'));
+  const r0=await ask(args);if(r0.reason==='KILL_SWITCH_ACTIVE'||r0.reason==='KILL_SWITCH_STATE_CORRUPT')fail(r0.reason,'the workspace kill switch stops execution; see guard kill-switch status --dir '+d);if(r0.after_hours)fail(r0.reason,'broker/guard-broker.json approval_ux.after_hours stops this operation at this hour');if(r0.verdict!=='DENIED'||r0.reason!=='IFC_PROOF_REQUIRED')fail('GUARD_TRY_UNEXPECTED','unexpected answer without a card: '+([r0.verdict,r0.reason,...(Array.isArray(r0.reasons)?r0.reasons:[])].filter(Boolean).join(' ')||'no verdict'));
   const rt=await A.resolveTarget({request_id:'card',op_kind:'git.push_commits',agent:AGENT,args},{config:cfg});if(!rt.ok)fail('GUARD_TRY_UNEXPECTED',rt.code);
   step('2.','no owner signature -> card (nothing pushed). The card the owner sees:');
   for(const l of rt.plan.body.content.split('\n').slice(0,14))say('      | '+l);
@@ -389,16 +424,20 @@ export function anchor(rest,v){const args=[...rest];
 
 // ---------------------------------------------------------------- main
 export const HELP='guard '+'<command> [options]  (ORIMUSU Broker '+VERSION+')\n\n'+
-'  guard init   [--dir DIR] [--profile light|strict] [--broker-user NAME] [--agent-user NAME] [--client claude|cursor|generic] [--owner-key FILE]\n'+
+'  guard init   [--dir DIR] [--profile light|strict] [--broker-user NAME] [--agent-user NAME] [--agent-sandbox] [--client claude|cursor|generic] [--owner-key FILE]\n'+
 '               create a ready-to-run workspace (default DIR: $XDG_STATE_HOME/immune-guard or ~/.local/state/immune-guard)\n'+
+'  guard agent-sandbox enable|disable [--dir DIR]   turn the optional agent sandbox of a strict workspace on or off (workspace owner)\n'+
+'  guard agent-sandbox run [--dir DIR] --work DIR [--ro PATH]... [--env NAME]... [--network] -- COMMAND [ARGS...]\n'+
+'               start the agent inside a bwrap sandbox that sees only DIR and one way to the Broker\n'+
 '  guard doctor [--dir DIR] [--json]     offline self-check: PASS / WARN / FAIL, with one next step each\n'+
 '  guard doctor --profile strict [--dir DIR] [--json]   the strict invariants: required Tier 2 anchor reachable, signer and secret files,\n'+
 '               no group/world-writable directory, socket or hook, every logged_* list empty, no test-only override\n'+
 '  guard harden [--dir DIR] (--witness-socket PATH --witness-key-id ID) and/or (--git-anchor-bare PATH | --git-anchor-remote URL --git-anchor-token FILE)\n'+
 '               [--git-anchor-branch REF] [--require high_risk|all] [--apply] [--force]   write the strict Broker config (Tier 2 anchor required)\n'+
-'  guard try    [--dir DIR] [--yes]      one protected push to the local practice repository (card -> owner signature -> push -> journal check)\n'+
+'  guard try    [--dir DIR] [--yes]      one protected push to the local practice repository (card -> owner signature -> push -> journal check); runs in this process with its own journal, not through guard up\n'+
 '  guard up     [--dir DIR]              start the Broker for this workspace (pid kept in DIR/run)\n'+
 '  guard down   [--dir DIR]              stop the Broker that guard up started\n'+
+'  guard evidence export --out BUNDLE [--only JOURNAL,...] [--dir DIR] | verify --from BUNDLE --pubkey FILE   redacted, signed copy of the journals\n'+
 '  guard anchor verify [--dir DIR | --journal FILE --key FILE] [--json]   check a journal and its anchors\n'+
 '  guard add --list | <op> --dir DIR [--target PATTERN] [--key FILE] [--expires-days N] [--json]\n'+
 '               enable a built-in operation in a workspace (delegation, guard-mcp.json pin, and re-signed charter; no manual JSON edits)\n'+
@@ -409,34 +448,45 @@ export const HELP='guard '+'<command> [options]  (ORIMUSU Broker '+VERSION+')\n\
 '  guard approve [--dir DIR] --list | <card-id> | --batch ID,ID,... | --deny <card-id> | --interactive\n'+
 '               the Broker\'s owner cards: approve one, approve up to 10 of one kind with one signature, refuse, or go through them one by one\n'+
 '  guard grant issue --op KIND --target PATTERN --uses N [--ttl 2h] [--per-window SECONDS:MAX] [--max-bytes N]\n'+
-'               [--budget-metric M --budget-unit U --max-total N --max-per-op N [--budget-window SECONDS:MAX_AMOUNT] [--allow-high-risk]] [--dir DIR]\n'+
+'               [--budget-metric M --budget-unit U --max-total N --max-per-op N [--budget-window SECONDS:MAX_AMOUNT] [--allow-high-risk]] [--parent GRANT_ID] [--dir DIR]\n'+
 '               one owner signature for N runs of one operation kind on matching targets until the expiry (never for authority-widening\n'+
 '               kinds or protected refs; --json prints the new grant_id for a script);  guard grant list [--json]  |  guard grant revoke <grant-id>\n'+
+'  guard delegation sha [--manifest FILE | --broker-config FILE] FILE  |  guard delegation sha --dir DIR\n'+
+'               print the id of each delegation record in a file or in a workspace\n'+
 '  guard journal policy [--dir DIR] [--json]   the policy changes the Broker journaled (delegations file, settings at start, grants), chain-checked\n'+
+'  guard journal gate [--dir DIR] [--json]     verify the HMAC journal of the MCP gate and the HTTP surface\n'+
 '  guard mcp wrap-config --config FILE [--dir DIR] [--server NAME] [--owner-key FILE] [--force]\n'+
 '               put the stdio MCP servers of an existing client config behind the gate (a byte-exact backup is kept; policy in DIR/mcp-gate/gate.json)\n'+
 '  guard mcp unwrap-config --config FILE [--dir DIR] [--force]   restore that client config from its backup (--force: even if edited after wrapping)\n'+
 '  guard pin mcp [--dir DIR] [--server NAME] [--key FILE] [--decide SERVER/TOOL=LEVEL ...] [--accept-new] [--json]\n'+
+'  guard pin http [--dir DIR] (--executor MODULE | --no-executor) [--channel-dir DIR] [--credentials-dir DIR] [--class SERVER/TOOL=LEVEL ...] [--arg-rules FILE] [--tools FILE] [--key FILE] [--decide SERVER/TOOL=LEVEL ...] [--accept-changed] [--follow-gate | --http-only] [--json]\n'+
 '               sign the upstream tool definitions, the level decided for each definition, and the policy (owner key); a new or changed\n'+
 '               definition is UNDECIDED until decided (--decide), and a level is never carried over to a changed definition\n'+
+'  guard pin tool-list [--manifest FILE] TOOL [TOOL ...]  |  guard pin s4-tree DIR [--owner-uid UID]\n'+
+'               print tool_table_pin or guard_wiring.s4_src_sha256 for a guard-mcp config (docs/MCP-QUICKSTART.md)\n'+
 '  guard mcp approve --card ID [--dir DIR] [--key FILE] [--yes] [--decide LEVEL]   sign one card (on a terminal it asks first; without one it needs --yes);\n'+
 '               on a review card --decide also records the level for the new definition;  guard mcp cards [--dir DIR] lists them\n'+
 '  guard mcp show --card ID [--dir DIR]   the whole card: tool, arguments and, on a review card, the definition before and after\n'+
 '  guard mcp deny --card ID [--dir DIR] [--reason TEXT] [--yes]   refuse one card (nothing is sent; the same call stays refused until the card expires)\n'+
-'  guard mcp serve --server NAME [--dir DIR]   the gate itself (what a wrapped client entry runs)\n'+
+'  guard mcp serve --server NAME [--dir DIR] [--anchor-config FILE | --no-anchor]   the gate itself (what a wrapped client entry runs)\n'+
 '  guard mcp memory-ledger [--dir DIR] [--server NAME] [--run ID] [--flagged] [--json]   the memory write ledger of "memory" servers,\n'+
 '               chain-checked (flags: grant_id-shaped values, credentials refused, notice spoofing); read only (docs/MEMORY-OPS.md)\n'+
-'  guard http-serve [--dir DIR] [--host 127.0.0.1] [--port PORT] [--token-file FILE] [--executor MODULE] [--json]\n'+
+'  guard http-serve [--dir DIR] [--host 127.0.0.1] [--port PORT] [--token-file FILE] [--channel-dir DIR] [--executor MODULE] [--credentials-dir DIR] [--profile light|strict] [--anchor-config FILE | --no-anchor] [--json]\n'+
 '               start the loopback-only local HTTP API surface (256-bit per-start Bearer token, shared Broker trust boundary; docs/HTTP-SDK.md)\n'+
+'  guard http-relay --channel-dir DIR [--wait SECONDS] [--json]\n'+
+'               reach a http-serve --channel-dir on this side\'s 127.0.0.1 (for a separate container)\n'+
 '  guard remote-approve [--dir DIR] [--host HOST] [--port PORT] [--tls-cert FILE --tls-key FILE [--tls-ca FILE]] [--trust-proxy-https] [--json]\n'+
 '               start the hardened Remote Approval server (mandatory HTTPS/mTLS or trusted-proxy HTTPS on non-loopback, sshsig-only approval; docs/REMOTE-APPROVAL.md)\n'+
 '  guard deploy (check-strict --config FILE | init-systemd [--dry-run] [--render DIR] | init-docker [--dry-run] [--render DIR]) [--json]\n'+
 '               strict-profile fail-closed preflight auditor and unprivileged dry-run/render deployment kit (docs/STRICT-DEPLOY.md)\n'+
   '  guard presets list [--json] | init <name> [--out FILE] [--force]\n'+
 '               list or copy a built-in argument-policy preset (github-pr-guard, outbound-allowlist, refund-cap; docs/PRESETS.md)\n'+
-'  guard kill-switch (engage|status|verify|release) [options]\n'+
+'  guard ifc status | release --scope SERVER/TOOL|OP_KIND [--labels L,..] [--auto] | clear [--dir DIR]\n'+
+'  guard backup create --out BACKUP | verify --from BACKUP --pubkey FILE | restore --from BACKUP [--recover] | compact (--out BACKUP | --dry-run) [--dir DIR]\n'+
+'               signed backup of the journals and state; restore never moves spent cards, keys, grants or budget back (docs/V09-OPERATIONS.md)\n'+
+'  guard kill-switch (init|engage|status|verify|release) [options]\n'+
 '               unified fail-closed emergency kill switch (global|tenant|agent|tool) with owner-signed release (docs/WAVE1-SAFETY.md)\n'+
-'  guard policy (draft|replay|enforce) [options]\n'+
+'  guard policy (draft|replay|enforce|verify|explain|diff|snapshot|history|drift|rollback) [options]\n'+
 '               Shadow/dry-run log -> policy draft -> CI replay -> safe Enforce promotion (docs/WAVE2-ADOPTION.md)\n'+
 '  guard --help | --version\n\n'+
 'First run:  node bin/guard.mjs init --dir ~/guard-ws  &&  node bin/guard.mjs try --dir ~/guard-ws  &&  node bin/guard.mjs doctor --dir ~/guard-ws\n'+
@@ -447,14 +497,23 @@ export async function main(argv){
   if(argv[0]==='--version'||argv[0]==='-v'){say('guard '+VERSION);return 0;}
   const cmd=argv[0];const rest=argv.slice(1);
   // "guard <command> --help" prints the command list (rc 0) for every command, before any option is checked or a workspace is needed
-  if(rest.some((a)=>a==='--help'||a==='-h')&&['init','doctor','try','up','down','anchor','add','approve','grant','harden','mcp','pin','journal','http-serve','remote-approve','deploy','presets','kill-switch'].includes(cmd)){say(HELP);return 0;}
+  if(cmd==='agent-sandbox'){const cut=rest.indexOf('--');if((cut<0?rest:rest.slice(0,cut)).some((a)=>a==='--help'||a==='-h')){say(HELP);return 0;}}
+  if(rest.some((a)=>a==='--help'||a==='-h')&&['init','doctor','try','up','down','anchor','add','approve','grant','harden','mcp','pin','delegation','journal','http-serve','http-relay','remote-approve','deploy','presets','kill-switch','backup','evidence'].includes(cmd)){say(HELP);return 0;}
   try{{const os=checkSupportedOs();if(!os.ok)fail(os.code,os.next);}await loadCanon();await loadPins();
+    if(cmd==='agent-sandbox'){const m=await import('./guard-agent-sandbox-cli.mjs');return await m.agentSandboxCmd(rest,{fail,say,wsDir,readWorkspace,paths});}
+    if(cmd==='http-relay'){const m=await import('./guard-http-cli.mjs');return await m.httpRelayCmd(rest,{fail,say});}
     if(cmd==='http-serve'){const m=await import('./guard-http-cli.mjs');return await m.httpServeCmd(rest,{fail,say,wsDir,VERSION});}
     if(cmd==='remote-approve'){const m=await import('./guard-remote-cli.mjs');return await m.remoteApproveCmd(rest,{fail,say,wsDir,VERSION});}
     if(cmd==='deploy'){const m=await import('./guard-deploy-cli.mjs');return await m.deployCmd(rest,{fail,say,wsDir,VERSION});}
     if(cmd==='presets'){const m=await import('./guard-presets-cli.mjs');return await m.presetsCmd(rest,{fail,say,ROOT});}
+    if(cmd==='ifc'){const m=await import('./guard-ifc-cli.mjs');return await m.ifcCmd(rest,{fail,say,wsDir});}
+    if(cmd==='evidence'){const m=await import('./guard-journal-cli.mjs');return await m.evidenceCmd(rest,{fail,say,wsDir});}
+    if(cmd==='backup'){const m=await import('./guard-backup-cli.mjs');return await m.backupCmd(rest,{fail,say,wsDir});}
     if(cmd==='kill-switch'){const m=await import('./guard-kill-switch-cli.mjs');return await m.killSwitchCmd(rest,{fail,say,wsDir});}
-    if(cmd==='policy'){const m=await import('./guard-policy-cli.mjs');return await m.policyMain(rest);}
+    if(cmd==='policy'){const m=await import('./guard-policy-cli.mjs');return await m.policyMain(rest,{wsDir});}
+    if(cmd==='delegation'){const m=await import('./guard-delegation-cli.mjs');return m.delegationCmd(rest,{fail,say,wsDir,readWorkspace,paths});}
+    if(cmd==='pin'&&(rest[0]==='tool-list'||rest[0]==='s4-tree')){const m=await import('./guard-pin-cli.mjs');return await m.pinValueCmd(rest[0],rest.slice(1),{fail,say});}
+    if(cmd==='pin'&&rest[0]==='http'){const m=await import('./guard-mcp-cli.mjs');return await m.main('pin-http',rest.slice(1),{E:fail,wsDir,ROOT});}
     if(cmd==='mcp'||(cmd==='pin'&&rest[0]==='mcp')){const m=await import('./guard-mcp-cli.mjs');const sub=cmd==='pin'?'pin':rest[0];
       return await m.main(sub,rest.slice(1),{E:fail,wsDir,ROOT});}
     if(cmd==='add'){const m=await import('./guard-add-cli.mjs');
@@ -462,7 +521,7 @@ export async function main(argv){
       return await m.addCmd(p.values,p.positionals,{fail,say,ROOT,wsDir,readWorkspace,paths});}
     if(cmd==='approve'||cmd==='grant'){const m=await import('./guard-approve-cli.mjs');
       const opts=cmd==='approve'?{dir:{type:'string'},key:{type:'string'},socket:{type:'string'},port:{type:'string'},watch:{type:'boolean'},web:{type:'boolean'},open:{type:'boolean'},'no-native-notify':{type:'boolean'},list:{type:'boolean'},json:{type:'boolean'},batch:{type:'string'},deny:{type:'string'},interactive:{type:'boolean',short:'i'}}
-        :{dir:{type:'string'},key:{type:'string'},json:{type:'boolean'},op:{type:'string'},target:{type:'string'},'target-kind':{type:'string'},uses:{type:'string'},ttl:{type:'string'},'per-window':{type:'string'},'max-bytes':{type:'string'},agent:{type:'string'},'budget-metric':{type:'string'},'budget-unit':{type:'string'},'max-total':{type:'string'},'max-per-op':{type:'string'},'budget-window':{type:'string'},'allow-high-risk':{type:'boolean'}};
+        :{dir:{type:'string'},key:{type:'string'},json:{type:'boolean'},op:{type:'string'},target:{type:'string'},'target-kind':{type:'string'},uses:{type:'string'},ttl:{type:'string'},'per-window':{type:'string'},'max-bytes':{type:'string'},agent:{type:'string'},parent:{type:'string'},'budget-metric':{type:'string'},'budget-unit':{type:'string'},'max-total':{type:'string'},'max-per-op':{type:'string'},'budget-window':{type:'string'},'allow-high-risk':{type:'boolean'}};
       const args=cmd==='grant'?rest.slice(1):rest;
       let p;try{p=parseArgs({args,allowPositionals:true,options:opts});}catch(e){fail('GUARD_USAGE','guard --help lists the options ('+String(e.message).split('\n')[0]+')');}
       const deps={fail,say,wsDir,readWorkspace,paths};
@@ -472,14 +531,14 @@ export async function main(argv){
         'git-anchor-remote':{type:'string'},'git-anchor-token':{type:'string'},'git-anchor-branch':{type:'string'},require:{type:'string'},apply:{type:'boolean'},force:{type:'boolean'}}});}
       catch(e){fail('GUARD_USAGE','guard --help lists the options ('+String(e.message).split('\n')[0]+')');}
       return await m.harden(p.values,{fail,say,wsDir,readWorkspace,paths});}
-    if(cmd==='journal'){if(rest[0]!=='policy')fail('GUARD_USAGE','guard journal policy [--dir DIR] [--json]');let p;
+    if(cmd==='journal'){if(rest[0]!=='policy'&&rest[0]!=='gate')fail('GUARD_USAGE','guard journal policy|gate [--dir DIR] [--json]');let p;
       try{p=parseArgs({args:rest.slice(1),allowPositionals:false,options:{dir:{type:'string'},json:{type:'boolean'}}});}catch(e){fail('GUARD_USAGE','guard --help lists the options ('+String(e.message).split('\n')[0]+')');}
-      const m=await import('./guard-journal-cli.mjs');return m.journalPolicy(p.values,{fail,say,wsDir,readWorkspace,paths,ROOT});}
+      const m=await import('./guard-journal-cli.mjs');return rest[0]==='gate'?await m.journalGate(p.values,{fail,say,wsDir}):m.journalPolicy(p.values,{fail,say,wsDir,readWorkspace,paths,ROOT});}
     if(cmd==='anchor'){if(rest[0]!=='verify')fail('GUARD_USAGE','guard anchor verify [--dir DIR] [--json]');
       const di=rest.indexOf('--dir');let v={};const pass=[...rest];if(di>=0){v={dir:rest[di+1]};pass.splice(di,2);}return anchor(pass,v);}
-    let p;try{p=parseArgs({args:rest,allowPositionals:false,options:{dir:{type:'string'},profile:{type:'string'},client:{type:'string'},'owner-key':{type:'string'},'broker-user':{type:'string'},'agent-user':{type:'string'},json:{type:'boolean'},yes:{type:'boolean'},help:{type:'boolean'}}});}
+    let p;try{p=parseArgs({args:rest,allowPositionals:false,options:{dir:{type:'string'},profile:{type:'string'},client:{type:'string'},'owner-key':{type:'string'},'broker-user':{type:'string'},'agent-user':{type:'string'},'agent-sandbox':{type:'boolean'},json:{type:'boolean'},yes:{type:'boolean'},help:{type:'boolean'}}});}
     catch(e){fail('GUARD_USAGE','guard --help lists the options ('+String(e.message).split('\n')[0]+')');}
-    const v=p.values;if(v.help){say(HELP);return 0;}
+    const v=p.values;if(v.help){say(HELP);return 0;}if(v['agent-sandbox']!==undefined&&cmd!=='init')fail('GUARD_USAGE','--agent-sandbox is an option of guard init');
     switch(cmd){case 'init':return init(v);
       case 'doctor':if(v.profile!==undefined&&v.profile!=='light'&&v.profile!=='strict')fail('GUARD_USAGE','--profile must be light or strict');
         if(v.profile==='strict'){const pp=checkProfilePlatform('strict');if(!pp.ok)fail(pp.code,pp.next);}
@@ -489,6 +548,8 @@ export async function main(argv){
   catch(e){if(e instanceof CliError){process.stderr.write('guard: '+e.code+'\nNext step: '+e.next+'\n');return 2;}
     if(e&&['EACCES','EPERM','EROFS'].includes(e.code)){process.stderr.write('guard: GUARD_PERMISSION_DENIED '+e.code+(typeof e.path==='string'?' '+e.path:'')+'\nNext step: this user cannot write there; use a directory you own (for example under $HOME) or fix its permissions\n');return 2;}
     if(e&&e.code==='PATH_PSEUDO_FS'){process.stderr.write('guard: GUARD_DIR_PSEUDO_FS '+e.path+'\nNext step: choose a normal directory, not under /proc or /sys\n');return 2;}
+    if(e&&e.code==='SAFETY_CONFIG_CONFLICT'){process.stderr.write('guard: SAFETY_CONFIG_CONFLICT\nNext step: '+(e.detail||'keep the setting in only one of gate.json and guard-broker.json gate_safety')+'\n');return 2;}
+    if(e&&e.code==='IDENTITY_TENANT_CONFLICT'){process.stderr.write('guard: IDENTITY_TENANT_CONFLICT\nNext step: '+(e.detail?e.detail+'; ':'')+'set them to the same tenant, or remove tenant from gate.json to use the Broker\'s\n');return 2;}
     const why=e&&typeof e.code==='string'&&e.code?e.code:String(e&&e.message?e.message:e).split('\n')[0].slice(0,200)||'unknown error';
     process.stderr.write('guard: GUARD_INTERNAL_ERROR '+why+'\nNext step: run guard doctor; if it repeats, report the line above\n');return 2;}
 }

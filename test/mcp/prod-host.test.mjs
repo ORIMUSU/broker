@@ -55,7 +55,8 @@ function charter(br,{id='c1',profile='light',expires=new Date(Date.now()+3600000
 const options=(br,dir,o={})=>({profile:'light',broker_socket:br.sock,agent:'agent:c1',delegations:{'git.push_commits':br.delSha},charter_dir:dir,charter_id:'c1',signer:SIGNER,
   labels:join(ROOT,'config','labels.default.json'),...o});
 async function host(opts,expose=['git_push_commits']){const H=await import(pathToFileURL(join(COPY,'src/mcp/prod-host.mjs')).href);
-  return H.createShellGuard({s4:{guard:await load('guard.mjs'),load,pin:'0'.repeat(64)},options:opts,expose});}
+  const st=mkdtempSync(join(base,'st-'));chmodSync(st,0o700);
+  return H.createShellGuard({s4:{guard:await load('guard.mjs'),load,pin:'0'.repeat(64)},options:opts,expose,evidencePath:join(st,'guard-evidence.jsonl')});}
 const codeOf=async(p)=>{try{const h=await p;try{h.close();}catch{}return null;}catch(e){return e.code??'X:'+e.message;}};
 
 test('a charter signed by the owner boots a production Guard (mode prod, verified task, no test-only option); the light profile says what it does not isolate',async()=>{

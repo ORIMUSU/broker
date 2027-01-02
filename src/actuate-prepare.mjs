@@ -3,7 +3,7 @@
 // but a well-formed PREPARED answer for exactly this request, operation and target throws, and no card is issued.
 // The answer is only a hint for the card: the Broker recomputes bindSha256 at actuate time and refuses a wrong or missing value
 // (IFC_PROOF_MISMATCH / IFC_PROOF_INCOMPLETE), so an answer altered in the agent's process can only lead to a refusal.
-import {REFUND_OP,isRefundAmount,isRefundCurrency} from './approval.mjs';
+import {REFUND_OP,isRefundAmount,isRefundCurrency,previewObjMatches} from './approval.mjs';
 const HEX64=/^[0-9a-f]{64}$/;
 const fail=(code)=>Object.assign(Error(code),{code});
 // for payment.refund ONLY the answer also carries refund:{amount_minor,currency} (exactly those two keys,
@@ -28,4 +28,11 @@ export function statementBindField(answer,{request_id,op_kind,target_id}){
   if(a.bind_sha256===null)return extra;
   if(typeof a.bind_sha256!=='string'||!HEX64.test(a.bind_sha256))throw fail('PREPARE_ANSWER_BAD');
   return {bind_sha256:a.bind_sha256,...extra};
+}
+/** the structured preview for the statement, checked against the preview_sha256 accepted by statementBindField */
+export function statementPreviewField(answer,field,{op_kind,target_id}){
+  if(field.preview_sha256===undefined||answer.preview_obj===undefined)return {};
+  const p=answer.preview_obj;
+  if(!previewObjMatches({preview_obj:p,preview_sha256:field.preview_sha256,op_kind,recipient:{id:target_id}}))throw fail('PREPARE_ANSWER_BAD');
+  return {preview_obj:structuredClone(p)};
 }

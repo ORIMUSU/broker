@@ -6,7 +6,7 @@
 //   node ../lib/setup-mcp-recipe.mjs --variant claude|cursor --dir <parent dir> --clean
 //
 // --preset logged  (default) lib/refund-cap-logged.json: USD refunds <= 5000 cents run and are logged (LOGGED)
-// --preset shipped           presets/refund-cap.json from v0.6.0-rc2 unchanged: USD refunds <= 5000 cents
+// --preset shipped           presets/refund-cap.json from v0.8.0-rc1 unchanged: USD refunds <= 5000 cents
 //                            need owner approval unless an owner-signed Grant v2 covers them (APPROVE)
 import { rmSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';

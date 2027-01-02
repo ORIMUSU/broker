@@ -13,7 +13,7 @@ import {createGuard} from '../src/guard.mjs';
 import {createEvidence} from '../src/evidence.mjs';
 import {createPlacement} from '../src/placement.mjs';
 import {createRegistry} from '../src/registry.mjs';
-import {createDiscordWebhookSink} from '../src/webhook-sink.mjs';
+import {createDiscordWebhookSink} from '../src/delegated-sink.mjs';
 import {createSshVerifier} from '../src/sshsig.mjs';
 const DEST='discord:trial',{IMMUNE_GUARD_EVIDENCE_BROKER_SOCKET:SOCK,DELEGATION_SHA:DSHA,AGENT:AGENT='agent:a1',APPROVE_DIR:AD,ALLOWED_SIGNERS:AS,KRL:KRL,SIG_DIR:sigDir}=process.env;
 if(!SOCK||!DSHA||!AD||!AS||!KRL){console.error('need IMMUNE_GUARD_EVIDENCE_BROKER_SOCKET, DELEGATION_SHA, APPROVE_DIR, ALLOWED_SIGNERS, KRL');process.exit(2);}

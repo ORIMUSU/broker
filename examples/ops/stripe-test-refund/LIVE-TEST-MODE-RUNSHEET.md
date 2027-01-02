@@ -130,7 +130,7 @@ node -e '
   }], null, 2), { mode: 0o600 });
 ' "$RUN_DIR/b/delegations.json" "$PI_ID" "$EXP"
 
-DEL_SHA=$(node "$WT/tools/delegation-sha.mjs" --manifest "$AD/actuators.json" "$RUN_DIR/b/delegations.json")
+DEL_SHA=$(node "$WT/bin/guard.mjs" delegation sha --manifest "$AD/actuators.json" "$RUN_DIR/b/delegations.json")
 echo "DEL_SHA=$DEL_SHA"
 
 # 3) Create guard-broker.json

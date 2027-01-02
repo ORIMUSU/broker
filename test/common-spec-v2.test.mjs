@@ -70,14 +70,14 @@ function ext(kind,{risk='state_change',reversible=true,mode='broker_recheck',tie
 
 const D=(kind,o={})=>({v:1,delegator:'owner:s',agent:'agent:a1',op_kind:kind,target:{kind:'v2x',id_pattern:'v2x:*'},conditions:[],expires_at:'2027-01-01T00:00:00Z',approval:'pre',...o});
 
-function setup(acts,dels,dir=mkdtempSync(join(base,'j-')),clock={t:T0}){
+function setup(acts,dels,dir=mkdtempSync(join(base,'j-')),clock={t:T0},extra={}){
   chmodSync(dir,0o700);
   const key=createHash('sha256').update(dir).digest();
   const hmac=(raw,d)=>createHmac('sha256',key).update(d+'\0'+raw).digest('hex');
   const store=new Map(dels.map((d)=>[delegationSha(d),d]));
   const e=createActuatorEngine({actuators:acts,ctxFor:()=>({}),journalFile:join(dir,'actuator-journal.jsonl'),hmac,
     delegations:{get:(s)=>store.get(s)??null},agents:new Map([['agent:a1',new Set([UID])]]),now:()=>clock.t,cardTtlMs:60000,execTimeoutMs:500,
-    approvalMode:'test',verifier,grantVerifier,selfUid:UID});
+    approvalMode:'test',verifier,grantVerifier,selfUid:UID,...extra});
   return {e,dir,clock,store};
 }
 const lines=(dir)=>{const f=join(dir,'actuator-journal.jsonl');return existsSync(f)?readFileSync(f,'utf8').trim().split('\n').filter(Boolean).map((l)=>JSON.parse(l)):[];};
@@ -168,20 +168,29 @@ test('Grant v2 E2E: per-op, cumulative and window caps; D1=A hold on UNKNOWN; ow
   assert.equal(x.st.calls,4);
 });
 
-test('Grant v2: NOT_SENT releases the reservation; unit mismatch rejected',async()=>{
-  const k='v2test.ns';const x=ext(k);const del=D(k,{approval:'card'});const s=setup(new Map([[k,x.act]]),[del]);
+test('Grant v2: a Broker NOT_SENT releases the reservation, an external actuator NOT_SENT holds it; unit mismatch rejected',async()=>{
+  const k='v2test.ns';const x=ext(k);const del=D(k,{approval:'card'});let refuse=false;
+  const anchorPolicy={startup:async()=>({ok:true}),classify:()=>'high',needsPublish:()=>true,noteLogged:()=>{},publish:async()=>refuse?{ok:false,code:'ANCHOR_EXTERNAL_UNAVAILABLE'}:{ok:true,receipts:[{sink:'t'}]}};
+  const s=setup(new Map([[k,x.act]]),[del],undefined,undefined,{anchorPolicy});
   const G=G2(k,{budget:{metric:'amount',unit:'TOKENS',max_total:1000,max_per_op:600}});
   await s.e.grantAdd({statement:G.statement,sig:G.sig});
   const um=await byGrant(s,k,del,{target:'v2x:t1',amount:100},G.g.grant_id);
   assert.deepEqual([um.verdict,um.reason],['DENIED','GRANT_BUDGET_METRIC_BAD'],JSON.stringify(um));
   const G2b=G2(k);await s.e.grantAdd({statement:G2b.statement,sig:G2b.sig});
-  x.st.next='NOT_SENT';
+  refuse=true;
   const ns=await byGrant(s,k,del,{target:'v2x:t1',amount:600},G2b.g.grant_id);
-  assert.equal(ns.outcome,'NOT_SENT',JSON.stringify(ns));
-  x.st.next='DELIVERED';
+  assert.deepEqual([ns.outcome,x.st.calls],['NOT_SENT',0],JSON.stringify(ns));
+  refuse=false;
   const ok=await byGrant(s,k,del,{target:'v2x:t2',amount:600},G2b.g.grant_id);
   assert.equal(ok.outcome,'DELIVERED','NOT_SENT reservation released: '+JSON.stringify(ok));
   assert.ok(lines(s.dir).some((l)=>l.type==='grant-release'&&l.reason==='NOT_SENT'));
+  const G3=G2(k);await s.e.grantAdd({statement:G3.statement,sig:G3.sig});
+  x.st.next='NOT_SENT';const rid=RID();
+  const held=await byGrant(s,k,del,{target:'v2x:t3',amount:600},G3.g.grant_id,rid);
+  assert.equal(held.outcome,'NOT_SENT',JSON.stringify(held));
+  assert.equal(lines(s.dir).some((l)=>l.type==='grant-release'&&l.attempt_id===rid),false);
+  x.st.next='DELIVERED';
+  assert.equal((await byGrant(s,k,del,{target:'v2x:t4',amount:600},G3.g.grant_id)).verdict,'DENIED','the external NOT_SENT keeps its reservation');
 });
 
 // ---------------------------------------------------------------- Pillar 2

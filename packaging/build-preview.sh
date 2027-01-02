@@ -31,8 +31,12 @@ P="$W/package"
 for p in packaging/preview.2/*.patch; do patch -s -p1 -d "$P" --no-backup-if-mismatch < "$p"; done
 # 2. Replace embedded docs with the repository docs (drop stale/internal drafts).
 find "$P" -maxdepth 1 -name '*.md' -delete
-cp README.md QUICKSTART.md CHANGELOG.md SECURITY.md LICENSE THIRD-PARTY-NOTICES.txt sbom.json demo.mjs "$P/"
+cp README.md QUICKSTART.md CHANGELOG.md SECURITY.md LICENSE demo.mjs "$P/"
+# The Guard CLI package keeps its own inventory and esbuild notice.
+cp packaging/preview.2/THIRD-PARTY-NOTICES.txt packaging/preview.2/sbom.json "$P/"
 rm -rf "$P/docs" "$P/examples"; cp -r docs examples "$P/"
+# examples/first-operation.mjs now runs on the Broker; the preview package keeps the Guard CLI version.
+cp packaging/preview.2/first-operation.mjs "$P/examples/first-operation.mjs"
 # README images (docs/assets/) are for the GitHub page only; keep them out of the tarball.
 rm -rf "$P/docs/assets"
 # 3. Package metadata: version and license pointer (license choice unchanged).

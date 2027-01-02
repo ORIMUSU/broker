@@ -25,5 +25,5 @@ test('a pin made for a table whose only change is the annotations (or the title)
 });
 test('a pin from an earlier version (name + inputSchema only) is refused with TOOL_TABLE_PIN_OUTDATED and a re-pin hint; never accepted silently',()=>{
   for(const e of [['git_push'],EXPOSE]){const old=legacyListSha256(e);assert.notEqual(old,computeListSha256(e));assert.equal(code(()=>mk(e,old)),'TOOL_TABLE_PIN_OUTDATED');}
-  const h=hintFor('TOOL_TABLE_PIN_OUTDATED');assert.match(h.cause,/earlier version/);assert.match(h.next,/node tools\/mcp-pin\.mjs tool-list/);
+  const h=hintFor('TOOL_TABLE_PIN_OUTDATED');assert.match(h.cause,/earlier version/);assert.match(h.next,/guard pin tool-list/);
 });

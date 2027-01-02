@@ -330,6 +330,10 @@ test('guard doctor --json: read-only isolation probes for bwrap, unshare and pod
   for(const k of ['bwrap','unshare','podman'])assert.ok(Object.hasOwn(o.isolation,k),k);
   for(const k of ['bwrap','unshare'])assert.equal(typeof o.isolation[k].works,'boolean',k);assert.equal(o.isolation.podman.works,null,'podman is never run');
   for(const n of ['isolation: bwrap','isolation: unshare','isolation: podman','strict profile readiness'])assert.ok(o.checks.some((c)=>c.name===n&&(c.st==='PASS'||c.st==='INFO'||c.st==='WARN')),n);
+  for(const n of ['isolation: bwrap','isolation: unshare','isolation: podman']){const c=o.checks.find((x)=>x.name===n);assert.equal(c.st,'INFO',n);assert.match(c.msg,/not used by guard init --profile strict/);}
+  const rd=o.checks.find((c)=>c.name==='strict profile readiness');assert.match(rd.msg,/own OS user/);assert.doesNotMatch(rd.msg,/bwrap|unshare|sandbox/);
+  assert.equal(o.isolation.method,'separate-os-user');assert.equal(o.isolation.sandbox_used,false);
+  assert.equal(rd.st,Object.values(o.isolation.os_users).every(Boolean)?'INFO':'WARN');
   assert.ok(!existsSync(join(base,'no-workspace')),'doctor created nothing');
   process.stderr.write('isolation probe on this host: '+JSON.stringify({bwrap:o.isolation.bwrap.works,unshare:o.isolation.unshare.works,podman:o.isolation.podman.path!==null})+'\n');
 });

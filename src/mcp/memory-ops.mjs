@@ -24,6 +24,7 @@
 // makes the pin stale (MCP_PIN_STALE) until the owner pins again. A server with no "memory" entry has the same digest as before rc7.
 // What this does not do: it cannot tell work records from non-work records (the agent still chooses the store), and a run id names a
 // gate process, not a task or a person.
+import { randomIdHex } from '../id-random.mjs';
 import {randomBytes} from 'node:crypto';
 import {canon,sha256,SERVER_ID,TOOL_NAME,REVIEW_MAX,chainAppend,chainCheck} from './gate-core.mjs';
 import {TOKENISH} from '../actuators/git-common.mjs';
@@ -93,7 +94,7 @@ export function scanWrite(args,{secrets=[],secret_scan='refuse',limits}={}){
 }
 export const flagged=(f)=>!!f&&(f.grant_id_shaped>0||f.grant_id_key===true||(Array.isArray(f.secret)&&f.secret.length>0)||f.notice_spoof===true||typeof f.scan_incomplete==='string');
 /** a new run id for one gate process */
-export const newRunId=()=>randomBytes(8).toString('hex');
+export const newRunId=()=>randomIdHex(8);
 /** clientInfo from initialize, cut to what a reviewer can read: {name, version} strings of at most 128 characters, or null */
 export function clientOf(params){const ci=params&&typeof params==='object'?params.clientInfo:null;if(!ci||typeof ci!=='object')return null;
   const s=(x)=>typeof x==='string'?x.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu,'?').slice(0,128):null;

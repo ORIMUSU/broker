@@ -1,5 +1,7 @@
 # Public API (preview, not a stability promise)
 
+> **Historical.** This page describes the earlier Guard CLI package (`0.1.0-preview.x`), not the current ORIMUSU Broker. For the current package, see the [README](../README.md) and [HTTP-SDK.md](HTTP-SDK.md).
+
 All entries are ESM and include declarations. Preview compatibility may change before a stable release; pin the exact version and retain evidence fixtures.
 
 PUBLIC STABLE CANDIDATE: root entry `createGuard`, `createBoundBroker`, `fingerprint`, `verifyEvidence`, `reasons`, `explainReason`; types `ProtectedOperation`, `Scope`, `GuardOptions`, `EvidenceStore`. Guard methods: `protect`, `disable`, `status`, `explain`, `verify`, and readonly `mode`. Broker accepts only the bound one-use permit through Guard; its callback is trusted-host code.

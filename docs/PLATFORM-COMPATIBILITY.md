@@ -1,19 +1,19 @@
 # Cross-Platform Compatibility Matrix & Verification Plan
 
-ORIMUSU Broker is designed around POSIX file permissions (`0600`/`0700`), Unix domain socket peer credentials, and (for `strict`) Linux kernel namespace isolation.
+ORIMUSU Broker is designed around POSIX file permissions (`0600`/`0700`), Unix domain socket peer credentials, and (for `strict`) Linux OS-user separation. The optional agent sandbox of the strict profile uses Linux kernel namespaces through `bwrap`.
 
 ## 1. Support Matrix
 
 | Platform | `light` Profile | `strict` Profile | Notes & Fail-Closed Guarantees |
 |---|---|---|---|
-| **Linux (x86_64 / arm64)** | Supported | Supported (requires `bwrap` / Linux namespaces) | Full verification target; `L5-06` 100% blocked under `strict` `bwrap`. |
+| **Linux (x86_64 / arm64)** | Supported | Supported (separate OS user) | Full verification target. The optional agent sandbox needs `bwrap` and unprivileged user namespaces. |
 | **macOS / Darwin (Apple Silicon / Intel)** | Supported | Fail-Closed (`GUARD_STRICT_LINUX_ONLY`) | Socket path limit is **104 bytes** (103 usable + NUL). Use short socket directories. |
-| **Windows via WSL2 (Linux FS, e.g. `~/guard-ws`)** | Supported | Supported when `bwrap` & user namespaces enabled; otherwise Fail-Closed (`STRICT_SANDBOX_UNAVAILABLE`) | Workspace MUST live on the WSL2 Linux filesystem; `/mnt/<drive>/...` (DrvFs) is rejected Fail-Closed (`GUARD_WSL_DRVFS`). |
+| **Windows via WSL2 (Linux FS, e.g. `~/guard-ws`)** | Supported | Supported (separate OS user); the optional agent sandbox fails closed (`STRICT_SANDBOX_UNAVAILABLE`) without `bwrap` and user namespaces | Workspace MUST live on the WSL2 Linux filesystem; `/mnt/<drive>/...` (DrvFs) is rejected Fail-Closed (`GUARD_WSL_DRVFS`). |
 | **Native Windows (`win32`)** | Fail-Closed (`GUARD_UNSUPPORTED_OS`) | Fail-Closed (`GUARD_UNSUPPORTED_OS`) | POSIX `0600`/`0700` and `SO_PEERCRED` are unavailable natively; run inside WSL2. |
 
 ## 2. Platform Boundaries Checked Automatically
 
-Run the compatibility checker at any time:
+Run the compatibility checker from a source checkout. It is not part of the release package.
 
 ```bash
 node tools/check-platform-compat.mjs
@@ -28,11 +28,13 @@ The checker verifies:
 
 ## 3. macOS & WSL2 Verification Plan
 
+`tools/check-platform-compat.mjs` is repository-only, so these steps use a source checkout. `tools/conformance-kit.mjs` also ships in the release package.
+
 1. **macOS (Apple Silicon / Darwin)**:
    - Install Xcode Command Line Tools (`cc --version`).
    - Set a short `TMPDIR` / `GUARD_TEST_SOCK_DIR` (< 70 bytes so socket paths remain well below 103 bytes).
-   - Run `node tools/check-platform-compat.mjs` and `node tools/conformance-kit.mjs` (confirming `stageA1_strict_isolation` reports `SKIPPED_NO_BWRAP` and all other 5 pillars PASS).
+   - Run `node tools/check-platform-compat.mjs` and `node tools/conformance-kit.mjs` (confirming `opt_in_agent_sandbox` reports `SKIPPED_NO_BWRAP`, the verdict is `CONFORMANT_PARTIAL` with exit code 3, and all other suites PASS).
 2. **Windows (WSL2 Ubuntu)**:
    - Clone into the Linux filesystem (`~/orimusu-broker`, never `/mnt/c/...`).
    - Run `node tools/check-platform-compat.mjs` and `node tools/conformance-kit.mjs`.
-   - If `bwrap` is installed and unprivileged user namespaces are enabled, confirm `stageA1_strict_isolation` PASSES; otherwise confirm explicit `SKIPPED_NO_BWRAP` / `STRICT_SANDBOX_UNAVAILABLE` Fail-Closed behavior.
+   - If `bwrap` is installed and unprivileged user namespaces are enabled, confirm `opt_in_agent_sandbox` PASSES; otherwise confirm explicit `SKIPPED_NO_BWRAP` / `STRICT_SANDBOX_UNAVAILABLE` Fail-Closed behavior.

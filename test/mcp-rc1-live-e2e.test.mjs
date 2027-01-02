@@ -341,7 +341,7 @@ test('0.4.0-rc1 Real MCP E2E: Grant v2, polished approval card UX, and two-layer
     assert.match(cardText.out, /Target\s+:\s+stripe-test:pi_rc1_approve/);
     assert.match(cardText.out, /Amount\/Scope\s+:\s+200 JPY/);
     assert.match(cardText.out, /What happens\s+:/);
-    assert.match(cardText.out, /Risk & Impact:\s+IRREVERSIBLE money operation/);
+    assert.match(cardText.out, /Risk & Impact:\s+External financial side effect on stripe-test:pi_rc1_approve \(200 JPY\)/);
     assert.match(cardText.out, /Expires\s+:\s+\d{2}:\d{2} \S+ \(\d+[mh]( \d+m)? left\)/);
     assert.match(cardText.out, /To APPROVE\s+:\s+node tools\/guard-approve-mcp\.mjs approve/);
     assert.match(cardText.out, /To REJECT\s+:\s+node tools\/guard-approve-mcp\.mjs deny/);
@@ -351,7 +351,7 @@ test('0.4.0-rc1 Real MCP E2E: Grant v2, polished approval card UX, and two-layer
       '--key', keys.ownerKey, '--ns', 'immune-guard-test-v1', '--confirm', 'stripe-test:pi_rc1_approve',
     ]);
     assert.equal(appDo.rc, 0, appDo.err);
-    assert.equal(appDo.out, 'executed\n');
+    assert.match(appDo.out, /^executed\nExecuted \(attempt [0-9a-f]{12}\): read-back MATCH\.\n$/);
     const stApp = parseSc(await mcp.req(6, 'tools/call', { name: 'guard_status', arguments: { pending_id: appCall.pending_id } }));
     assert.equal(stApp.status, 'executed');
     assert.equal(mockStripe.getRefunds().filter((r) => r.payment_intent === 'pi_rc1_approve').length, 1);

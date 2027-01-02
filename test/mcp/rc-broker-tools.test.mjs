@@ -105,7 +105,7 @@ for(const kind of Object.keys(KINDS)){
     }
     const ok=await r.session.approveAndRecord(cur.p.nonce,br.ap.sign(Buffer.from(cur.p.statement)),{screenSha:sha(Buffer.from(cur.p.statement))});
     const jdump=()=>{const f=join(br.dir,'actuator-journal.jsonl');return existsSync(f)?readFileSync(f,'utf8').split('\n').map((l)=>l.slice(0,300)).join('\n'):'(no journal)';};
-    assert.deepEqual(ok,{ok:true,status:'executed'},JSON.stringify(ok)+'\n'+jdump()+'\nGUARD:'+JSON.stringify(h.guard.pendingList().map((p)=>p.state??null)));
+    assert.match(ok.attempt_ref??'',/^[0-9a-f]{12}$/,JSON.stringify(ok)+'\n'+jdump());assert.deepEqual(ok,{ok:true,status:'executed',attempt_ref:ok.attempt_ref,verification:'MATCH'},JSON.stringify(ok)+'\n'+jdump()+'\nGUARD:'+JSON.stringify(h.guard.pendingList().map((p)=>p.state??null)));
     assert.equal((await br.records()),1,'exactly one record at the counterparty');
     io.send(callMsg(++id,{pending_id:cur.c.pending_id},'guard_status'));assert.equal(sc(await rep(id)).status,'executed');
     const jf=join(br.dir,'actuator-journal.jsonl');assert.ok(existsSync(jf),'the Broker journal exists');

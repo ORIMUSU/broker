@@ -10,17 +10,18 @@
 import {hintFor,isKnownCode,knownCodeList} from '../src/mcp/hints.mjs';
 import {SERVER_NAME,SERVER_VERSION} from '../src/mcp/tool-table.mjs';
 import {checkSupportedOs} from '../src/platform.mjs';
+import {readFileSync} from 'node:fs';
 const argv=process.argv.slice(2);
 const USAGE=`usage: guard-mcp <absolute path of the config file>
        guard-mcp --explain <CODE>   print the cause and the next step for a refusal code (case-insensitive)
        guard-mcp --help | -h        this text
-       guard-mcp --version | -v     print the version
+       guard-mcp --version | -v     print the shell version and the package version
 The MCP client starts guard-mcp as a stdio server; see docs/MCP-QUICKSTART.md for client and config examples.
 Try it first without any setup: node examples/mcp-loopback-demo.mjs
 `;
 const a0=argv[0];
 if(argv.length===1&&(a0==='--help'||a0==='-h')){process.stdout.write(USAGE);process.exit(0);}
-if(argv.length===1&&(a0==='--version'||a0==='-v')){process.stdout.write(`${SERVER_NAME} ${SERVER_VERSION}\n`);process.exit(0);}
+if(argv.length===1&&(a0==='--version'||a0==='-v')){const pkgVersion=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;process.stdout.write(`${SERVER_NAME} ${SERVER_VERSION} (package ${pkgVersion})\n`);process.exit(0);}
 if(a0==='--explain'){
   const code=typeof argv[1]==='string'?argv[1].trim().toUpperCase():'';
   if(argv.length!==2||!code){process.stderr.write('usage: guard-mcp --explain <CODE>\n'+(argv.length===1?`known codes: ${knownCodeList().join(', ')}\nexample: guard-mcp --explain LAUNCH_USAGE (all codes: docs/MCP-QUICKSTART.md, section 8 "Errors and fixes")\n`:''));process.exit(2);}

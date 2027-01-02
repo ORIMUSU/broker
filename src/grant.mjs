@@ -16,6 +16,7 @@ import {canon,sha256} from './canon.mjs';
 import {parseRefPolicy,isProtectedRef} from './actuators/git-ref-policy.mjs';
 import {parseSigners,SSH_KEYGEN} from './sshsig.mjs';
 import {OP_KINDS} from './actuator-types.mjs';
+import {patternWithin,CHAIN_MAX_DEPTH} from './delegation.mjs';
 export const GRANT_NS='immune-guard-grant-v1';
 export const GRANT_MAGIC='IMMUNE-GUARD-GRANT-v1\n';
 export const GRANT_V2_NS='immune-guard-grant-v2';
@@ -35,9 +36,9 @@ const ISO_RE=/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const METRIC_RE=/^[a-z][a-z0-9_]{0,31}$/;
 const UNIT_RE=/^[A-Za-z0-9_.-]{1,32}$/;
 const REQ=['v','kind','grant_id','agent','op_kind','target_kind','target_pattern','max_uses','issued_at','expires_at','issuer_fingerprint'];
-const OPT=['per_window','max_bytes'];
+const OPT=['per_window','max_bytes','parent_grant_id'];
 const REQ_V2=['v','kind','grant_id','agent','op_kind','target_kind','target_pattern','max_uses','budget','issued_at','expires_at','issuer_fingerprint'];
-const OPT_V2=['per_window','max_bytes','allow_high_risk'];
+const OPT_V2=['per_window','max_bytes','allow_high_risk','parent_grant_id'];
 const BUDGET_KEYS=new Set(['metric','unit','max_total','max_per_op','per_window']);
 const isObj=(x)=>!!x&&typeof x==='object'&&!Array.isArray(x);
 
@@ -49,6 +50,7 @@ export function buildGrantStatement(f){
   if(isV2&&f.allow_high_risk!==undefined)o.allow_high_risk=f.allow_high_risk;
   if(f.per_window!==undefined)o.per_window=f.per_window;
   if(f.max_bytes!==undefined)o.max_bytes=f.max_bytes;
+  if(f.parent_grant_id!==undefined)o.parent_grant_id=f.parent_grant_id;
   return Buffer.from((isV2?GRANT_V2_MAGIC:GRANT_MAGIC)+canon(o)+'\n','utf8');
 }
 
@@ -95,6 +97,7 @@ export function parseGrantStatement(text){
   const ia=Date.parse(g.issued_at),ea=Date.parse(g.expires_at);
   if(!Number.isFinite(ia)||!Number.isFinite(ea)||ea<=ia||ea-ia>GRANT_LIMITS.ttl_ms)return bad('GRANT_TIME_BAD');
   if(typeof g.issuer_fingerprint!=='string'||!FP_RE.test(g.issuer_fingerprint))return bad();
+  if(g.parent_grant_id!==undefined&&(typeof g.parent_grant_id!=='string'||!ID_RE.test(g.parent_grant_id)||g.parent_grant_id===g.grant_id))return bad();
   if(buildGrantStatement(g).toString('utf8')!==text)return bad();   // one canonical form only
   return {ok:true,g:Object.freeze({...g,...(isV2?{budget}:{}),issued_ms:ia,expires_ms:ea})};
 }
@@ -190,12 +193,39 @@ export function grantBudgetProblem(g,t,reqBudget=null){
   }
   return null;
 }
+const windowWithin=(c,p,k)=>!p||(!!c&&c.window_s>=p.window_s&&c[k]<=p[k]);
+/** why child is not a narrowing of parent, or null */
+export function grantWidens(child,parent,tenantOf=()=>undefined){
+  const W='GRANT_CHAIN_WIDENS',cb=child.budget,pb=parent.budget;
+  if((child.v??1)!==(parent.v??1)||child.op_kind!==parent.op_kind||child.target_kind!==parent.target_kind)return W;
+  if(tenantOf(child.agent)!==tenantOf(parent.agent))return W;
+  if(!patternWithin(child.target_pattern,parent.target_pattern))return W;
+  if(!(child.issued_ms>=parent.issued_ms&&child.expires_ms<=parent.expires_ms))return W;
+  if(child.max_uses>parent.max_uses||!windowWithin(child.per_window,parent.per_window,'max'))return W;
+  if(parent.max_bytes!=null&&!(child.max_bytes!=null&&child.max_bytes<=parent.max_bytes))return W;
+  if(child.allow_high_risk===true&&parent.allow_high_risk!==true)return W;
+  if(pb&&(!cb||cb.metric!==pb.metric||cb.unit!==pb.unit||cb.max_total>pb.max_total||cb.max_per_op>pb.max_per_op||!windowWithin(cb.per_window,pb.per_window,'max_amount')))return W;
+  return null;
+}
+/** the grants from the root down to g, each checked against its parent -> {chain} | {code} */
+export function grantChain(g,lookup,tenantOf){
+  const chain=[g];
+  for(let x=g;x.parent_grant_id!==undefined;){
+    if(chain.length>=CHAIN_MAX_DEPTH)return {code:'GRANT_CHAIN_TOO_DEEP'};
+    const p=lookup(x.parent_grant_id);
+    if(!p||p.grant_id!==x.parent_grant_id)return {code:'GRANT_PARENT_MISSING'};
+    if(chain.some((c)=>c.grant_id===p.grant_id))return {code:'GRANT_CHAIN_BAD'};
+    chain.unshift(p);x=p;
+  }
+  for(let i=1;i<chain.length;i++){const w=grantWidens(chain[i],chain[i-1],tenantOf);if(w)return {code:w};}
+  return {chain};
+}
 /** a short, non-secret summary of a grant for the owner (list) and for metrics */
 export function grantSummary(g,t){
   const base={v:g.v??1,grant_id:g.grant_id,agent:g.agent,op_kind:g.op_kind,target_kind:g.target_kind,target_pattern:g.target_pattern,max_uses:g.max_uses,uses:g.uses,
     remaining:Math.max(0,g.max_uses-g.uses),...(g.per_window?{per_window:g.per_window}:{}),...(g.max_bytes!==undefined?{max_bytes:g.max_bytes}:{}),
     ...(g.v===2&&g.budget?{budget:g.budget,...(g.allow_high_risk===true?{allow_high_risk:true}:{}),committed_total:g.committed_total??0,reserved_total:g.reserved_total??0,remaining_budget:Math.max(0,g.budget.max_total-(g.committed_total??0)-(g.reserved_total??0))}:{}),
-    issued_at:g.issued_at,expires_at:g.expires_at,state:g.revoked?'revoked':!(t<g.expires_ms)?'expired':(g.uses>=g.max_uses||(g.v===2&&g.budget&&(g.committed_total??0)+(g.reserved_total??0)>=g.budget.max_total))?'exhausted':'active'};
+    ...(g.parent_grant_id!==undefined?{parent_grant_id:g.parent_grant_id}:{}),issued_at:g.issued_at,expires_at:g.expires_at,state:g.revoked?'revoked':!(t<g.expires_ms)?'expired':(g.uses>=g.max_uses||(g.v===2&&g.budget&&(g.committed_total??0)+(g.reserved_total??0)>=g.budget.max_total))?'exhausted':'active'};
   return base;
 }
 export const grantStatementSha=(text)=>sha256(Buffer.from(String(text),'utf8'));

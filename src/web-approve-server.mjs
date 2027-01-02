@@ -5,6 +5,7 @@
 // - Binds strictly to 127.0.0.1 on a random port by default (port: 0), or on an optional fixed --port <port>.
 // - Per-launch 256-bit random session token printed ONLY to the launch terminal stdout (#token=...).
 //   Never written to workspace files, broker logs, policy journals, or MCP responses.
+// - --open writes only a single-use, 60-second bootstrap code to an owner-only launch file, removed on use, expiry and shutdown.
 // - Strict Host header check (127.0.0.1:<port>) on every request (DNS rebinding defense).
 // - Strict Origin header check (http://127.0.0.1:<port>) on all POST and cross-origin API requests (CSRF defense).
 // - Constant-time token comparison (crypto.timingSafeEqual) on all /api/* endpoints.
@@ -25,7 +26,8 @@ import {
 import { isAbsolute, join, resolve } from 'node:path';
 import { checkSupportedOs } from './platform.mjs';
 import { safeMkdirSync } from './safe-mkdir.mjs';
-import { gatePaths, loadGateConfig, cardBytes, readCard, cardRecorded, readDenial, recordDeniedTarget } from './mcp/generic-gate.mjs';
+import { cardApprovalRefusal } from './mcp/card-approval-check.mjs';
+import { gatePaths, loadGateConfig, cardBytes, readCard, cardRecorded, readDenial, writeDenialFile, recordDeniedTarget } from './mcp/generic-gate.mjs';
 import { sshSign, reviewText, REVIEW_MAX, NS_CALL } from './mcp/gate-core.mjs';
 import { ts as mcpTs, actor as mcpActor, journal as mcpJournal, cardState as gateCardState } from './cli/guard-mcp-cards.mjs';
 import {
@@ -36,6 +38,8 @@ import {
   isHighRiskGateCard,
   oneLine,
 } from './approval-card-format.mjs';
+import { outcomeFields, describeOutcome, outcomeNeedsAttention } from './mcp/outcome-view.mjs';
+import { declaredOperationMatches } from './security/approval-ux.mjs';
 import {
   approveNamespace,
   askReceiver,
@@ -158,25 +162,50 @@ export function sendNativeNotification({
 }
 
 /**
- * Build an execFile-only (no shell) command to open the loopback approval URL in the default browser.
+ * Build an execFile-only (no shell) command that opens a local launch file in the default browser.
+ * Process arguments are visible to other users, so no secret ever goes into them.
  */
-export function buildBrowserOpenCommand(platform, url) {
-  if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+\//.test(url)) {
+export function buildBrowserOpenCommand(platform, launchFile) {
+  if (typeof launchFile !== 'string' || !isAbsolute(launchFile) || !launchFile.endsWith('.html')) {
     return null;
   }
-  if (platform === 'darwin') return { file: 'open', args: [url] };
-  if (platform === 'linux') return { file: 'xdg-open', args: [url] };
+  if (platform === 'darwin') return { file: 'open', args: [launchFile] };
+  if (platform === 'linux') return { file: 'xdg-open', args: [launchFile] };
   return null;
 }
+
+export const BOOTSTRAP_TTL_MS = 60000;
+
+/**
+ * Write the owner-only launch page that redirects the browser to the loopback UI with a single-use bootstrap code.
+ * -> the file path, or null when the workspace is not a private directory of this user.
+ */
+export function writeLaunchFile(wsDir, port, code) {
+  if (typeof wsDir !== 'string' || !wsDir) return null;
+  const d = resolve(wsDir);
+  try {
+    const st = lstatSync(d);
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o022) !== 0) return null;
+    const file = join(d, 'web-approve-open-' + randomBytes(8).toString('hex') + '.html');
+    const target = 'http://127.0.0.1:' + Number(port) + '/#bootstrap=' + code;
+    const html = '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=' + target + '"><title>ORIMUSU Broker</title><a href="' + target + '">Open the approval UI</a>\n';
+    const fd = openSync(file, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+    try { writeFileSync(fd, html); } finally { closeSync(fd); }
+    return file;
+  } catch {
+    return null;
+  }
+}
+const dropFile = (f) => { if (f) { try { unlinkSync(f); } catch {} } };
 
 /**
  * Best-effort browser launch via execFile; failures never stop or crash the server.
  */
-export function openBrowserUrl(url, { platform = process.platform, execFileFn = execFile } = {}) {
-  const cmd = buildBrowserOpenCommand(platform, url);
+export function openBrowserUrl(launchFile, { platform = process.platform, execFileFn = execFile } = {}) {
+  const cmd = buildBrowserOpenCommand(platform, launchFile);
   if (!cmd) return { opened: false, reason: 'unsupported_platform' };
   try {
-    execFileFn(cmd.file, cmd.args, { timeout: 5000, windowsHide: true }, () => {});
+    execFileFn(cmd.file, cmd.args, { timeout: 5000, windowsHide: true }, (e) => { if (e) dropFile(launchFile); });
     return { opened: true, command: cmd };
   } catch {
     return { opened: false, reason: 'exec_error' };
@@ -400,6 +429,7 @@ function listPendingGateCards(gateDir, nowMs) {
     if (c.review && (typeof c.review !== 'object' || c.review.after_sha256 !== c.tool_def_sha256)) continue;
     if (typeof c.preview !== 'string' || c.preview.length > REVIEW_MAX || sha(Buffer.from(c.preview, 'utf8')) !== c.args_sha256) continue;
     if (isCardExpired(c, nowMs)) continue;
+    if (!declaredOperationMatches(c.declared_op, cfg.arg_rules?.[c.server + '/' + c.tool] ?? null)) continue;
     const recentRejection = hasRecentGateTargetRejection(P, c, nowMs);
     const cardSha256 = sha(cardBytes(c));
     cards.push(formatGateApprovalCard(c, { recentRejection, cardSha256, nowMs }));
@@ -485,12 +515,27 @@ async function handleBrokerApprove({ socket, key, ns, pendingId, expectedSha, co
     sig,
   }, 60000);
 
-  if (rr && rr.ok === true && (rr.status === 'executed' || rr.status === 'started')) {
-    return { status: 200, body: { ok: true, status: rr.status, pending_id: c.pending_id }, summary: view.summary };
+  const f = outcomeFields(rr);
+  const asked = rr && rr.ok === true;
+  if (asked && (rr.status === 'executed' || rr.status === 'started')) {
+    const note = f.attempt_ref || f.verification ? { ...f, message: describeOutcome(rr.status, f), attention: outcomeNeedsAttention(rr.status, f) } : {};
+    return { status: 200, body: { ok: true, status: rr.status, pending_id: c.pending_id, ...note }, summary: view.summary };
   }
-  const code = rr && typeof rr.code === 'string' ? oneLine(rr.code, 64) : 'RECEIVER_REFUSED';
+  // no usable answer after the approval was sent: the operation may have run
+  const lost = !rr || typeof rr !== 'object' || (!asked && ['RECEIVER_TIMEOUT', 'RECEIVER_CLOSED', 'RECEIVER_ANSWER_BAD', 'M8_RECEIVER_INTERNAL', 'M8_RECORD_FAILED', 'M8_OUTCOME_DUPLICATE'].includes(rr.code)
+    || (rr.code === 'RECEIVER_UNREACHABLE' && !['ENOENT', 'ECONNREFUSED', 'EACCES', 'ENOTDIR'].includes(rr.errno)));
+  if (lost || (asked && rr.status !== 'refused')) {
+    const code = f.code ?? 'OUTCOME_UNKNOWN';
+    const o = { ...f, code };
+    return { status: 502, body: { ok: false, status: 'unknown', ...o, message: describeOutcome('unknown', o), attention: true }, summary: view.summary, spent: true };
+  }
+  if (asked) {
+    const o = { ...f, code: f.code ?? 'RECEIVER_REFUSED' };
+    return { status: 400, body: { ok: false, status: 'refused', ...o, message: describeOutcome('refused', o) }, summary: view.summary, spent: true };
+  }
+  const code = typeof rr.code === 'string' ? oneLine(rr.code, 64) : 'RECEIVER_REFUSED';
   const httpStatus = (code === 'UNKNOWN_PENDING_ID' || code === 'EXPIRED' || code === 'CARD_EXPIRED') ? 409 : 400;
-  return { status: httpStatus, body: { ok: false, code } };
+  return { status: httpStatus, body: { ok: false, status: 'refused', code, message: 'Refused [' + code + '].' }, ...(code === 'CHARTER_EXPIRED' ? { summary: view.summary, spent: true } : {}) };
 }
 
 async function handleBrokerReject({ socket, pendingId, now = Date.now }) {
@@ -515,7 +560,7 @@ async function handleBrokerReject({ socket, pendingId, now = Date.now }) {
   return { status: httpStatus, body: { ok: false, code } };
 }
 
-function handleGateApprove({ gateDir, key, pendingId, expectedSha, confirmPhrase, now }) {
+async function handleGateApprove({ gateDir, key, pendingId, expectedSha, confirmPhrase, now }) {
   if (!gateDir) return { status: 400, body: { ok: false, code: 'GATE_NOT_CONFIGURED' } };
   if (!GATE_CID_RE.test(pendingId)) return { status: 400, body: { ok: false, code: 'PENDING_ID_BAD' } };
 
@@ -546,6 +591,9 @@ function handleGateApprove({ gateDir, key, pendingId, expectedSha, confirmPhrase
     return { status: 409, body: { ok: false, code: 'CARD_EXPIRED' } };
   }
 
+  if (!declaredOperationMatches(card.declared_op, cfg.arg_rules?.[card.server + '/' + card.tool] ?? null)) {
+    return { status: 409, body: { ok: false, code: 'OPERATION_MISMATCH' } };
+  }
   const liveSha = sha(cardBytes(card));
   if (!constTimeEqualStr(liveSha, expectedSha)) {
     return { status: 409, body: { ok: false, code: 'WYSIWYS_MISMATCH', message: 'Pending gate card changed after display; reload and review before approving.' } };
@@ -571,6 +619,9 @@ function handleGateApprove({ gateDir, key, pendingId, expectedSha, confirmPhrase
   if (!kv.ok) {
     return { status: 500, body: { ok: false, code: kv.code, message: kv.msg } };
   }
+
+  const why = await cardApprovalRefusal(gateDir, cfg, card);
+  if (why) return { status: 409, body: { ok: false, code: why } };
 
   let sig;
   try {
@@ -620,7 +671,8 @@ function handleGateReject({ gateDir, pendingId, now }) {
 
   try {
     safeMkdirSync(P.denied, { mode: 0o700 });
-    writeFileSync(
+    writeDenialFile(
+      P,
       join(P.denied, card.card_id),
       JSON.stringify({
         card_id: card.card_id,
@@ -628,7 +680,6 @@ function handleGateReject({ gateDir, pendingId, now }) {
         reason: 'denied via local web ui',
         actor: mcpActor('guard approve --web'),
       }) + '\n',
-      { mode: 0o600, flag: 'wx' },
     );
   } catch (e) {
     if (e && e.code === 'EEXIST') return { status: 409, body: { ok: false, code: 'CARD_ALREADY_DENIED' } };
@@ -684,13 +735,19 @@ function parentDirIsSafe(file) {
   }
 }
 
+function recentOutcome(o) {
+  if (!o || typeof o !== 'object' || !['executed', 'started', 'unknown', 'refused'].includes(o.status)) return {};
+  const f = outcomeFields(o);
+  return { outcome: { status: o.status, ...f, message: describeOutcome(o.status, f), attention: o.status !== 'started' && (o.status === 'refused' || outcomeNeedsAttention(o.status, f)) } };
+}
+
 function sanitizeRecentEntry(e) {
   if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
   if (e.decision !== 'Approved' && e.decision !== 'Rejected') return null;
   if (typeof e.time !== 'string' || !HHMM_RE.test(e.time)) return null;
   if (typeof e.summary !== 'string') return null;
   const ts = typeof e.ts === 'string' && ISO_TS_RE.test(e.ts) ? e.ts : null;
-  return { ts, time: e.time, decision: e.decision, summary: e.summary.replace(/[\r\n]+/g, ' ').slice(0, 160) };
+  return { ts, time: e.time, decision: e.decision, summary: e.summary.replace(/[\r\n]+/g, ' ').slice(0, 160), ...recentOutcome(e.outcome) };
 }
 
 export function loadRecentDecisions(wsDir) {
@@ -947,6 +1004,8 @@ main {
   border: 1px solid var(--note-border);
   font-size: 13px;
 }
+.recent-outcome.attention { font-weight: 700; color: #b45309; }
+.note-body, pre.note-box { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
 .note-label {
   font-size: 11px;
   font-weight: 700;
@@ -1138,6 +1197,9 @@ pre {
   function stripHash() {
     try { window.history.replaceState(null, '', window.location.pathname || '/'); } catch (e) {}
   }
+  var bootstrapCode = '';
+  var bm = /^#bootstrap=([0-9a-f]{64})$/.exec(window.location.hash || '');
+  if (bm) { bootstrapCode = bm[1]; stripHash(); }
   var initialHashToken = tokenFromHash();
   if (initialHashToken) {
     sessionToken = initialHashToken;
@@ -1316,7 +1378,7 @@ pre {
         cardMessages.delete(key);
         pollCards();
       } else {
-        cardMessages.set(key, (r.data && (r.data.message || r.data.code)) || ('Request refused (HTTP ' + r.status + ')'));
+        cardMessages.set(key, (r.data && (r.data.message || r.data.code)) || ('Request failed (HTTP ' + r.status + ')'));
         pollCards();
       }
     }).catch(function () {
@@ -1362,6 +1424,10 @@ pre {
       d.target === undefined ? null : d.target,
       Array.isArray(d.full_shas) ? d.full_shas : null,
       d.full_payload === undefined ? null : d.full_payload,
+      card.argsLabel || null,
+      card.what_full || null,
+      card.riskClass || null,
+      card.reversibility || null,
     ]);
   }
 
@@ -1420,14 +1486,40 @@ pre {
       meta.textContent = expiryText(card);
       el.appendChild(meta);
 
+      if (card.riskClass) {
+        var rc = document.createElement('div');
+        rc.className = 'meta-row';
+        rc.textContent = 'Risk class: ' + card.riskClass + ' · ' + card.reversibility;
+        el.appendChild(rc);
+      }
+      if (card.source === 'mcp-broker' && card.what_full && card.what_full !== card.summary) {
+        var wb = document.createElement('pre');
+        wb.className = 'note-box';
+        wb.textContent = 'What happens: ' + card.what_full;
+        el.appendChild(wb);
+      }
+      if (card.argsLabel) {
+        var argsBox = document.createElement('div');
+        argsBox.className = 'note-box';
+        var argsLabel = document.createElement('div');
+        argsLabel.className = 'note-label';
+        argsLabel.textContent = card.argsLabel;
+        var argsBody = document.createElement('div');
+        argsBody.className = 'note-body';
+        argsBody.textContent = card.what_full || card.what || '';
+        argsBox.appendChild(argsLabel);
+        argsBox.appendChild(argsBody);
+        el.appendChild(argsBox);
+      }
       if (card.requesterNote) {
         var noteBox = document.createElement('div');
         noteBox.className = 'note-box';
         var noteLabel = document.createElement('div');
         noteLabel.className = 'note-label';
-        noteLabel.textContent = 'Requester note (agent-supplied)';
+        noteLabel.textContent = "Agent's description (agent-supplied)";
         var noteBody = document.createElement('div');
-        noteBody.textContent = card.requesterNote;
+        noteBody.className = 'note-body';
+        noteBody.textContent = card.requesterNoteFull || card.requesterNote;
         noteBox.appendChild(noteLabel);
         noteBox.appendChild(noteBody);
         el.appendChild(noteBox);
@@ -1528,7 +1620,7 @@ pre {
         if (rawDetails.open) openRawDetails.add(key); else openRawDetails.delete(key);
       });
       var rawSum = document.createElement('summary');
-      rawSum.textContent = 'Technical / Raw signed statement';
+      rawSum.textContent = card.argsLabel ? card.argsLabel + ' (raw)' : 'Technical / Raw signed statement';
       rawDetails.appendChild(rawSum);
 
       var pre = document.createElement('pre');
@@ -1712,6 +1804,12 @@ pre {
       li.appendChild(tEl);
       li.appendChild(bEl);
       li.appendChild(sEl);
+      if (item.outcome && item.outcome.message) {
+        var oEl = document.createElement('span');
+        oEl.className = item.outcome.attention ? 'recent-outcome attention' : 'recent-outcome';
+        oEl.textContent = ' — ' + String(item.outcome.message);
+        li.appendChild(oEl);
+      }
       recentList.appendChild(li);
     });
   }
@@ -1792,8 +1890,22 @@ pre {
     });
   }
 
-  pollCards();
-  window.setInterval(pollCards, 1500);
+  if (bootstrapCode) {
+    window.fetch('/api/bootstrap', { method: 'POST', headers: { 'Authorization': 'Bearer ' + bootstrapCode }, credentials: 'omit' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (data) {
+        if (data && data.ok && typeof data.token === 'string' && /^[0-9a-f]+$/.test(data.token)) {
+          sessionToken = data.token;
+          sessionExpired = false;
+          writeStoredToken(data.token);
+        }
+      })
+      .catch(function () {})
+      .then(function () { pollCards(); window.setInterval(pollCards, 1500); });
+  } else {
+    pollCards();
+    window.setInterval(pollCards, 1500);
+  }
 })();
 </script>
 </body>
@@ -1848,6 +1960,14 @@ export async function startWebApproveServer({
   }
 
   const sessionToken = randomBytes(32).toString('hex');
+  // one single-use, short-lived code that the browser started by --open exchanges for the session token
+  let bootstrap = null;
+  const endBootstrap = () => {
+    if (!bootstrap) return;
+    clearTimeout(bootstrap.timer);
+    dropFile(bootstrap.file);
+    bootstrap = null;
+  };
   let boundPort = 0;
   // Persist under the owner workspace (dir, else gateDir); restored newest-first on start.
   const recentWsDir = typeof dir === 'string' && dir ? dir : (typeof gateDir === 'string' && gateDir ? gateDir : null);
@@ -1883,11 +2003,11 @@ export async function startWebApproveServer({
           trackedPending.set(k, {
             summary: c.summary,
             expires_at: c.expires_at,
-            high_risk: Boolean(c.high_risk),
+            high_risk: Boolean(c.highRisk),
           });
           emitLog('Pending', c.summary, nowMs);
           sendNativeNotification({
-            title: c.high_risk ? 'HIGH RISK · ORIMUSU Broker' : 'ORIMUSU Broker',
+            title: c.highRisk ? 'HIGH RISK · ORIMUSU Broker' : 'ORIMUSU Broker',
             body: c.summary,
             platform,
             disabled: noNativeNotify,
@@ -1923,7 +2043,7 @@ export async function startWebApproveServer({
     }
   };
 
-  const recordDecision = (decision, summary, source, pendingId) => {
+  const recordDecision = (decision, summary, source, pendingId, outcome = null) => {
     const atMs = now();
     if (source && pendingId) {
       const k = source + ':' + pendingId;
@@ -1936,10 +2056,13 @@ export async function startWebApproveServer({
       time: formatLocalHHMM(atMs),
       decision,
       summary: String(summary || '').replace(/[\r\n]+/g, ' ').slice(0, 160),
+      ...recentOutcome(outcome),
     });
     if (recentDecisions.length > RECENT_MAX) recentDecisions.length = RECENT_MAX;
     if (recentWsDir) saveRecentDecisions(recentWsDir, recentDecisions);
+    const oc = recentOutcome(outcome).outcome;
     emitLog(decision, summary, atMs);
+    if (oc) emitLog(oc.attention ? 'CHECK' : 'Result', oc.message, atMs);
   };
 
   const server = createServer(async (req, res) => {
@@ -1973,6 +2096,26 @@ export async function startWebApproveServer({
           'Content-Length': String(Buffer.byteLength(html)),
         });
         res.end(html);
+        return;
+      }
+
+      if (pathname === '/api/bootstrap') {
+        if (method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED' }, { Allow: 'POST' });
+          return;
+        }
+        if (req.headers.origin !== expectedOrigin) {
+          sendJson(res, 403, { ok: false, code: 'FORBIDDEN_ORIGIN' });
+          return;
+        }
+        const b = bootstrap;
+        if (!b || now() >= b.expires || !constTimeEqualStr(extractRequestToken(req), b.code)) {
+          if (b && now() >= b.expires) endBootstrap();
+          sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED' });
+          return;
+        }
+        endBootstrap();
+        sendJson(res, 200, { ok: true, token: sessionToken });
         return;
       }
 
@@ -2051,9 +2194,12 @@ export async function startWebApproveServer({
           const confirmPhrase = typeof body.confirm_phrase === 'string' ? body.confirm_phrase : undefined;
           const result = source === 'mcp-broker'
             ? await handleBrokerApprove({ socket: hasSocket ? socket : null, key, ns: nsr.ns, pendingId, expectedSha, confirmPhrase, now })
-            : handleGateApprove({ gateDir: effectiveGateDir, key, pendingId, expectedSha, confirmPhrase, now });
+            : await handleGateApprove({ gateDir: effectiveGateDir, key, pendingId, expectedSha, confirmPhrase, now });
           if (result.status === 200 && result.body && result.body.ok) {
-            recordDecision('Approved', result.summary, source, pendingId);
+            const b = result.body;
+            recordDecision('Approved', result.summary, source, pendingId, b.message ? b : null);
+          } else if (result.spent) {
+            recordDecision('Approved', result.summary, source, pendingId, result.body);
           }
           sendJson(res, result.status, result.body);
           return;
@@ -2101,6 +2247,7 @@ export async function startWebApproveServer({
 
   const close = () => new Promise((resolveClose) => {
     closed = true;
+    endBootstrap();
     if (watchTimer) {
       clearInterval(watchTimer);
       watchTimer = null;
@@ -2112,7 +2259,17 @@ export async function startWebApproveServer({
     }
   });
 
-  return { port: boundPort, url, token: sessionToken, server, close, pollNow: pollOnce };
+  const launchFile = () => {
+    endBootstrap();
+    const code = randomBytes(32).toString('hex');
+    const file = writeLaunchFile(recentWsDir, boundPort, code);
+    if (!file) return null;
+    const timer = setTimeout(endBootstrap, BOOTSTRAP_TTL_MS);
+    timer.unref?.();
+    bootstrap = { code, file, expires: now() + BOOTSTRAP_TTL_MS, timer };
+    return file;
+  };
+  return { port: boundPort, url, token: sessionToken, server, close, pollNow: pollOnce, launchFile };
 }
 
 /**
@@ -2172,7 +2329,13 @@ export async function runWebApproveServer({
   writeOut('Keep this URL private; token is printed only here. Press Ctrl+C to stop.\n');
 
   if (open) {
-    openBrowserUrl(srv.url, { platform, execFileFn });
+    const file = platform === 'darwin' || platform === 'linux' ? srv.launchFile() : null;
+    if (!file || !openBrowserUrl(file, { platform, execFileFn }).opened) {
+      dropFile(file);
+      writeErr('guard approve --web: could not open the browser; open the URL above yourself.\n');
+    } else {
+      writeOut('Opening the browser with a single-use launch link. If it does not connect, open the URL above.\n');
+    }
   }
 
   await new Promise((resolveWait) => {

@@ -14,10 +14,11 @@ import {
 const DEPLOY_HELP = [
   'Usage:',
   '  guard deploy check-strict --config FILE [--json]',
-  '  guard deploy init-systemd [--dry-run] [--render DIR] [--broker-user NAME] [--install-dir DIR] [--state-dir DIR] [--cred-dir DIR] [--port PORT] [--remote-host HOST] [--remote-port PORT] [--allowed-hosts HOSTS] [--json]',
-  '  guard deploy init-docker  [--dry-run] [--render DIR] [--broker-uid UID] [--agent-uid UID] [--port PORT] [--json]',
+  '  guard deploy init-systemd [--dry-run] [--render DIR] [--broker-user NAME] [--install-dir DIR] [--state-dir DIR] [--cred-dir DIR] [--runtime-dir DIR] [--executor FILE] [--port PORT] [--remote-host HOST] [--remote-port PORT] [--allowed-hosts HOSTS] [--json]',
+  '  guard deploy init-docker  [--dry-run] [--render DIR] [--broker-uid UID] [--agent-uid UID] [--client-gid GID] [--port PORT] [--json]',
   '',
   'All commands run unprivileged (zero sudo) and never modify host system paths (/etc, /var, /run).',
+  'The Docker and systemd kits are reference examples; see docs/STRICT-DEPLOY.md for what was verified.',
 ].join('\n');
 
 export async function deployCmd(argv, { fail, say }) {
@@ -91,6 +92,7 @@ export async function deployCmd(argv, { fail, say }) {
           'state-dir': { type: 'string' },
           'cred-dir': { type: 'string' },
           'runtime-dir': { type: 'string' },
+          executor: { type: 'string' },
           port: { type: 'string' },
           'remote-host': { type: 'string' },
           'remote-port': { type: 'string' },
@@ -110,6 +112,7 @@ export async function deployCmd(argv, { fail, say }) {
         stateDir: v['state-dir'],
         credDir: v['cred-dir'],
         runtimeDir: v['runtime-dir'],
+        executor: v.executor,
         port: v.port !== undefined ? Number(v.port) : undefined,
         remoteHost: v['remote-host'],
         remotePort: v['remote-port'] !== undefined ? Number(v['remote-port']) : undefined,
@@ -130,6 +133,7 @@ export async function deployCmd(argv, { fail, say }) {
       mode: dryRun ? 'dry-run' : 'rendered',
       host_modified: false,
       sudo_used: false,
+      reference_only: true,
       files: items.map((it) => ({ relPath: it.relPath, targetPath: it.targetPath, mode: '0' + it.mode.toString(8), bytes: Buffer.byteLength(it.content, 'utf8') })),
       written,
     };
@@ -141,6 +145,7 @@ export async function deployCmd(argv, { fail, say }) {
       for (const f of payload.files) {
         say('  - ' + f.relPath + ' -> ' + f.targetPath + ' (mode ' + f.mode + ', ' + f.bytes + ' bytes)');
       }
+      say('Reference example: running it under Docker or systemd has not been verified (docs/STRICT-DEPLOY.md).');
       if (written.length) {
         say('Rendered ' + written.length + ' files into ' + resolve(v.render) + ' (plus 0700 credentials/ and state/ dirs).');
       } else {
@@ -161,6 +166,7 @@ export async function deployCmd(argv, { fail, say }) {
           render: { type: 'string' },
           'broker-uid': { type: 'string' },
           'agent-uid': { type: 'string' },
+          'client-gid': { type: 'string' },
           port: { type: 'string' },
           json: { type: 'boolean' },
         },
@@ -175,6 +181,8 @@ export async function deployCmd(argv, { fail, say }) {
         brokerUid: v['broker-uid'] !== undefined ? Number(v['broker-uid']) : undefined,
         agentUid: v['agent-uid'] !== undefined ? Number(v['agent-uid']) : undefined,
         port: v.port !== undefined ? Number(v.port) : undefined,
+        clientGid: v['client-gid'] !== undefined ? Number(v['client-gid']) : undefined,
+        outDir: v.render && !v['dry-run'] ? v.render : undefined,
       });
     } catch (e) {
       fail(e.code || 'STRICT_BAD_PARAM', String(e.message));
@@ -183,7 +191,7 @@ export async function deployCmd(argv, { fail, say }) {
     const dryRun = v['dry-run'] === true || !v.render;
     let written = [];
     if (v.render && !v['dry-run']) {
-      written = writeRenderedFiles(v.render, items, ['secrets']);
+      written = writeRenderedFiles(v.render, items, ['secrets', 'executor']);
     }
 
     const payload = {
@@ -191,6 +199,7 @@ export async function deployCmd(argv, { fail, say }) {
       mode: dryRun ? 'dry-run' : 'rendered',
       host_modified: false,
       sudo_used: false,
+      reference_only: true,
       files: items.map((it) => ({ relPath: it.relPath, targetPath: it.targetPath, mode: '0' + it.mode.toString(8), bytes: Buffer.byteLength(it.content, 'utf8') })),
       written,
     };
@@ -202,8 +211,9 @@ export async function deployCmd(argv, { fail, say }) {
       for (const f of payload.files) {
         say('  - ' + f.relPath + ' -> ' + f.targetPath + ' (mode ' + f.mode + ', ' + f.bytes + ' bytes)');
       }
+      say('Reference example: running it under Docker or systemd has not been verified (docs/STRICT-DEPLOY.md).');
       if (written.length) {
-        say('Rendered ' + written.length + ' files into ' + resolve(v.render) + ' (plus 0700 secrets/ dir).');
+        say('Rendered ' + written.length + ' files into ' + resolve(v.render) + ' (plus 0700 secrets/ and executor/ dirs).');
       } else {
         say('Dry run only: no files written. Pass --render DIR to write reviewable Compose files locally.');
       }

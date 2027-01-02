@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {existsSync,mkdtempSync,mkdirSync,writeFileSync,copyFileSync,chmodSync,symlinkSync,appendFileSync,rmSync,unlinkSync,linkSync} from 'node:fs';
+import {readFileSync,existsSync,mkdtempSync,mkdirSync,writeFileSync,copyFileSync,chmodSync,symlinkSync,appendFileSync,rmSync,unlinkSync,linkSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {startShellCore,runShellProcess,LAUNCH_CODES as LC,GATE_CODES as G} from '../../src/mcp/launcher-core.mjs';
@@ -129,7 +129,7 @@ test('real s4 Guard over stdio: tools/list; git_push -> real card (Broker bind);
   // the reservation burned the nonce (s4 H1): a fresh card is needed; the refused outcome removed the block, so the same args may ask again
   io.send(callMsg(5,A));const c2=sc(await io.reply(5));assert.equal(c2.status,'pending_approval',JSON.stringify(c2));
   const n2=h.guard.pendingList().at(-1).nonce;assert.notEqual(n2,nonce);
-  const ok=await signApprove(r.session,br,h.guard,n2);assert.deepEqual(ok,{ok:true,status:'executed'},JSON.stringify(ok));
+  const ok=await signApprove(r.session,br,h.guard,n2);assert.match(ok.attempt_ref??'',/^[0-9a-f]{12}$/,JSON.stringify(ok));assert.deepEqual(ok,{ok:true,status:'executed',attempt_ref:ok.attempt_ref,verification:'MATCH'},JSON.stringify(ok));
   assert.equal(br.records(),1,'exactly one commit in the bare repo');
   io.send(callMsg(6,{pending_id:c2.pending_id},'guard_status'));assert.equal(sc(await io.reply(6)).status,'executed');
   assert.equal((await r.session.approveAndRecord(n2,'x',{})).code,G.DUPLICATE,'write-once: approve() is not called again');
@@ -191,4 +191,33 @@ test('the Guard the host module returns is checked: missing closeSession / sessi
   fx.writeCfg((c)=>{c.tool_table_pin=PIN;c.guard_wiring=wiringFor(br,{shape:'probe_load'});});
   const {env}=seamWiredEnv();const r=await startShellCore([fx.cfgPath],env);assert.equal(r.ok,true,JSON.stringify(r));
   assert.deepEqual(handles.at(-1).probe,['WIRING_LOAD_FAILED','WIRING_LOAD_FAILED','WIRING_LOAD_FAILED','WIRING_LOAD_FAILED']);r.session.close();
+});});
+
+test('real s4 Guard: a block or a tampered store that appears while the signature is verified stops the approval',opt,async()=>{await withWired({},async({fx,br})=>{
+  const {handles}=await hostMod();const n0=handles.length;
+  const {env}=seamWiredEnv();const r=await startShellCore([fx.cfgPath],env);assert.equal(r.ok,true,JSON.stringify(r));
+  const s=r.session,g=handles[n0].guard;
+  try{
+    for(const m of INIT)await s.server.handleLine(JSON.stringify(m),null);
+    const call=async(id,a)=>sc(await s.server.handleLine(JSON.stringify(callMsg(id,a)),null));
+    const A=push('U11 race.');
+    assert.equal((await call(2,A)).status,'pending_approval');
+    const first=g.pendingList()[0].nonce;
+    const running=signApprove(s,br,g,first);   // the card is now being verified and is not listed
+    assert.equal(g.pendingList().length,0);
+    const c2=await call(3,A);assert.equal(c2.status,'pending_approval',JSON.stringify(c2));
+    assert.equal(s.denyAndRecord(g.pendingList()[0].nonce),true);
+    const out=await running;
+    assert.equal(out.status,'refused',JSON.stringify(out));
+    assert.equal(br.records(),0);
+    const row=readFileSync(fx.blockPath,'utf8').split('\n').filter(Boolean).map((l)=>JSON.parse(l)).find((l)=>l.type==='outcome'&&l.nh===sha(first));
+    assert.equal(row.code,G.HUMAN_REJECTED);
+
+    assert.equal((await call(4,push('U11 tamper.'))).status,'pending_approval');
+    const p=signApprove(s,br,g,g.pendingList()[0].nonce);
+    chmodSync(fx.noncePath,0o640);
+    assert.deepEqual(await p,{ok:false,code:G.INTEGRITY});
+    assert.equal(br.records(),0);assert.equal(s.stopped(),G.INTEGRITY);
+    chmodSync(fx.noncePath,0o600);
+  }finally{s.close();}
 });});

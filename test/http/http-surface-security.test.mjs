@@ -6,6 +6,7 @@ import { request as httpRequest } from 'node:http';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHttpSurfaceServer, isLoopbackBindHost } from '../../src/http/http-surface.mjs';
+import { fixtureExecutor, pinHttp } from '../helpers/http-pin.mjs';
 import { OrimusuBrokerClient, BrokerAuthError } from '../../sdk/js/index.mjs';
 import { GATE_FORMAT, gatePaths } from '../../src/mcp/generic-gate.mjs';
 
@@ -28,9 +29,7 @@ function setupWorkspace() {
     owner_signers: P.signers,
     owner_key: keyPath,
     card_ttl_s: 300,
-    upstreams: {
-      pay: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
-    },
+    upstreams: {},
     classes: {
       'pay/ping': 'ALLOW',
       'pay/refund': 'APPROVE',
@@ -39,6 +38,7 @@ function setupWorkspace() {
     },
   };
   writeFileSync(P.config, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+  pinHttp(ws, fixtureExecutor(ws, "export async function execute() { return { result: { ok: true }, readback: { status: 'MATCH' } }; }\n"));
   return { ws, P, keyPath };
 }
 
@@ -101,7 +101,7 @@ test('HTTP security invariants: auth 401, Host 403, Origin 403, Content-Type 415
     host: '127.0.0.1',
     port: 0,
     maxBodyBytes: 1024,
-    executor: async () => ({ result: { ok: true }, readback: { status: 'MATCH' } }),
+    executorModule: join(ws, 'fixture-executor.mjs'),
   });
   const info = await srv.start();
   const token = srv.getToken();

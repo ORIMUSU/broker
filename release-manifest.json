@@ -1,112 +1,251 @@
 {
-  "product": "GROUND IMMUNE Guard v0.1 Technical Preview",
+  "format": "orimusu-broker-release-manifest-v1",
+  "product": "ORIMUSU Broker",
+  "package": "orimusu-broker",
+  "packageVersion": "0.8.0-rc1",
+  "packageStatus": "unreleased candidate",
+  "latestRecordedRelease": "0.7.0-rc1",
   "repository": "https://github.com/ORIMUSU/broker",
   "repositoryPublic": true,
-  "distribution": "PUBLIC_GITHUB_REPOSITORY_PLUS_GITHUB_RELEASE_TARBALL",
-  "npmPublication": false,
   "license": "Apache-2.0",
   "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
   "securityContact": "security@orimusu.com",
-  "pilotContact": "immune@orimusu.com",
-  "signing": "SHA256_PLUS_SBOM_ONLY_NOT_CRYPTOGRAPHICALLY_SIGNED",
-  "sourceExportIncluded": false,
-  "brokerIncluded": false,
+  "maintainerContact": "immune@orimusu.com",
+  "platforms": {
+    "linux": [
+      "light",
+      "strict"
+    ],
+    "darwin": [
+      "light"
+    ],
+    "windows": "inside WSL2 on the Linux filesystem"
+  },
   "productionQualified": false,
+  "distribution": {
+    "npm": {
+      "package": "orimusu-broker",
+      "distTag": "next",
+      "access": "public",
+      "note": "README.md installs orimusu-broker@next from the npm registry. The package version of this tree is an unreleased candidate."
+    },
+    "githubRelease": "https://github.com/ORIMUSU/broker/releases",
+    "packageTarball": {
+      "buildScript": "packaging/build-rc-pack.sh",
+      "checksums": "SHA256SUMS.dist"
+    },
+    "sourceArchive": {
+      "buildScript": "packaging/build-source-archive.sh",
+      "checksums": "SHA256SUMS"
+    }
+  },
+  "integrity": {
+    "repositoryChecksums": "SHA256SUMS",
+    "packageChecksums": "SHA256SUMS.dist",
+    "governanceManifest": "config/governance-manifest.json",
+    "repositorySbom": "sbom.json",
+    "releaseSupplyChainTool": "tools/generate-supply-chain.mjs",
+    "signing": "NOT_CRYPTOGRAPHICALLY_SIGNED"
+  },
   "notes": [
-    "This manifest describes the public Apache-2.0 repository and its GitHub Release tarballs. The current package is 0.1.0-preview.4.",
-    "Historical preview.1 and preview.2 tarballs were published under PolyForm Free Trial 1.0.0. Their bytes and SHA-256 values are unchanged and are recorded below.",
-    "sbom.json is the inventory of 0.1.0-preview.4 (copied unchanged from the tarball).",
-    "sourceExportIncluded refers to this git repository. From 0.1.0-preview.3 the release tarball itself contains the TypeScript sources of the Guard surface and admission kernel.",
-    "brokerIncluded and sourceExportIncluded describe the Guard package (the 0.1.0-preview.4 tarball). The separate Discord Webhook pack in this git repository is described under discordWebhookPack."
+    "This file is kept in the repository only. It records tagged releases and is not part of the npm package.",
+    "A release entry can only be added after that release exists, so the commit of a release does not list itself.",
+    "sha256sumsDigest is the SHA-256 of the SHA256SUMS file in that tag.",
+    "Tarball digests for 0.2.0-rc1 through 0.6.0-rc2 are not recorded here.",
+    "The earlier Guard CLI package and the Discord Webhook pack are kept under historical."
   ],
   "releases": [
     {
-      "version": "0.1.0-preview.1",
-      "releaseTag": "v0.1.0-preview.1",
+      "version": "0.2.0-rc1",
+      "package": "ground-immune-guard-broker-mcp",
+      "releaseTag": "v0.2.0-rc1",
       "preRelease": true,
-      "releasedAt": "2026-11-04T15:12:10Z",
-      "artifact": "ground-immune-guard-0.1.0-preview.1.tgz",
-      "artifactSha256": "709691519c8cf91743188eaa2a65b0978c36df3fc02e7e8d4a961603cf9fc441",
-      "artifactBytes": 30134,
-      "licenseAtRelease": "PolyForm Free Trial License 1.0.0",
-      "validation": "validation-preview.1.json"
+      "commitDate": "2026-12-12",
+      "sourceCommit": "42cc703cc4f1d1bfe98f5fb24bf4cd2406209f3d",
+      "gitTree": "f91ffbd5e45e0787a9196ec96068f033db675e8e",
+      "sha256sumsDigest": "91a712ff9e32998ca3a02c25f3dc340971be997e69ea03cfa77e35606d8470a9",
+      "licenseAtRelease": "Apache-2.0"
     },
     {
-      "version": "0.1.0-preview.2",
-      "releaseTag": "v0.1.0-preview.2",
+      "version": "0.3.0-rc10.3",
+      "package": "ground-immune-guard-broker-mcp",
+      "releaseTag": "v0.3.0-rc10.3",
       "preRelease": true,
-      "releasedAt": "2026-11-10T00:43:48Z",
-      "artifact": "ground-immune-guard-0.1.0-preview.2.tgz",
-      "artifactSha256": "7b8b6bb7a2409e12cf2d7396089e059f728bd4b94a9dd5186aafef4f1d8bb99d",
-      "artifactBytes": 37630,
-      "derivedFrom": "ground-immune-guard-0.1.0-preview.1.tgz",
-      "derivedFromSha256": "709691519c8cf91743188eaa2a65b0978c36df3fc02e7e8d4a961603cf9fc441",
-      "buildScript": "packaging/build-preview.sh",
-      "runtimeChange": "dist/cli.js only (LIMITED_BLOCKING protect exit codes 0/3/4/2; SHADOW exit 0 unless --fail-on-verdict; --version); other dist files byte-identical to preview.1",
-      "packageLicenseField": "SEE LICENSE IN LICENSE",
-      "licenseFileIncluded": true,
-      "licenseAtRelease": "PolyForm Free Trial License 1.0.0",
-      "reproducible": "two rebuilds with npm 11.21.1 and one with npm 10.9.9 produced the same SHA-256 (same machine)",
-      "validation": "validation-preview.2.json"
+      "commitDate": "2026-12-18",
+      "sourceCommit": "38760cf8c43aa4c2d2c5a13a1e262e6b35c467d0",
+      "gitTree": "f4a4252dc1b2afe139d01cf87a239b125c5ac968",
+      "sha256sumsDigest": "4ca383eb7048d48272f439c64ab3c565384f650ca6b603108a3f48e5d3c7afb9",
+      "licenseAtRelease": "Apache-2.0"
     },
     {
-      "version": "0.1.0-preview.3",
-      "releaseTag": "v0.1.0-preview.3",
+      "version": "0.4.0-rc1",
+      "package": "orimusu-broker",
+      "releaseTag": "v0.4.0-rc1",
       "preRelease": true,
-      "releasedAt": "2026-11-11T11:43:38Z",
-      "artifact": "ground-immune-guard-0.1.0-preview.3.tgz",
-      "artifactSha256": "8b8e0ce3a546f623be88e69d857402d4c7cc2e68596b51cffd58e021c975067d",
-      "artifactBytes": 827735,
+      "commitDate": "2026-12-21",
+      "sourceCommit": "33b3a4ebed097c49c6554a394f3e0b4a24d69d20",
+      "gitTree": "9a91e3bb3eac82285aae63c8ae0ef3281ad7efaf",
+      "sha256sumsDigest": "d6e8b6dd695418451eb3445c2f5babad3f1c2cf0661a5c82baa1a1fabf601383",
+      "licenseAtRelease": "Apache-2.0"
+    },
+    {
+      "version": "0.5.0-rc1",
+      "package": "orimusu-broker",
+      "releaseTag": "v0.5.0-rc1",
+      "preRelease": true,
+      "commitDate": "2026-12-23",
+      "sourceCommit": "cecb198282a6ac9013d4f819fabba58380788788",
+      "gitTree": "2dead7e78d8e3e6f326f0e168c41ddd30c1a4421",
+      "sha256sumsDigest": "f353fdef8ece4420be819f057f11679446931a47c746b24c6be782f9d0647110",
+      "licenseAtRelease": "Apache-2.0"
+    },
+    {
+      "version": "0.6.0-rc1",
+      "package": "orimusu-broker",
+      "releaseTag": "v0.6.0-rc1",
+      "preRelease": true,
+      "commitDate": "2026-12-26",
+      "sourceCommit": "4bef0c8ecaf8bca84a6a71172396c6268931d174",
+      "gitTree": "059fbd9e792c371c9f3b0cb6035e10b732b5a1bd",
+      "sha256sumsDigest": "81b6a934e984ba1ab82209a12e52676cce07618caef71c06d340fc11fd3b68ee",
+      "licenseAtRelease": "Apache-2.0"
+    },
+    {
+      "version": "0.6.0-rc2",
+      "package": "orimusu-broker",
+      "releaseTag": "v0.6.0-rc2",
+      "preRelease": true,
+      "commitDate": "2026-12-26",
+      "sourceCommit": "45a513fb8ed4859941137cf116bf24e2392e64cc",
+      "gitTree": "cb483f52683b65cb60d9d6e1620531d651789173",
+      "sha256sumsDigest": "d8809364198a188e5027500ccb55f563581082872c95da264ecc15d20b9aab0c",
+      "licenseAtRelease": "Apache-2.0"
+    },
+    {
+      "version": "0.7.0-rc1",
+      "package": "orimusu-broker",
+      "releaseTag": "v0.7.0-rc1",
+      "preRelease": true,
+      "commitDate": "2026-12-27",
+      "sourceCommit": "ffc99cbf6961854877d26eda1c4ce02ea4c4b395",
+      "gitTree": "58c5bcb95d398c1ebaa608a4f1d2690899541661",
+      "sha256sumsDigest": "ea0667f8c96f116121ca352271e8532f69c032a37cce1dc9d4f65e7e51db41ff",
       "licenseAtRelease": "Apache-2.0",
-      "knownIssue": "Windows: every guard protect returns UNRESOLVED/GUARD_UNAVAILABLE (directory fsync EPERM). Fixed in 0.1.0-preview.4.",
-      "supersededBy": "0.1.0-preview.4"
-    },
-    {
-      "version": "0.1.0-preview.4",
-      "releaseTag": "v0.1.0-preview.4",
-      "preRelease": true,
-      "releasedAt": "2026-11-12",
-      "artifact": "ground-immune-guard-0.1.0-preview.4.tgz",
-      "artifactSha256": "6bdc758c1059b2e530393e9f9a61706bbb097410ab88afb80adde55668e88168",
-      "artifactBytes": 832165,
-      "licenseAtRelease": "Apache-2.0",
-      "derivedFrom": "0.1.0-preview.3 source tree",
-      "runtimeChange": "file evidence store: on win32 the post-rename directory fsync is skipped when it fails with EISDIR/EPERM/EACCES/EINVAL; other platforms unchanged. CLI: GUARD_DEBUG=1 stderr diagnostics. Added packaging/test-windows-evidence.mjs.",
-      "verifiedPlatforms": [
-        "Linux x86_64 (Node 22.23.4, 24.22.1)",
-        "Windows 11 (Node 24.14.0)",
-        "macOS 26.6.2 arm64 / Apple Silicon (Node 24.15.0)"
-      ],
-      "validation": "validation-preview.4.json"
+      "buildCommit": "149be8282c179e0b62573b705a7a18f5d5a6508b",
+      "buildCommitNote": "The build commit is not in the public repository. It has the same Git tree as sourceCommit.",
+      "artifact": "orimusu-broker-0.7.0-rc1.tgz",
+      "artifactSha256": "12929259adfa2f0d3b6ba09ae80a507f41284a5521e37997945bd58da30fc7cc",
+      "governanceManifestSha256": "e937372a0b11e76576e371f1b5637f7857c44b5ebc1aaaf018cd46a4b00cb402",
+      "provenanceSha256": "6ce96364007b8b6fc49ef34b55681be93d13c8ec7458f8569321ddc950ed69a8"
     }
   ],
-  "discordWebhookPack": {
-    "status": "unreleased technical preview; not part of any release tarball",
-    "platform": "Linux",
-    "target": "Discord Webhook (one channel)",
-    "entryPoints": [
-      "examples/loopback-demo.mjs",
-      "examples/loopback-demo.mjs --ssh",
-      "docs/DISCORD-QUICKSTART.md"
-    ],
-    "brokerIncluded": true,
-    "privilegeSeparation": "separate OS users on one machine (Broker and agent); separate machine not covered",
-    "approval": "SSH-signed (ssh-keygen -Y sign), English approval screen; trial key, test mode only",
-    "modes": [
-      "observe",
-      "enforce"
-    ],
-    "notIncluded": [
-      "Slack",
-      "email",
-      "other connectors",
-      "Broker on a separate machine",
-      "production approver mode",
-      "attachments",
-      "non-Linux systems",
-      "persistent evidence store",
-      "internal test suite"
-    ],
-    "productionQualified": false
+  "historical": {
+    "guardCliPackage": {
+      "product": "GROUND IMMUNE Guard v0.1 Technical Preview",
+      "distribution": "PUBLIC_GITHUB_REPOSITORY_PLUS_GITHUB_RELEASE_TARBALL",
+      "npmPublication": false,
+      "signing": "SHA256_PLUS_SBOM_ONLY_NOT_CRYPTOGRAPHICALLY_SIGNED",
+      "sourceExportIncluded": false,
+      "brokerIncluded": false,
+      "productionQualified": false,
+      "sbom": "packaging/preview.2/sbom.json",
+      "notes": [
+        "This manifest describes the public Apache-2.0 repository and its GitHub Release tarballs. The current package is 0.1.0-preview.4.",
+        "Historical preview.1 and preview.2 tarballs were published under PolyForm Free Trial 1.0.0. Their bytes and SHA-256 values are unchanged and are recorded below.",
+        "packaging/preview.2/sbom.json is the inventory of 0.1.0-preview.4 (copied unchanged from the tarball).",
+        "sourceExportIncluded refers to this git repository. From 0.1.0-preview.3 the release tarball itself contains the TypeScript sources of the Guard surface and admission kernel.",
+        "brokerIncluded and sourceExportIncluded describe the Guard package (the 0.1.0-preview.4 tarball). The separate Discord Webhook pack in this git repository is described under discordWebhookPack."
+      ],
+      "releases": [
+        {
+          "version": "0.1.0-preview.1",
+          "releaseTag": "v0.1.0-preview.1",
+          "preRelease": true,
+          "releasedAt": "2026-11-04T15:12:10Z",
+          "artifact": "ground-immune-guard-0.1.0-preview.1.tgz",
+          "artifactSha256": "709691519c8cf91743188eaa2a65b0978c36df3fc02e7e8d4a961603cf9fc441",
+          "artifactBytes": 30134,
+          "licenseAtRelease": "PolyForm Free Trial License 1.0.0",
+          "validation": "validation-preview.1.json"
+        },
+        {
+          "version": "0.1.0-preview.2",
+          "releaseTag": "v0.1.0-preview.2",
+          "preRelease": true,
+          "releasedAt": "2026-11-10T00:43:48Z",
+          "artifact": "ground-immune-guard-0.1.0-preview.2.tgz",
+          "artifactSha256": "7b8b6bb7a2409e12cf2d7396089e059f728bd4b94a9dd5186aafef4f1d8bb99d",
+          "artifactBytes": 37630,
+          "derivedFrom": "ground-immune-guard-0.1.0-preview.1.tgz",
+          "derivedFromSha256": "709691519c8cf91743188eaa2a65b0978c36df3fc02e7e8d4a961603cf9fc441",
+          "buildScript": "packaging/build-preview.sh",
+          "runtimeChange": "dist/cli.js only (LIMITED_BLOCKING protect exit codes 0/3/4/2; SHADOW exit 0 unless --fail-on-verdict; --version); other dist files byte-identical to preview.1",
+          "packageLicenseField": "SEE LICENSE IN LICENSE",
+          "licenseFileIncluded": true,
+          "licenseAtRelease": "PolyForm Free Trial License 1.0.0",
+          "reproducible": "two rebuilds with npm 11.21.1 and one with npm 10.9.9 produced the same SHA-256 (same machine)",
+          "validation": "validation-preview.2.json"
+        },
+        {
+          "version": "0.1.0-preview.3",
+          "releaseTag": "v0.1.0-preview.3",
+          "preRelease": true,
+          "releasedAt": "2026-11-11T11:43:38Z",
+          "artifact": "ground-immune-guard-0.1.0-preview.3.tgz",
+          "artifactSha256": "8b8e0ce3a546f623be88e69d857402d4c7cc2e68596b51cffd58e021c975067d",
+          "artifactBytes": 827735,
+          "licenseAtRelease": "Apache-2.0",
+          "knownIssue": "Windows: every guard protect returns UNRESOLVED/GUARD_UNAVAILABLE (directory fsync EPERM). Fixed in 0.1.0-preview.4.",
+          "supersededBy": "0.1.0-preview.4"
+        },
+        {
+          "version": "0.1.0-preview.4",
+          "releaseTag": "v0.1.0-preview.4",
+          "preRelease": true,
+          "releasedAt": "2026-11-12",
+          "artifact": "ground-immune-guard-0.1.0-preview.4.tgz",
+          "artifactSha256": "6bdc758c1059b2e530393e9f9a61706bbb097410ab88afb80adde55668e88168",
+          "artifactBytes": 832165,
+          "licenseAtRelease": "Apache-2.0",
+          "derivedFrom": "0.1.0-preview.3 source tree",
+          "runtimeChange": "file evidence store: on win32 the post-rename directory fsync is skipped when it fails with EISDIR/EPERM/EACCES/EINVAL; other platforms unchanged. CLI: GUARD_DEBUG=1 stderr diagnostics. Added packaging/test-windows-evidence.mjs.",
+          "verifiedPlatforms": [
+            "Linux x86_64 (Node 22.23.4, 24.22.1)",
+            "Windows 11 (Node 24.14.0)",
+            "macOS 26.6.2 arm64 / Apple Silicon (Node 24.15.0)"
+          ],
+          "validation": "validation-preview.4.json"
+        }
+      ]
+    },
+    "discordWebhookPack": {
+      "status": "unreleased technical preview; not part of any release tarball",
+      "platform": "Linux",
+      "target": "Discord Webhook (one channel)",
+      "entryPoints": [
+        "examples/loopback-demo.mjs",
+        "examples/loopback-demo.mjs --ssh",
+        "docs/DISCORD-QUICKSTART.md"
+      ],
+      "brokerIncluded": true,
+      "privilegeSeparation": "separate OS users on one machine (Broker and agent); separate machine not covered",
+      "approval": "SSH-signed (ssh-keygen -Y sign), English approval screen; trial key, test mode only",
+      "modes": [
+        "observe",
+        "enforce"
+      ],
+      "notIncluded": [
+        "Slack",
+        "email",
+        "other connectors",
+        "Broker on a separate machine",
+        "production approver mode",
+        "attachments",
+        "non-Linux systems",
+        "persistent evidence store",
+        "internal test suite"
+      ],
+      "productionQualified": false
+    }
   }
 }

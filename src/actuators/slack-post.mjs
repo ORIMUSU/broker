@@ -10,8 +10,10 @@
 // Slack answers HTTP 200 with ok:false for most refusals; those are NOT_SENT with a code (SLACK_NOT_IN_CHANNEL, SLACK_CHANNEL_NOT_FOUND,
 // SLACK_AUTH_FAILED, SLACK_RATE_LIMITED with retry_after_s, else SLACK_API_ERROR with Slack's short error name). HTTP 429 is SLACK_RATE_LIMITED.
 // Binding: channel id, api base, text sha256 / bytes. Not reversible: once posted, people can read the message.
+import {unsent,builtin} from './unsent.mjs';
 import {createHash} from 'node:crypto';
 import {readFileSync,lstatSync} from 'node:fs';
+import {actuatorConfig} from './config.mjs';
 import {join,isAbsolute} from 'node:path';
 import {endpointOf,readToken,callJson,retryAfterS} from './api-endpoint.mjs';
 const sha=(s)=>createHash('sha256').update(s).digest('hex');
@@ -21,7 +23,7 @@ export const meta=Object.freeze({op_kind:'slack.post',reversible:false,widens_au
 const ID=/^[a-z0-9._-]{1,64}$/, CH=/^[A-Z0-9]{1,32}$/, TS=/^\d{1,12}\.\d{1,8}$/, ERR=/^[a-z_]{1,64}$/;
 const BOT_TOKEN=/^xoxb-[A-Za-z0-9-]{8,250}$/;
 function conf(ctx){let c=ctx&&ctx.config&&typeof ctx.config.api_base==='string'?ctx.config:null;
-  if(!c){try{c=JSON.parse(readFileSync(join(process.cwd(),'actuator-config','slack.post.json'),'utf8'));}catch{return null;}}
+  if(!c){c=actuatorConfig('slack.post',null);if(!c)return null;}
   const ep=endpointOf(c,REAL_ORIGIN);if(!ep)return null;
   if(typeof c.token_path!=='string'||!isAbsolute(c.token_path)||!c.channels||typeof c.channels!=='object'||Array.isArray(c.channels))return null;
   let st;try{st=lstatSync(c.token_path);}catch{return null;}if(!st.isFile()||(st.mode&0o077)||st.uid!==process.getuid())return null;
@@ -31,7 +33,7 @@ function conf(ctx){let c=ctx&&ctx.config&&typeof ctx.config.api_base==='string'?
 // logged path (no owner card, still journaled): logged_channels, a list of configured channel ids, default [] (every post needs the
 // owner card). An entry that is not a configured channel id refuses the Broker start (SLACK_LOGGED_CHANNELS_BAD).
 function rawConf(ctx){let c=ctx&&ctx.config&&typeof ctx.config==='object'&&typeof ctx.config.api_base==='string'?ctx.config:null;
-  if(!c){try{c=JSON.parse(readFileSync(join(process.cwd(),'actuator-config','slack.post.json'),'utf8'));}catch{return null;}}
+  if(!c){c=actuatorConfig('slack.post',null);if(!c)return null;}
   return c&&typeof c==='object'&&!Array.isArray(c)?c:null;}
 function loggedChannels(c){const L=c.logged_channels;if(L===undefined)return {ok:true,set:new Set()};
   if(!Array.isArray(L)||L.length>64)return {ok:false,code:'SLACK_LOGGED_CHANNELS_BAD'};
@@ -61,9 +63,9 @@ export function resolveTarget(req,ctx){const c=conf(ctx);if(!c)return {ok:false,
   return {ok:true,plan:{target_kind:meta.target_kind,target_id:'slack:'+a.channel,facts:{chars:[...text].length,bytes},body:{content:text,channel:ch},
     body_digest:sha(JSON.stringify(['slack.post',a.channel,ch,sha(text)])),deny_key:sha(JSON.stringify([a.channel,text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu,'')])),
     bind:{channel_id:a.channel,channel:ch,api_base:c.base,text_sha256:sha(text),bytes}}};}
-export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'SLACK_NOT_READY'};
+export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:'SLACK_NOT_READY'});
   let r;try{r=await call(c,'POST','/api/chat.postMessage',{channel:plan.body.channel,text:plan.body.content},key);}
-  catch(e){if(e&&e.notReady)return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'SLACK_NOT_READY'};return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'SLACK_NO_ANSWER'};}
+  catch(e){if(e&&e.notReady)return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:'SLACK_NOT_READY'});return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'SLACK_NO_ANSWER'};}
   if(r.status===200&&r.j&&r.j.ok===true&&typeof r.j.ts==='string'&&TS.test(r.j.ts))return {outcome:'DELIVERED',record_ref:plan.body.channel+'-'+r.j.ts,claims:{text_sha256:sha(plan.body.content)},detail:{http_status:200}};
   if(r.status>=500||r.status<200)return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'SLACK_5XX',detail:{http_status:r.status}};
   if(r.status===429){const ra=retryAfterS(r.headers&&r.headers['retry-after']);return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'SLACK_RATE_LIMITED',detail:{http_status:429,...(ra!==null?{retry_after_s:ra}:{})}};}
@@ -71,6 +73,7 @@ export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return {outc
     const ra=code==='SLACK_RATE_LIMITED'?retryAfterS(r.headers&&r.headers['retry-after']):null;
     return {outcome:'NOT_SENT',record_ref:null,claims:{},code,detail:{http_status:200,slack_error:e,...(ra!==null?{retry_after_s:ra}:{})}};}
   return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'SLACK_REFUSED',detail:{http_status:r.status}};}
+builtin(meta.op_kind,execute);
 export async function verify(rc,ctx){const c=conf(ctx);if(!c)return {reachable:false,found:false,observed:{}};
   const m=rc&&typeof rc.record_ref==='string'?/^([A-Z0-9]{1,32})-(\d{1,12}\.\d{1,8})$/.exec(rc.record_ref):null;if(!m)return {reachable:true,found:false,observed:{}};
   let r;try{r=await call(c,'GET',`/api/conversations.history?channel=${m[1]}&latest=${m[2]}&inclusive=true&limit=1`);}catch{return {reachable:false,found:false,observed:{}};}

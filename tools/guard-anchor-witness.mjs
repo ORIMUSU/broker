@@ -4,6 +4,7 @@
 //   guard-anchor-witness init   --dir /abs/witness-dir            new witness: key (0600), sentinel and state; prints the key id
 //   guard-anchor-witness check  --dir /abs/witness-dir            the start-up integrity check only (exit 0 ok, 1 refused)
 //   guard-anchor-witness key-id --dir /abs/witness-dir            print the public key id (pin it in the Broker config)
+//   guard-anchor-witness rotate-key --dir /abs/witness-dir [--reason TEXT]   opt-in key rotation (witness stopped); prints the new key id
 //   guard-anchor-witness serve  --dir /abs/witness-dir --socket /abs/witness.sock [--allowed-uid UID[,UID...] --peercred-helper /abs/broker-peercred]
 //                               [--preload /abs/libset-nondumpable.so] [--ready-file /abs/file] [--socket-mode 660|600]
 // The directory must be 0700 and belong to the user running this command. serve refuses to start (exit 2, WITNESS_* code) when the
@@ -13,18 +14,19 @@
 import {parseArgs} from 'node:util';
 import {isAbsolute,normalize} from 'node:path';
 import {lstatSync,readFileSync,writeFileSync,chmodSync} from 'node:fs';
-import {initWitness,openWitness,serveWitness} from '../src/anchor/witness-server.mjs';
+import {initWitness,openWitness,serveWitness,rotateWitnessDaemonKey} from '../src/anchor/witness-server.mjs';
 import {socketPathMax,darwinCoreZero} from '../src/platform.mjs';
-if(process.argv.slice(2).some((x)=>x==='--help'||x==='-h')){process.stdout.write('Usage: guard-anchor-witness <init|check|key-id|serve> --dir /abs/witness-dir [--socket /abs/witness.sock]\n');process.exit(0);}
+if(process.argv.slice(2).some((x)=>x==='--help'||x==='-h')){process.stdout.write('Usage: guard-anchor-witness <init|check|key-id|rotate-key|serve> --dir /abs/witness-dir [--socket /abs/witness.sock]\n');process.exit(0);}
 const say=(o)=>process.stdout.write(JSON.stringify(o)+'\n');
 const die=(rc,code)=>{say({ok:false,code});process.exit(rc);};
 let a;try{a=parseArgs({allowPositionals:true,options:{dir:{type:'string'},socket:{type:'string'},'allowed-uid':{type:'string'},'peercred-helper':{type:'string'},
-  preload:{type:'string'},'ready-file':{type:'string'},'socket-mode':{type:'string'},id:{type:'string'}}});}catch{die(2,'WITNESS_USAGE');}
+  preload:{type:'string'},'ready-file':{type:'string'},'socket-mode':{type:'string'},id:{type:'string'},reason:{type:'string'}}});}catch{die(2,'WITNESS_USAGE');}
 const V=a.values,cmd=a.positionals[0];
 const abs=(p)=>typeof p==='string'&&isAbsolute(p)&&normalize(p)===p;
-if(a.positionals.length!==1||!['init','check','key-id','serve'].includes(cmd)||!abs(V.dir))die(2,'WITNESS_USAGE');
+if(a.positionals.length!==1||!['init','check','key-id','rotate-key','serve'].includes(cmd)||!abs(V.dir)||(V.reason!==undefined&&cmd!=='rotate-key'))die(2,'WITNESS_USAGE');
+if(cmd==='rotate-key'){try{const r=rotateWitnessDaemonKey(V.dir,V.reason!==undefined?{reason:V.reason}:{});say({ok:true,...r,next:'set witness_socket.key_id to the new key_id'});process.exit(0);}catch(e){die(1,e.code??'WITNESS_ROTATION_FAILED');}}
 if(cmd==='init'){try{const r=initWitness(V.dir);say({ok:true,key_id:r.key_id});process.exit(0);}catch(e){die(1,e.code??'WITNESS_INIT_FAILED');}}
-if(cmd==='check'||cmd==='key-id'){const O=openWitness(V.dir,{readOnly:cmd==='key-id'});if(!O.ok)die(1,O.code);say({ok:true,key_id:O.key_id,...(cmd==='check'?{wseq:O.wseq}:{})});process.exit(0);}
+if(cmd==='check'||cmd==='key-id'){const O=openWitness(V.dir,{readOnly:cmd==='key-id'});if(!O.ok)die(1,O.code);say({ok:true,key_id:O.key_id,...(cmd==='check'?{wseq:O.wseq,...(O.epoch>1?{epoch:O.epoch}:{})}:{})});process.exit(0);}
 // serve
 if(!abs(V.socket))die(2,'WITNESS_USAGE');
 // a Unix socket path must fit sockaddr_un.sun_path (107 bytes plus the NUL on Linux): same code as before, now with the length and the limit

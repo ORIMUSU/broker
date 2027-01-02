@@ -13,6 +13,7 @@ import {fileURLToPath} from 'node:url';
 import {createHash,randomBytes} from 'node:crypto';
 import {canon} from '../src/canon.mjs';
 import {policySha256,sha256} from '../src/mcp/gate-core.mjs';
+import {loadGateConfig,gateSafety,PIN_POLICY} from '../src/mcp/generic-gate.mjs';
 import {checkMemory,scanWrite,noticeText,NOTICE_PREFIX,clientOf,flagged} from '../src/mcp/memory-ops.mjs';
 import {isKnownCode,hintFor} from '../src/mcp/hints.mjs';
 const ROOT=join(dirname(fileURLToPath(import.meta.url)),'..');const GUARD=join(ROOT,'bin','guard.mjs');const MEM=join(ROOT,'test','fixtures','mcp-upstream-memory.mjs');
@@ -75,7 +76,7 @@ test('setup: wrap both memory servers, classes (work writes ALLOW, personal writ
   setGate((g)=>{g.classes=CLASSES;g.memory=MEMORY;g.output_fence=false;});
   const p=guard('pin','mcp','--dir',D,'--json');assert.equal(p.status,0,p.stderr);
   const pin=JSON.parse(readFileSync(join(G,'pin.json'),'utf8'));const cfgMem=checkMemory(MEMORY,{'work-memory':{},'personal-memory':{}});
-  assert.equal(pin.servers['work-memory'].policy_sha256,policySha256(CLASSES,'work-memory',cfgMem));
+  assert.equal(pin.servers['work-memory'].policy_sha256,sha256(canon({format:PIN_POLICY,server_policy:policySha256(CLASSES,'work-memory',cfgMem),safety:gateSafety(D,loadGateConfig(D)).sha256})));
 });
 
 let RUN1=null;

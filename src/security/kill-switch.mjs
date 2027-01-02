@@ -1,6 +1,7 @@
 // IMMUNE Wave 1 (W1-1): Unified Emergency Kill Switch (global / tenant / agent / tool).
 // Fail-closed enforcement across all execution paths, cryptographically bound state + hash-chained
 // audit journal + independent witness/anchor, and owner-signature-gated release with replay protection.
+import { randomPrefixedId } from '../id-random.mjs';
 import {
   existsSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync,
   renameSync, unlinkSync, chmodSync, closeSync, fstatSync, constants as FS,
@@ -192,12 +193,47 @@ function verifyJournalChain(raw, keyHex) {
  * Initialize a new kill-switch state directory with cryptographic key, empty active state,
  * genesis journal entry, and independent witness anchor. Idempotent if already initialized and valid.
  */
-export function initKillSwitch(ksDir, { witnessPath = null, now = () => Date.now() } = {}) {
+/** the owner key allowed to release: normalised and stored inside the HMAC-protected state */
+export function normalizeOwnerPin(owner) {
+  if (!isPlainObject(owner)) throw fail('KILL_SWITCH_OWNER_BAD', 'owner pin must be an object');
+  if (owner.allowedSigners !== undefined) {
+    const lines = String(owner.allowedSigners).split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    const principal = owner.principal;
+    if (typeof principal !== 'string' || !/^[A-Za-z0-9._@:+-]{1,128}$/.test(principal)) throw fail('KILL_SWITCH_OWNER_BAD', 'principal is required with allowed_signers');
+    const keys = lines.filter((l) => l.split(/\s+/)[0] === principal).map(sshKeyOfLine).filter(Boolean);
+    if (keys.length !== 1) throw fail('KILL_SWITCH_OWNER_BAD', 'allowed_signers must hold exactly one key for that principal');
+    return { format: 'sshsig', principal, key: keys[0] };
+  }
+  const k = owner.publicKey;
+  if (typeof k === 'string' && /^(ssh-|ecdsa-|sk-)/.test(k.trim())) {
+    const key = sshKeyOfLine('x ' + k.trim());
+    if (!key) throw fail('KILL_SWITCH_OWNER_BAD', 'invalid SSH public key');
+    return { format: 'sshsig', principal: 'owner@guard.local', key };
+  }
+  try {
+    const obj = typeof k === 'string' || Buffer.isBuffer(k) ? createPublicKey(k) : k;
+    if (!obj || obj.type !== 'public' || obj.asymmetricKeyType !== 'ed25519') throw Error('bad');
+    return { format: 'ed25519', key: obj.export({ type: 'spki', format: 'pem' }).toString() };
+  } catch { throw fail('KILL_SWITCH_OWNER_BAD', 'owner key must be an Ed25519 public key or an SSH public key'); }
+}
+
+function sshKeyOfLine(line) {
+  const parts = line.split(/\s+/);
+  const i = parts.findIndex((p) => /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$/.test(p));
+  if (i < 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(parts[i + 1] ?? '')) return null;
+  return parts[i] + ' ' + parts[i + 1];
+}
+
+const ownerField = (state) => (state.owner ? { owner: state.owner } : {});
+
+export function initKillSwitch(ksDir, { witnessPath = null, now = () => Date.now(), owner = null } = {}) {
   const P = killSwitchPaths(ksDir, witnessPath);
+  const pin = owner ? normalizeOwnerPin(owner) : null;
   const anyExists = existsSync(P.state) || existsSync(P.witness) || existsSync(P.journal) || existsSync(P.key);
   if (anyExists) {
     const check = verifyKillSwitchIntegrity(ksDir, { witnessPath, requireInitialized: true });
     if (!check.ok) throw fail(check.code, check.reason);
+    if (pin && check.state.owner && canon(check.state.owner) !== canon(pin)) throw fail('KILL_SWITCH_OWNER_PINNED', 'a different owner key is already pinned');
     return check;
   }
   mkdirSync(P.dir, { recursive: true, mode: 0o700 });
@@ -206,7 +242,7 @@ export function initKillSwitch(ksDir, { witnessPath = null, now = () => Date.now
   atomicWrite0600(P.key, keyHex + '\n');
 
   const ts = new Date(now()).toISOString();
-  const stateBody = { v: 1, seq: 1, active: [], used_release_nonces: [], updated_at: ts };
+  const stateBody = { v: 1, seq: 1, active: [], used_release_nonces: [], ...(pin ? { owner: pin } : {}), updated_at: ts };
   const stateObj = { ...stateBody, hmac: signStateBody(stateBody, keyHex) };
   const stateRaw = JSON.stringify(stateObj, null, 2) + '\n';
   const stateSha = sha256(stateRaw);
@@ -356,6 +392,7 @@ function appendAndCommit(ksDir, verified, { nextStateBody, event, scope, target,
   let stateSeq = verified.seq;
   let activeCount = verified.active.length;
 
+  if (nextStateBody && verified.state?.owner && (!nextStateBody.owner || canon(nextStateBody.owner) !== canon(verified.state.owner))) throw fail('KILL_SWITCH_OWNER_PINNED', 'a pinned owner key cannot change');
   if (nextStateBody) {
     const stateObj = { ...nextStateBody, hmac: signStateBody(nextStateBody, keyHex) };
     stateRaw = JSON.stringify(stateObj, null, 2) + '\n';
@@ -390,14 +427,27 @@ function appendAndCommit(ksDir, verified, { nextStateBody, event, scope, target,
  * Engage a kill switch for scope (global | tenant | agent | tool).
  * Immediately persists cryptographically signed state, journal record, and witness anchor.
  */
-export function engageKillSwitch(ksDir, { scope, target, reason = 'emergency stop', actor = 'operator', witnessPath = null, now = () => Date.now() } = {}) {
+/**
+ * Migration only: fix the owner key of a kill switch that was initialized without one. Once pinned it cannot change.
+ */
+export function pinKillSwitchOwner(ksDir, { owner, witnessPath = null, now = () => Date.now(), actor = 'operator' } = {}) {
+  const pin = normalizeOwnerPin(owner);
+  const verified = verifyKillSwitchIntegrity(ksDir, { witnessPath, requireInitialized: true });
+  if (!verified.ok) throw fail(verified.code, verified.reason);
+  if (verified.state.owner) throw fail('KILL_SWITCH_OWNER_PINNED', 'the owner key is already pinned');
+  const ts = new Date(now()).toISOString();
+  const nextStateBody = { v: 1, seq: verified.seq + 1, active: verified.state.active, used_release_nonces: verified.state.used_release_nonces, owner: pin, updated_at: ts };
+  return { ok: true, owner: pin, ...appendAndCommit(ksDir, verified, { nextStateBody, event: 'owner_pinned', scope: null, target: null, reason: 'owner key pinned', actor, witnessPath, now }) };
+}
+
+export function engageKillSwitch(ksDir, { scope, target, reason = 'emergency stop', actor = 'operator', witnessPath = null, now = () => Date.now(), owner = null } = {}) {
   const norm = normalizeScopeTarget(scope, target);
-  const verified = initKillSwitch(ksDir, { witnessPath, now });
+  const verified = initKillSwitch(ksDir, { witnessPath, now, owner });
   const ts = new Date(now()).toISOString();
   const nextSeq = verified.seq + 1;
   const existingIdx = verified.state.active.findIndex((e) => e.scope === norm.scope && e.target === norm.target);
   const entry = {
-    id: `ks-${nextSeq}-${randomBytes(4).toString('hex')}`,
+    id: randomPrefixedId(`ks-${nextSeq}-`, 4),
     scope: norm.scope,
     target: norm.target,
     reason: String(reason || 'emergency stop').slice(0, 512),
@@ -413,6 +463,7 @@ export function engageKillSwitch(ksDir, { scope, target, reason = 'emergency sto
     seq: nextSeq,
     active: nextActive,
     used_release_nonces: verified.state.used_release_nonces,
+    ...ownerField(verified.state),
     updated_at: ts,
   };
   const committed = appendAndCommit(ksDir, verified, {
@@ -460,38 +511,30 @@ export function signReleaseEd25519(statementBuf, privateKey) {
   return cryptoSign(null, Buffer.from(statementBuf), keyObj).toString('base64');
 }
 
-function verifySshSig(statementBuf, signatureText, allowedSignersPath, principal, scratchDir) {
-  if (!allowedSignersPath || !principal || typeof signatureText !== 'string') return false;
-  const tmpSig = join(scratchDir, `.ks-sig-${process.pid}-${randomBytes(6).toString('hex')}.sig`);
+function verifySshSig(statementBuf, signatureText, owner, scratchDir) {
+  if (typeof signatureText !== 'string' || !signatureText.includes('BEGIN SSH SIGNATURE') || signatureText.length > 16384) return false;
+  const tag = `.ks-sig-${process.pid}-${randomBytes(6).toString('hex')}`;
+  const tmpSig = join(scratchDir, tag + '.sig'), tmpSigners = join(scratchDir, tag + '.signers');
   try {
-    writeFileSync(tmpSig, signatureText, { encoding: 'utf8', mode: 0o600 });
-    const r = spawnSync(
-      SSH_KEYGEN,
-      ['-Y', 'verify', '-f', allowedSignersPath, '-I', principal, '-n', KILL_SWITCH_RELEASE_NS, '-s', tmpSig],
-      { input: statementBuf, encoding: 'utf8', timeout: 5000 }
-    );
+    writeFileSync(tmpSig, signatureText, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    writeFileSync(tmpSigners, `${owner.principal} namespaces="${KILL_SWITCH_RELEASE_NS}" ${owner.key}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    const r = spawnSync(SSH_KEYGEN, ['-Y', 'verify', '-f', tmpSigners, '-I', owner.principal, '-n', KILL_SWITCH_RELEASE_NS, '-s', tmpSig],
+      { input: statementBuf, encoding: 'utf8', timeout: 5000 });
     return r.status === 0;
   } catch {
     return false;
   } finally {
-    try { unlinkSync(tmpSig); } catch {}
+    for (const f of [tmpSig, tmpSigners]) { try { unlinkSync(f); } catch {} }
   }
 }
 
-function verifyOwnerSignature({ statementBuf, signature, signatureFormat, ownerPublicKey, allowedSignersPath, principal, verifier, scratchDir }) {
-  if (typeof verifier === 'function') {
-    return Boolean(verifier(statementBuf, signature));
-  }
-  const fmt = signatureFormat || (allowedSignersPath ? 'sshsig' : 'ed25519');
-  if (fmt === 'sshsig') {
-    return verifySshSig(statementBuf, signature, allowedSignersPath, principal, scratchDir);
-  }
-  if (fmt === 'ed25519') {
-    if (!ownerPublicKey || typeof signature !== 'string' || !signature.length) return false;
+function verifyOwnerSignature({ statementBuf, signature, signatureFormat, owner, scratchDir }) {
+  if (signatureFormat && signatureFormat !== owner.format) return false;
+  if (owner.format === 'sshsig') return verifySshSig(statementBuf, signature, owner, scratchDir);
+  if (owner.format === 'ed25519') {
+    if (typeof signature !== 'string' || !signature.length) return false;
     try {
-      const pubObj = typeof ownerPublicKey === 'string' || Buffer.isBuffer(ownerPublicKey)
-        ? createPublicKey(ownerPublicKey)
-        : ownerPublicKey;
+      const pubObj = createPublicKey(owner.key);
       const sigBuf = Buffer.from(signature, 'base64');
       if (sigBuf.length !== 64) return false;
       return cryptoVerify(null, statementBuf, pubObj, sigBuf);
@@ -544,6 +587,9 @@ export function releaseKillSwitch(ksDir, {
     throw fail(code, detail);
   };
 
+  if (ownerPublicKey !== undefined || allowedSignersPath !== undefined || principal !== undefined || verifier !== undefined) {
+    reject('KILL_SWITCH_RELEASE_KEY_NOT_ACCEPTED', 'the release key is the owner key pinned at initialization; it cannot be passed to release');
+  }
   if (!signature || typeof signature !== 'string' || !signature.trim()) {
     reject('KILL_SWITCH_RELEASE_SIGNATURE_REQUIRED', 'owner cryptographic signature is required to release a kill switch');
   }
@@ -566,9 +612,11 @@ export function releaseKillSwitch(ksDir, {
 
   const statementBuf = buildReleaseStatement({ scope: norm.scope, target: norm.target, seq, nonce, reason, issued_at });
   const P = killSwitchPaths(ksDir, witnessPath);
-  const sigOk = verifyOwnerSignature({
-    statementBuf, signature, signatureFormat, ownerPublicKey, allowedSignersPath, principal, verifier, scratchDir: P.dir,
-  });
+  const owner = verified.state.owner;
+  if (!isPlainObject(owner) || typeof owner.key !== 'string') {
+    reject('KILL_SWITCH_OWNER_NOT_PINNED', 'no owner key is pinned for this kill switch; pin it once with guard kill-switch init');
+  }
+  const sigOk = verifyOwnerSignature({ statementBuf, signature, signatureFormat, owner, scratchDir: P.dir });
   if (!sigOk) {
     reject('KILL_SWITCH_RELEASE_SIGNATURE_INVALID', 'owner signature verification failed');
   }
@@ -587,6 +635,7 @@ export function releaseKillSwitch(ksDir, {
     seq: nextSeq,
     active: nextActive,
     used_release_nonces: nextNonces,
+    ...ownerField(verified.state),
     updated_at: ts,
   };
   const committed = appendAndCommit(ksDir, verified, {
@@ -607,7 +656,7 @@ export function releaseKillSwitch(ksDir, {
  * Evaluate whether an operation/request is blocked by an active kill switch or corrupt state.
  * Fail-closed: any state corruption, missing file, tamper, or rollback blocks ALL operations.
  */
-export function checkKillSwitch(ksDir, ctx = {}, { witnessPath = null, requireInitialized = false } = {}) {
+export function checkKillSwitch(ksDir, ctx = {}, { witnessPath = null, requireInitialized = false, serverIdentity = false } = {}) {
   if (!ksDir) {
     if (requireInitialized) {
       return { blocked: true, failClosed: true, code: 'KILL_SWITCH_STATE_CORRUPT', reason: 'kill-switch directory not configured' };
@@ -635,10 +684,11 @@ export function checkKillSwitch(ksDir, ctx = {}, { witnessPath = null, requireIn
     if (entry.scope === 'global') {
       return { blocked: true, failClosed: true, initialized: true, code: 'KILL_SWITCH_ACTIVE', scope: 'global', target: '*', reason: entry.reason, entry };
     }
-    if (entry.scope === 'tenant' && tenant && entry.target === tenant) {
+    // serverIdentity: tenant and agent come only from the server side. When the server does not know one, any stop of that scope applies.
+    if (entry.scope === 'tenant' && (tenant ? entry.target === tenant : serverIdentity === true)) {
       return { blocked: true, failClosed: true, initialized: true, code: 'KILL_SWITCH_ACTIVE', scope: 'tenant', target: entry.target, reason: entry.reason, entry };
     }
-    if (entry.scope === 'agent' && agent && entry.target === agent) {
+    if (entry.scope === 'agent' && (agent ? entry.target === agent : serverIdentity === true)) {
       return { blocked: true, failClosed: true, initialized: true, code: 'KILL_SWITCH_ACTIVE', scope: 'agent', target: entry.target, reason: entry.reason, entry };
     }
     if (entry.scope === 'tool' && toolCandidates.has(entry.target)) {
@@ -660,85 +710,7 @@ export function getKillSwitchStatus(ksDir, { witnessPath = null, requireInitiali
     seq: v.seq,
     journalSeq: v.journalSeq,
     journalTip: v.journalTip ?? null,
+    owner_pinned: !!(v.state && v.state.owner),
     active: v.active,
-  };
-}
-
-/**
- * Runtime coordinator that binds a persistent kill-switch directory with in-memory active
- * grants, delegations, and pending approvals. Engaging a kill switch immediately revokes
- * all matching active grants, delegations, and pending approvals.
- */
-export function createKillSwitchRuntime(ksDir, { witnessPath = null, requireInitialized = false, now = () => Date.now() } = {}) {
-  const activeGrants = new Map();
-  const activeDelegations = new Map();
-  const pendingApprovals = new Map();
-
-  function matches(scope, target, meta) {
-    if (scope === 'global') return true;
-    if (scope === 'tenant') return meta.tenant === target;
-    if (scope === 'agent') return meta.agent === target;
-    if (scope === 'tool') {
-      return meta.tool === target || meta.op_kind === target || (meta.server && meta.tool && `${meta.server}/${meta.tool}` === target);
-    }
-    return false;
-  }
-
-  function sweepMap(map, scope, target) {
-    let removed = 0;
-    for (const [k, meta] of map.entries()) {
-      if (matches(scope, target, meta)) {
-        map.delete(k);
-        removed += 1;
-      }
-    }
-    return removed;
-  }
-
-  return {
-    registerGrant(id, meta = {}) {
-      const chk = checkKillSwitch(ksDir, meta, { witnessPath, requireInitialized });
-      if (chk.blocked) throw fail(chk.code, chk.reason);
-      activeGrants.set(id, { ...meta, registered_at: now() });
-    },
-    registerDelegation(sha, meta = {}) {
-      const chk = checkKillSwitch(ksDir, meta, { witnessPath, requireInitialized });
-      if (chk.blocked) throw fail(chk.code, chk.reason);
-      activeDelegations.set(sha, { ...meta, registered_at: now() });
-    },
-    registerPendingApproval(cardId, meta = {}) {
-      const chk = checkKillSwitch(ksDir, meta, { witnessPath, requireInitialized });
-      if (chk.blocked) throw fail(chk.code, chk.reason);
-      pendingApprovals.set(cardId, { ...meta, registered_at: now() });
-    },
-    hasGrant(id) { return activeGrants.has(id); },
-    hasDelegation(sha) { return activeDelegations.has(sha); },
-    hasPendingApproval(cardId) { return pendingApprovals.has(cardId); },
-    engage(opts) {
-      const res = engageKillSwitch(ksDir, { ...opts, witnessPath, now });
-      const { scope, target } = res.entry;
-      const revoked = {
-        grants: sweepMap(activeGrants, scope, target),
-        delegations: sweepMap(activeDelegations, scope, target),
-        pending_approvals: sweepMap(pendingApprovals, scope, target),
-      };
-      return { ...res, revoked };
-    },
-    release(opts) {
-      return releaseKillSwitch(ksDir, { ...opts, witnessPath, now });
-    },
-    check(ctx = {}) {
-      return checkKillSwitch(ksDir, ctx, { witnessPath, requireInitialized });
-    },
-    status() {
-      return {
-        ...getKillSwitchStatus(ksDir, { witnessPath, requireInitialized }),
-        in_memory: {
-          grants: activeGrants.size,
-          delegations: activeDelegations.size,
-          pending_approvals: pendingApprovals.size,
-        },
-      };
-    },
   };
 }

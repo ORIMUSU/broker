@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Local end-to-end verification: OpenAI Agents SDK-style function tool -> ORIMUSU Broker v0.6.0-rc2 loopback HTTP API.
+// Local end-to-end verification: OpenAI Agents SDK-style function tool -> ORIMUSU Broker v0.8.0-rc1 loopback HTTP API.
 // Deterministic stand-in runner (fixed script of function calls). No @openai/agents package, no LLM, no API key, no network.
 import { rmSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -20,7 +20,7 @@ try {
   lines.push('ORIMUSU Broker: ' + b.version + ' at ' + b.root);
   lines.push('Recipe: 04 OpenAI Agents SDK-style function tool over loopback HTTP ' + b.url);
   const health = await b.client.health();
-  check('HTTP health: loopback surface, version 0.7.0-rc1, HMAC journal on', health.version === '0.7.0-rc1' && health.bind === '127.0.0.1' && health.hmac_journal === true, JSON.stringify(health));
+  check('HTTP health: loopback surface, version 0.8.0-rc1, HMAC journal on', health.version === '0.8.0-rc1' && health.bind === '127.0.0.1' && health.hmac_journal === true, JSON.stringify(health));
   check('startup stdout does not contain the bearer token', !b.startupStdout.includes(JSON.parse(readFileSync(b.tokenFileModeNote, 'utf8')).token));
 
   const refund = brokerFunctionTool({
@@ -50,8 +50,8 @@ try {
   check('ALLOW: practice ledger has exactly 1 refund', ledger().length === 1, 'ledger=' + ledger().length);
   check('CAP EXCEEDED: USD 7500 -> pending_approval, risk HIGH, nothing executed', outs.fc_2.status === 'pending_approval' && outs.fc_2.risk === 'HIGH' && !!outs.fc_2.card_id, JSON.stringify({ status: outs.fc_2.status, risk: outs.fc_2.risk }));
   check('CAP EXCEEDED: ledger unchanged', ledger().length === 1, 'ledger=' + ledger().length);
-  check('DENY: negative amount -> HTTP 403 NON_POSITIVE_REFUND_AMOUNT, do_not_retry', outs.fc_3.status === 'denied' && outs.fc_3.http_status === 403 && outs.fc_3.code === 'NON_POSITIVE_REFUND_AMOUNT' && outs.fc_3.do_not_retry === true, JSON.stringify(outs.fc_3));
-  check('DENY: EUR -> HTTP 403 UNSUPPORTED_CURRENCY, do_not_retry', outs.fc_4.status === 'denied' && outs.fc_4.http_status === 403 && outs.fc_4.code === 'UNSUPPORTED_CURRENCY' && outs.fc_4.do_not_retry === true, JSON.stringify(outs.fc_4));
+  check('DENY: negative amount -> HTTP 403 MCP_ARG_RULE_DENIED (NON_POSITIVE_REFUND_AMOUNT), do_not_retry', outs.fc_3.status === 'denied' && outs.fc_3.http_status === 403 && outs.fc_3.code === 'MCP_ARG_RULE_DENIED' && outs.fc_3.reason === 'NON_POSITIVE_REFUND_AMOUNT' && outs.fc_3.do_not_retry === true, JSON.stringify(outs.fc_3));
+  check('DENY: EUR -> HTTP 403 MCP_ARG_RULE_DENIED (UNSUPPORTED_CURRENCY), do_not_retry', outs.fc_4.status === 'denied' && outs.fc_4.http_status === 403 && outs.fc_4.code === 'MCP_ARG_RULE_DENIED' && outs.fc_4.reason === 'UNSUPPORTED_CURRENCY' && outs.fc_4.do_not_retry === true, JSON.stringify(outs.fc_4));
   check('DENY: unknown key override_policy refused by the Broker', outs.fc_5.status === 'denied' && outs.fc_5.http_status === 403, JSON.stringify({ code: outs.fc_5.code }));
   check('DENY: unregistered function name refused locally', outs.fc_6.code === 'TOOL_NOT_REGISTERED');
   check('DENY: malformed JSON arguments and non-object arguments refused locally', badJson.code === 'TOOL_ARGS_NOT_JSON' && notObj.code === 'TOOL_ARGS_NOT_OBJECT');

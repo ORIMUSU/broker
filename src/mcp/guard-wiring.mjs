@@ -12,7 +12,8 @@
 //   6 the s4 API surface: createGuard, isExternalSend, EXTERNAL_SEND_TOOLS, NON_OVERRIDABLE                                   WIRING_S4_API_MISSING
 //   7 the host module exports createShellGuard(ctx)                                                                         WIRING_HOST_API_MISSING
 // It returns {ok:true, createGuard} where createGuard({config}) is the launcher's Guard factory (step 9, after the stores are open). The host module
-// builds the s4 Guard for this deployment (registry, verifier, actuatorSink with the Broker socket, task, session) from ctx = {s4, options, expose}:
+// builds the s4 Guard for this deployment (registry, verifier, actuatorSink with the Broker socket, task, session) from ctx = {s4, options, expose, evidencePath}:
+//   evidencePath = guard-evidence.jsonl in the block store's directory, where the host may keep the Guard's evidence (the shell holds its lock).
 //   s4.guard = the loaded guard.mjs namespace; s4.load(name) = import of ONE pinned file src/<name>.mjs (nothing outside the pinned tree).
 // The factory keeps the decisions that matter on the s4 side and NOT in the host module: isExternalSend is s4's src/external-send.mjs, and the
 // non-overridable identifier is s4's NON_OVERRIDABLE. The returned Guard must have call / approve / pendingList / withdraw / closeSession and a session
@@ -20,9 +21,10 @@
 // Known limits (not closed here): files are hashed, then imported (a root-owned tree is trusted between the two reads, like the signer files);
 // the host module is trusted like the config (root-owned); a factory that throws after it opened a Broker connection relies on the process exit.
 import {lstatSync,readdirSync,readFileSync} from 'node:fs';
-import {isAbsolute,normalize,join} from 'node:path';
+import {isAbsolute,normalize,join,dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
+import {EVIDENCE_FILE} from '../evidence.mjs';
 export const WIRING_CODES=Object.freeze({BAD:'WIRING_CONFIG_BAD',PATH:'WIRING_PATH_BAD',NOT_ABS:'WIRING_PATH_NOT_ABSOLUTE',UNREADABLE:'WIRING_PATH_UNREADABLE',
   SYMLINK:'WIRING_PATH_SYMLINK',UNTRUSTED:'WIRING_PATH_UNTRUSTED',PIN:'WIRING_S4_PIN_MISMATCH',LOAD:'WIRING_LOAD_FAILED',API:'WIRING_S4_API_MISSING',
   HOST_API:'WIRING_HOST_API_MISSING',INTERNAL:'WIRING_INTERNAL'});
@@ -35,6 +37,13 @@ const NAME_RE=/^[a-z0-9][a-z0-9-]{0,63}$/;
 const MAX_FILES=512,MAX_BYTES=16*1024*1024,MAX_OPTIONS=16384;
 const GUARD_FNS=['call','approve','pendingList','withdraw','closeSession'];
 const fail=(c)=>Object.assign(new Error(c),{code:c});
+/** the Guard evidence file beside the block store; null when the config has no block store or that name is taken */
+export function evidencePathOf(config){
+  const b=config?.block_store?.path;if(typeof b!=='string'||!isAbsolute(b))return null;
+  const p=join(dirname(b),EVIDENCE_FILE);
+  const taken=[b,config.nonce_store?.path,config.lock_path,config.approval_receiver?.journal_path,config.approval_receiver?.socket_path,config.actuator_manifest,config.owner_clear?.allowed_signers,config.owner_clear?.profile,config.owner_clear?.krl];
+  return taken.includes(p)?null:p;
+}
 const isPlainObj=(v)=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype;
 const sha=(b)=>createHash('sha256').update(b).digest('hex');
 const deepFreeze=(o)=>{if(o&&typeof o==='object'&&!Object.isFrozen(o)){Object.freeze(o);for(const v of Object.values(o))deepFreeze(v);}return o;};
@@ -130,14 +139,17 @@ export async function loadGuardWiring(w,{rootUid,requireProdGuard=true}={}){
     const createGuard=async({config,extraTools}={})=>{
       const expose=Object.freeze([...(config&&Array.isArray(config.expose)?config.expose:[])]);
       const isExternalSend=(t)=>{try{if(s4ExtSend(t)===true)return true;return !!(extraTools&&Object.hasOwn(extraTools,t)&&extraTools[t]?.exit==='EXIT-SEND-PARTNER');}catch{return false;}};
-      const h=await createShellGuard(Object.freeze({s4,options:c.host_options,expose,...(extraTools?{extraTools}:{})}));
+      const h=await createShellGuard(Object.freeze({s4,options:c.host_options,expose,evidencePath:evidencePathOf(config),...(extraTools?{extraTools}:{})}));
       const close=()=>{try{h.guard.closeSession(h.sessionId,'mcp-shell-close');}catch{}try{if(typeof h.close==='function')h.close();}catch{}};
       const bad=()=>{try{if(h&&h.guard&&typeof h.guard.closeSession==='function')close();else if(h&&typeof h.close==='function')h.close();}catch{}throw fail('STARTUP_GUARD_FAILED');};
       if(!h||typeof h!=='object'||!h.guard||typeof h.guard!=='object')bad();
       for(const f of GUARD_FNS)if(typeof h.guard[f]!=='function')bad();
       if(typeof h.sessionId!=='string'||h.sessionId.length<1||h.sessionId.length>512)bad();
+      if(h.evidenceStore!==undefined&&!(h.evidenceStore&&['intact','latched','full'].every((k)=>typeof h.evidenceStore[k]==='function')))bad();
       if(requireProdGuard&&(h.guard.mode!=='prod'||h.guard.ownershipMocked!==false))bad();
-      return Object.freeze({guard:h.guard,sessionId:h.sessionId,isExternalSend,nonOverridable:NONOV,close});
+      const charterExpiresAt=h.charter===undefined?undefined:Date.parse(h.charter&&h.charter.expires_at);
+      if(charterExpiresAt!==undefined&&!Number.isFinite(charterExpiresAt))bad();
+      return Object.freeze({guard:h.guard,sessionId:h.sessionId,isExternalSend,nonOverridable:NONOV,close,...(charterExpiresAt!==undefined?{charterExpiresAt}:{}),...(h.evidenceStore!==undefined?{evidenceStore:h.evidenceStore}:{})});
     };
     return {ok:true,createGuard,s4:Object.freeze({pin:c.s4_src_sha256,files:files.length})};
   }catch(e){return {ok:false,code:typeof e?.code==='string'&&CODE_RE.test(e.code)&&e.code.startsWith('WIRING_')?e.code:W.INTERNAL};}

@@ -268,3 +268,55 @@ test('12. [I-C2-1] Promise .catch fail-open handlers are detected', () => {
     assert.ok(r.violations.some((v) => v.code === 'FAIL_OPEN_DETECTED'), added);
   }
 });
+
+test('13. CLI covers the control-plane core: a valid tree passes and removed controls are caught', () => {
+  const base = process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp') ? resolve(process.env.TMPDIR) : join(ROOT, '.tmp-run');
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  const copy = mkdtempSync(join(base, 'gov-core-'));
+  const cli = (...a) => spawnSync(process.execPath, [join(copy, 'tools', 'check-governance-invariants.mjs'), '--json', ...a], { cwd: copy, encoding: 'utf8' });
+  const codes = (r) => JSON.parse(r.stdout).violations.map((v) => v.code + ' ' + (v.file ?? '') + ' ' + v.detail);
+  try {
+    for (const d of ['bin', 'src', 'tools', 'config', 'package.json']) cpSync(join(ROOT, d), join(copy, d), { recursive: true });
+    const ok = cli();
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    const rep = JSON.parse(ok.stdout);
+    assert.equal(rep.scope, 'offline-verification');
+    const pinned = JSON.parse(readFileSync(join(copy, 'config', 'governance-manifest.json'), 'utf8')).core_files;
+    for (const f of ['tools/guard-broker.mjs', 'src/security/kill-switch.mjs', 'src/security/kill-switch-wiring.mjs', 'src/grant.mjs', 'src/delegation.mjs', 'src/mcp/gate-grant.mjs', 'src/http/http-pin.mjs']) {
+      assert.ok(Object.hasOwn(pinned, f), f);
+    }
+    assert.equal(rep.checked_files, Object.keys(pinned).length);
+
+    const broker = join(copy, 'tools', 'guard-broker.mjs');
+    const orig = readFileSync(broker, 'utf8');
+    writeFileSync(broker, orig.replace('killSwitchDir:KSDIRS.primary,', ''));
+    let r = cli();
+    assert.equal(r.status, 1);
+    assert.ok(codes(r).some((c) => c.startsWith('CONTROL_WIRING_REMOVED tools/guard-broker.mjs')), r.stdout);
+    assert.ok(codes(r).some((c) => c.startsWith('GOVERNANCE_HASH_MISMATCH') && c.includes('tools/guard-broker.mjs')), r.stdout);
+    // Rewriting the manifest does not hide a removed control.
+    assert.equal(cli('--write-manifest').status, 0);
+    r = cli();
+    assert.equal(r.status, 1);
+    assert.deepEqual(codes(r).map((c) => c.split(' ')[0]), ['CONTROL_WIRING_REMOVED']);
+    writeFileSync(broker, orig);
+
+    const ks = join(copy, 'src', 'security', 'kill-switch.mjs');
+    const ksOrig = readFileSync(ks, 'utf8');
+    writeFileSync(ks, ksOrig.replaceAll('KILL_SWITCH_STATE_CORRUPT', 'KILL_SWITCH_IGNORED'));
+    assert.equal(cli('--write-manifest').status, 0);
+    r = cli();
+    assert.equal(r.status, 1);
+    assert.ok(codes(r).some((c) => c.startsWith('FAIL_CLOSED_CODE_REMOVED') && c.includes('KILL_SWITCH_STATE_CORRUPT')), r.stdout);
+    writeFileSync(ks, ksOrig);
+
+    const entry = join(copy, 'bin', 'guard-mcp.mjs');
+    writeFileSync(entry, '// detached\n');
+    assert.equal(cli('--write-manifest').status, 0);
+    r = cli();
+    assert.equal(r.status, 1);
+    assert.ok(codes(r).some((c) => c.startsWith('CORE_FILE_UNREACHABLE src/mcp/server.mjs')), r.stdout);
+  } finally {
+    rmSync(copy, { recursive: true, force: true });
+  }
+});

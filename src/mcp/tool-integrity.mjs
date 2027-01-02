@@ -3,9 +3,10 @@
 // at session initialization, detects mid-session tools/list mutations, description poisoning,
 // inputSchema widening, tool swaps, and pre-execution drift right before tools/call.
 // Any detected drift immediately quarantines the tool fail-closed and writes a hash-chained audit record.
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { closeSync, constants as FS, existsSync, fstatSync, fsyncSync, linkSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
+import { atomicWriteFsync, fsyncDirBestEffort, mkdirPrivateTree, withProcessLock } from '../security/process-lock.mjs';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { canon, sha256 } from '../canon.mjs';
 
 const ZERO_HASH = '0'.repeat(64);
@@ -81,49 +82,142 @@ export function diffToolDefinitions(before, after) {
   return { changed_fields: changed, schema_widened: schemaWidened };
 }
 
-function appendSignedChain(journalPath, hmacKeyHex, state, eventRec) {
-  const seq = state.seq + 1;
-  const body = {
-    v: 1,
-    seq,
-    prev_sha256: state.tip,
-    ts: new Date().toISOString(),
-    ...eventRec,
-  };
-  const digest = sha256('IMMUNE-TOOL-INTEGRITY-v1\n' + canon(body));
-  const hmac = hmacKeyHex
-    ? createHmac('sha256', Buffer.from(hmacKeyHex, 'hex')).update(digest, 'utf8').digest('hex')
-    : null;
-  const full = { ...body, sha256: digest, ...(hmac ? { hmac } : {}) };
-  state.seq = seq;
-  state.tip = digest;
-  state.events.push(full);
-  if (journalPath) {
-    mkdirSync(dirname(journalPath), { recursive: true, mode: 0o700 });
-    appendFileSync(journalPath, JSON.stringify(full) + '\n', { encoding: 'utf8', mode: 0o600 });
-    try { chmodSync(journalPath, 0o600); } catch {}
+const journalErr = (code, detail) => Object.assign(new Error(code + ': ' + detail), { code, detail });
+const digestOf = (body) => sha256('IMMUNE-TOOL-INTEGRITY-v1\n' + canon(body));
+const macOf = (key, d) => createHmac('sha256', Buffer.from(key, 'hex')).update(d, 'utf8').digest('hex');
+
+function record(hmacKeyHex, seq, prev, eventRec) {
+  const body = { v: 1, seq, prev_sha256: prev, ts: new Date().toISOString(), ...eventRec };
+  const digest = digestOf(body);
+  return { ...body, sha256: digest, ...(hmacKeyHex ? { hmac: macOf(hmacKeyHex, digest) } : {}) };
+}
+
+function readBytes(path) {
+  let fd;
+  try { fd = openSync(path, FS.O_RDONLY | FS.O_NOFOLLOW); } catch (e) { if (e?.code === 'ENOENT') return Buffer.alloc(0); throw journalErr('TOOL_INTEGRITY_JOURNAL_BAD', 'cannot read ' + path); }
+  try {
+    if (!fstatSync(fd).isFile()) throw journalErr('TOOL_INTEGRITY_JOURNAL_BAD', path + ' is not a regular file');
+    return readFileSync(fd);
+  } finally { closeSync(fd); }
+}
+const readJournal = (path) => readBytes(path).toString('utf8');
+// what this process has verified of each journal: its length, a running SHA-256 of those bytes and the chain tip
+const verified = new Map();
+const cacheKey = (path, key) => path + '\0' + (key ?? '');
+const remember = (path, key, hash, len, seq, tip) => verified.set(cacheKey(path, key), { hash, len, seq, tip });
+const withJournal = (path, fn) => {
+  mkdirPrivateTree(dirname(path));
+  try { return withProcessLock(path + '.lock', fn, { timeoutMs: 10_000, timeoutCode: 'TOOL_INTEGRITY_JOURNAL_BUSY' }); }
+  catch (e) { throw typeof e?.code === 'string' && e.code.startsWith('TOOL_INTEGRITY_') ? e : journalErr('TOOL_INTEGRITY_JOURNAL_BAD', 'cannot write ' + path); }
+};
+function appendLine(path, rec) {
+  const b = Buffer.from(JSON.stringify(rec) + '\n', 'utf8');
+  const fd = openSync(path, FS.O_WRONLY | FS.O_APPEND | FS.O_CREAT | FS.O_NOFOLLOW, 0o600);
+  try { let n = 0; while (n < b.length) n += writeSync(fd, b, n, b.length - n); fsyncSync(fd); } finally { closeSync(fd); }
+  return b;
+}
+
+/** true when every record is intact and the only breaks are restarts at seq 1, as earlier versions wrote one chain per session */
+function isLegacyJournal(raw, hmacKeyHex) {
+  if (!raw.endsWith('\n')) return false;
+  const lines = raw.split('\n').filter((l) => l.length > 0);
+  const parts = [];
+  for (const l of lines) {
+    let r; try { r = JSON.parse(l); } catch { return false; }
+    if (r && r.seq === 1 && r.prev_sha256 === ZERO_HASH) parts.push([]);
+    if (!parts.length) return false;
+    parts[parts.length - 1].push(l);
   }
+  return parts.length > 1 && parts.every((p) => verifyToolIntegrityJournal(p.join('\n') + '\n', hmacKeyHex).ok);
+}
+
+/** under the lock: the verified tip of the journal. A journal left by an earlier version is kept unchanged beside it. */
+function openTip(path, hmacKeyHex, onLegacy) {
+  verified.delete(cacheKey(path, hmacKeyHex));
+  const bytes = readBytes(path), raw = bytes.toString('utf8');
+  const v = verifyToolIntegrityJournal(raw, hmacKeyHex);
+  if (v.ok && (raw === '' || raw.endsWith('\n'))) {
+    remember(path, hmacKeyHex, createHash('sha256').update(bytes), bytes.length, v.count, v.tip);
+    return { seq: v.count, tip: v.tip };
+  }
+  if (isLegacyJournal(raw, hmacKeyHex)) {
+    const sum = sha256(raw);
+    const kept = path + '.legacy-' + sum.slice(0, 16);
+    if (!existsSync(kept)) linkSync(path, kept);
+    else if (readJournal(kept) !== raw) throw journalErr('TOOL_INTEGRITY_JOURNAL_BAD', kept + ' already exists with other content');
+    const first = record(hmacKeyHex, 1, ZERO_HASH, { event: 'legacy_journal_kept', legacy_file: basename(kept), legacy_sha256: sum, legacy_bytes: Buffer.byteLength(raw) });
+    atomicWriteFsync(path, JSON.stringify(first) + '\n');
+    fsyncDirBestEffort(dirname(path));
+    onLegacy?.({ file: kept, sha256: sum });
+    return { seq: 1, tip: first.sha256 };
+  }
+  throw journalErr('TOOL_INTEGRITY_JOURNAL_BAD', path + ' does not verify (' + (v.ok ? 'incomplete last line' : v.reason) + '). Inspect it, then move it aside to start a new journal');
+}
+
+/** under the lock: when the bytes verified before are unchanged, only the records added since are verified */
+function nextTip(path, hmacKeyHex, onLegacy) {
+  const c = verified.get(cacheKey(path, hmacKeyHex));
+  if (!c || c.len === 0) return openTip(path, hmacKeyHex, onLegacy);
+  const bytes = readBytes(path);
+  if (bytes.length < c.len) return openTip(path, hmacKeyHex, onLegacy);
+  const hash = createHash('sha256').update(bytes.subarray(0, c.len));
+  if (!hash.copy().digest().equals(c.hash.copy().digest())) return openTip(path, hmacKeyHex, onLegacy);
+  if (bytes.length === c.len) return { seq: c.seq, tip: c.tip };
+  const added = bytes.subarray(c.len);
+  if (added[added.length - 1] !== 0x0a) return openTip(path, hmacKeyHex, onLegacy);
+  const v = verifyFrom(added.toString('utf8'), hmacKeyHex, c.seq, c.tip);
+  if (!v.ok) return openTip(path, hmacKeyHex, onLegacy);
+  remember(path, hmacKeyHex, hash.update(added), bytes.length, v.count, v.tip);
+  return { seq: v.count, tip: v.tip };
+}
+
+/** checks a whole tool-integrity journal before use; returns the kept legacy file when one was set aside */
+export function checkToolIntegrityJournal(path) {
+  let legacy = null;
+  withJournal(path, () => openTip(path, null, (x) => { legacy = x; }));
+  return legacy;
+}
+
+function appendSignedChain(journalPath, hmacKeyHex, state, eventRec) {
+  const full = journalPath
+    ? withJournal(journalPath, () => {
+      const t = nextTip(journalPath, hmacKeyHex, state.onLegacy);
+      const r = record(hmacKeyHex, t.seq + 1, t.tip, eventRec);
+      const k = cacheKey(journalPath, hmacKeyHex), c = verified.get(k);
+      verified.delete(k);
+      const b = appendLine(journalPath, r);
+      if (c) remember(journalPath, hmacKeyHex, c.hash.update(b), c.len + b.length, r.seq, r.sha256);
+      if (t.seq === 0) fsyncDirBestEffort(dirname(journalPath));
+      return r;
+    })
+    : record(hmacKeyHex, state.seq + 1, state.tip, eventRec);
+  state.seq = full.seq;
+  state.tip = full.sha256;
+  state.events.push(full);
   return full;
 }
 
 export function verifyToolIntegrityJournal(raw, hmacKeyHex = null) {
+  return verifyFrom(raw, hmacKeyHex, 0, ZERO_HASH);
+}
+
+function verifyFrom(raw, hmacKeyHex, seq, prev) {
   const lines = raw.split('\n').filter((l) => l.length > 0);
-  let prev = ZERO_HASH;
-  let seq = 0;
   for (let i = 0; i < lines.length; i++) {
     let rec;
-    try { rec = JSON.parse(lines[i]); } catch { return { ok: false, reason: `malformed JSON at line ${i + 1}` }; }
+    try { rec = JSON.parse(lines[i]); } catch { return { ok: false, reason: 'malformed JSON at line ' + (i + 1) }; }
+    if (!rec || typeof rec !== 'object') return { ok: false, reason: 'malformed record at line ' + (i + 1) };
     seq += 1;
     if (rec.seq !== seq || rec.prev_sha256 !== prev) {
-      return { ok: false, reason: `hash chain broken at seq ${seq}` };
+      return { ok: false, reason: 'hash chain broken at seq ' + seq };
     }
     const { sha256: gotHash, hmac: gotHmac, ...body } = rec;
-    const expHash = sha256('IMMUNE-TOOL-INTEGRITY-v1\n' + canon(body));
-    if (gotHash !== expHash) return { ok: false, reason: `digest mismatch at seq ${seq}` };
+    const expHash = digestOf(body);
+    if (gotHash !== expHash) return { ok: false, reason: 'digest mismatch at seq ' + seq };
     if (hmacKeyHex) {
-      const expHmac = createHmac('sha256', Buffer.from(hmacKeyHex, 'hex')).update(gotHash, 'utf8').digest('hex');
+      const expHmac = macOf(hmacKeyHex, gotHash);
       if (typeof gotHmac !== 'string' || gotHmac.length !== expHmac.length || !timingSafeEqual(Buffer.from(gotHmac), Buffer.from(expHmac))) {
-        return { ok: false, reason: `HMAC mismatch at seq ${seq}` };
+        return { ok: false, reason: 'HMAC mismatch at seq ' + seq };
       }
     }
     prev = gotHash;
@@ -136,16 +230,25 @@ export function verifyToolIntegrityJournal(raw, hmacKeyHex = null) {
  * validates mid-session tools/list refreshes, and validates immediately before tools/call.
  */
 export class ToolIntegrityGuard {
-  constructor({ server = 'default', journalPath = null, hmacKeyHex = null, rejectPoisonedAtInit = true } = {}) {
+  constructor({ server = 'default', journalPath = null, hmacKeyHex = null, rejectPoisonedAtInit = true, onLegacy = null } = {}) {
     this.server = server;
     this.journalPath = journalPath;
     this.hmacKeyHex = hmacKeyHex;
     this.rejectPoisonedAtInit = rejectPoisonedAtInit;
     this.pinned = new Map();       // name -> { def, hash }
     this.quarantined = new Map();  // name -> { code, reason, expected_hash, observed_hash, diff }
+    this._recorded = new Map();    // name -> the last finding written to the journal in this session
     this.snapshotHash = null;
     this.initialized = false;
-    this._chain = { seq: 0, tip: ZERO_HASH, events: [] };
+    this._chain = { seq: 0, tip: ZERO_HASH, events: [], onLegacy };
+  }
+
+  /** writes a finding unless it is the same as the last one written for this tool in this session */
+  _recordFinding(event, v) {
+    const key = canon(v);
+    if (this._recorded.get(v.tool) === key) return;
+    appendSignedChain(this.journalPath, this.hmacKeyHex, this._chain, { event, server: this.server, ...v });
+    this._recorded.set(v.tool, key);
   }
 
   pinInitialTools(tools) {
@@ -157,6 +260,7 @@ export class ToolIntegrityGuard {
     const hashes = {};
     const poisoned = [];
     this.pinned.clear();
+    this._recorded.clear();
     for (const t of tools) {
       const def = canonicalToolDefinition(t);
       if (!def) continue;
@@ -226,9 +330,7 @@ export class ToolIntegrityGuard {
         };
         this.quarantined.set(def.name, v);
         violations.push(v);
-        appendSignedChain(this.journalPath, this.hmacKeyHex, this._chain, {
-          event: 'tool_drift_detected', server: this.server, ...v,
-        });
+        this._recordFinding('tool_drift_detected', v);
         continue;
       }
 
@@ -247,9 +349,7 @@ export class ToolIntegrityGuard {
         };
         this.quarantined.set(def.name, v);
         violations.push(v);
-        appendSignedChain(this.journalPath, this.hmacKeyHex, this._chain, {
-          event: 'tool_drift_detected', server: this.server, ...v,
-        });
+        this._recordFinding('tool_drift_detected', v);
       }
     }
 
@@ -266,9 +366,7 @@ export class ToolIntegrityGuard {
         };
         this.quarantined.set(name, v);
         violations.push(v);
-        appendSignedChain(this.journalPath, this.hmacKeyHex, this._chain, {
-          event: 'tool_drift_detected', server: this.server, ...v,
-        });
+        this._recordFinding('tool_drift_detected', v);
       }
     }
 
@@ -295,9 +393,7 @@ export class ToolIntegrityGuard {
         diff: { changed_fields: ['unpinned'], schema_widened: false, signals: [] },
       };
       this.quarantined.set(toolName, v);
-      appendSignedChain(this.journalPath, this.hmacKeyHex, this._chain, {
-        event: 'pre_call_drift_blocked', server: this.server, ...v,
-      });
+      this._recordFinding('pre_call_drift_blocked', v);
       return { ok: false, ...v };
     }
     const observedHash = canonicalToolHash(liveTool);
@@ -314,9 +410,7 @@ export class ToolIntegrityGuard {
         diff,
       };
       this.quarantined.set(toolName, v);
-      appendSignedChain(this.journalPath, this.hmacKeyHex, this._chain, {
-        event: 'pre_call_drift_blocked', server: this.server, ...v,
-      });
+      this._recordFinding('pre_call_drift_blocked', v);
       return { ok: false, ...v };
     }
     return { ok: true, tool: toolName, hash: pinned.hash };

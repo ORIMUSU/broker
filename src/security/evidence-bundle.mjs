@@ -1,24 +1,47 @@
-// ORIMUSU Broker v0.9 Wave 4: Self-Contained Offline Audit Evidence Bundle
-// Exports public keyring (ZERO private keys / ZERO symmetric secrets), rotation log,
-// witness chain, secret-redacted receipts, policy metadata, and SHA-256 (+ optional Ed25519)
-// bundle manifest. Verifies completely offline without touching production state.
-// Zero external dependencies (Node.js built-ins only).
-import { createHash, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import { atomicWriteFsync } from './process-lock.mjs';
-import {
-  defaultRotationLogPath,
-  extractPublicWitnessKeyring,
-  verifySignedWitnessChainOffline,
-  verifySignedWitnessKeyringChain,
-} from './witness-anchor.mjs';
+// Redacted, owner-signed evidence bundle of a workspace's journals. Every journal is chain-checked before it is exported.
+// The bundle holds a redacted copy of each row, so a reader checks the owner's signature and file hashes, not the journals' own chains.
+import { randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeSync, constants as FS } from 'node:fs';
+import { basename, dirname, join, relative, resolve, isAbsolute, sep } from 'node:path';
+import { canon, sha256 } from '../canon.mjs';
+import { checkJournalChain, checkJournalAnchor } from '../actuate-record-verify.mjs';
+import { canonLine } from '../actuator-journal.mjs';
+import { DLP_JOURNAL } from '../actuate.mjs';
+import { WEBHOOK_JOURNAL_FILE } from '../webhook-broker.mjs';
+import { chainCheck, sshSign, sshVerify } from '../mcp/gate-core.mjs';
+import { verifyGateHmacJournal } from '../mcp/gate-hmac-journal.mjs';
+import { gateDlpWitness, loadGateConfig, gateIfcSettings } from '../mcp/generic-gate.mjs';
+import { readLedger } from '../mcp/memory-ops.mjs';
+import { loadConfigForStartup } from '../mcp/config.mjs';
+import { evidencePathOf } from '../mcp/guard-wiring.mjs';
+import { checkBlockStoreBytes } from '../mcp/block-store-core.mjs';
+import { checkNonceStoreBytes } from '../mcp/nonce-store-core.mjs';
+import { checkReceiverJournal } from '../mcp/approval-receiver.mjs';
+import { EVIDENCE_FILE_MAX, verifyEvidenceFile } from '../evidence.mjs';
+import { inspectOutboundDlp, luhnValid, verifyDlpAuditIntegrity } from './dlp.mjs';
+import { parseBrokerSafety } from './broker-safety-config.mjs';
+import { killSwitchPaths, verifyKillSwitchIntegrity } from './kill-switch.mjs';
+import { killSwitchStore, sharedKillSwitch } from './kill-switch-wiring.mjs';
+import { pubLine, signingKey, withCheckedJournals } from './workspace-backup.mjs';
 
-export const EVIDENCE_BUNDLE_SCHEMA = 'orimusu-evidence-bundle-v1';
-export const EVIDENCE_BUNDLE_DOMAIN = 'orimusu-broker-evidence-bundle-v1';
+export const EVIDENCE_FORMAT = 'orimusu-broker-evidence-bundle-v2';
+export const EVIDENCE_NS = 'orimusu-broker-evidence-bundle-v2';
+const PRINCIPAL = 'evidence@orimusu';
+const MANIFEST = 'evidence-manifest.json';
+const MAX = 512 * 1024 * 1024;
+const ZERO = '0'.repeat(64);
+const REDACTED = '[REDACTED]';
+const fail = (code, detail) => Object.assign(Error(code + (detail ? ': ' + detail : '')), { code, detail });
+const obj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+const present = (p) => { try { lstatSync(p); return true; } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false; throw e; } };
+
+const JOURNALS = Object.freeze(['broker', 'webhook', 'broker_dlp', 'broker_kill_switch', 'kill_switch', 'kill_switch_default',
+  'gate', 'gate_policy', 'gate_memory', 'gate_dlp', 'gate_monitor', 'shell_blocks', 'shell_clear_nonces', 'shell_approvals', 'shell_guard']);
+const fileOf = (name) => name + '.jsonl';
+const CHAIN = new Set(['mac', 'prev', 'hash', 'hmac', 'h', 'chain', 'segment_link']);
 
 const SENSITIVE_KEY_RE =
-  /(^|[_-])(authorization|auth[_-]?header|password|passwd|secret|token|api[_-]?key|apikey|private[_-]?key|private[_-]?key[_-]?pem|access[_-]?key|client[_-]?secret|key[_-]?hex|cookie|credential|credentials|session[_-]?id|webhook[_-]?secret)($|[_-])/i;
+  /(^|[_-])(nonce|nonces|signature|signatures|sig|statement|proof|credentials?|authorization|auth[_-]?header|password|passwd|secret|token|api[_-]?key|apikey|private[_-]?key|private[_-]?key[_-]?pem|access[_-]?key|client[_-]?secret|key[_-]?hex|cookie|credential|credentials|session[_-]?id|webhook[_-]?secret)($|[_-])/i;
 
 function isSensitiveKey(key) {
   if (typeof key !== 'string' || !key) return false;
@@ -44,795 +67,318 @@ const SECRET_VALUE_PATTERNS = Object.freeze([
   },
 ]);
 
-const LEAK_SCAN_JSON_KEY_PATTERNS = Object.freeze([
-  { name: 'json_private_key_pem', re: /"private_key_pem"\s*:\s*"(?!\[REDACTED\])[^"]{8,}"/g },
-  { name: 'json_key_hex', re: /"key_hex"\s*:\s*"[0-9a-fA-F]{32,}"/g },
-]);
+const KEEP_KEYS = new Set(['proof_k', 'statement_k', 'sig_k', 'secret_scan', 'check_secrets', 'dlp_finding_count', 'injection_signals']);
+function redactKey(k) {
+  if (KEEP_KEYS.has(k)) return false;
+  const n = k.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+  return isSensitiveKey(k) || /(^|[_-])(token|secret|password|passwd|credential|apikey|api_key|private_key|cookie|bearer|passphrase|otp)s?$/.test(n) || n === 'key_material' || n === 'idempotency_key';
+}
+export function redactSecretString(s) {
+  let out = s;
+  for (const { re } of SECRET_VALUE_PATTERNS) out = out.replace(new RegExp(re.source, re.flags), REDACTED);
+  return out.replace(/-----BEGIN SSH SIGNATURE-----[\s\S]*?(?:-----END SSH SIGNATURE-----|$)/g, REDACTED);
+}
+const DLP = { mode: 'sanitize', check_secrets: true, check_pii: true };
+/** known nonce values, to mask where another field repeats one */
+function masker(values) {
+  const words = new Set(values), other = [...values].filter((v) => !/^[0-9a-f]+$/.test(v));
+  return (s) => {
+    let out = s.replace(/[0-9a-f]{12,}/g, (w) => words.has(w) ? REDACTED : w);
+    if (words.has(out)) out = REDACTED;
+    for (const w of other) if (out.includes(w)) out = out.split(w).join(REDACTED);
+    return out;
+  };
+}
+function cleanString(s, mask) { return mask(redactSecretString(s)); }
+function noncesOf(v, into, depth = 0) {
+  if (!v || typeof v !== 'object' || depth > 64) return;
+  if (Array.isArray(v)) { for (const x of v) noncesOf(x, into, depth + 1); return; }
+  for (const [k, x] of Object.entries(v)) {
+    if (/nonce/i.test(k) && !/_(h|k|sha256|hash)$/.test(k) && typeof x === 'string' && x.length >= 12) into.add(x);
+    else noncesOf(x, into, depth + 1);
+  }
+}
+// M-S3R5-01: only digest fields can be exempt from PII redaction, and only when the value has the exact digest form.
+// ID and time fields get normal PII redaction, so a card number in any field is redacted.
+const DIGEST_FIELD = /^(?:sha(1|256|384|512)?|md5|digest|hash|fingerprint|[a-z0-9_]+_(sha(?:1|256|384|512)?|md5|digest|hash|fingerprint))$/;
+const DIGEST_HEX_LENGTH = { sha1: 40, sha256: 64, sha384: 96, sha512: 128, md5: 32 };
+const ANY_DIGEST_LENGTHS = new Set([32, 40, 64, 96, 128]);
+/** a digest field whose whole value is a digest of the expected length; secrets are still redacted */
+function structuralEvidenceValue(key, value) {
+  const k = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/-/g, '_').toLowerCase();
+  const m = DIGEST_FIELD.exec(k);
+  if (!m) return false;
+  const v = /^(?:(sha1|sha256|sha384|sha512|md5|hmac-sha256):)?([0-9a-fA-F]+)$/.exec(value);
+  if (!v) return false;
+  let named = '';
+  if (m[1]) named = 'sha' + m[1];
+  else if (m[2]) named = m[2];
+  else if (k === 'md5' || k.endsWith('_md5')) named = 'md5';
+  const prefix = v[1] === 'hmac-sha256' ? 'sha256' : v[1];
+  if (prefix && named && prefix !== named) return false;
+  const hex = v[2].length;
+  if (named) return hex === DIGEST_HEX_LENGTH[named];
+  if (prefix) return hex === DIGEST_HEX_LENGTH[prefix];
+  return ANY_DIGEST_LENGTHS.has(hex);
+}
+/** one row as the bundle keeps it */
+export function redactRow(row, mask = (s) => s, stats = { redacted: 0 }) {
+  const walk = (v, depth, free) => {
+    if (depth > 64) return '[TRUNCATED]';
+    if (typeof v === 'string') { const o = cleanString(v, mask); if (o !== v) stats.redacted++; return o; }
+    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1, free));
+    if (!obj(v)) return v;
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      const nk = cleanString(k, mask);
+      if (nk === '__proto__') continue;
+      const inArgs = free || k === 'args_summary' || k === 'args';
+      if (x !== null && (redactKey(k) || (free && ARG_KEY.test(k)))) { out[nk] = REDACTED; stats.redacted++; }
+      else out[nk] = walk(x, depth + 1, inArgs);
+    }
+    return out;
+  };
+  const top = Object.fromEntries(Object.entries(row).filter(([k]) => !CHAIN.has(k)));
+  const r = walk(top, 0, false);
+  const d = inspectOutboundDlp(r, DLP, {}, { preservePii: structuralEvidenceValue });
+  if (!d.findings.length) return r;
+  if (d.sanitized === null || d.sanitized === undefined || d.findings.some((f) => f.category === 'dlp_node_limit_exceeded' || f.category === 'dlp_scan_error')) throw fail('EVIDENCE_REDACTION_FAILED', 'a journal row could not be scanned');
+  stats.redacted += d.findings.length;
+  return d.sanitized;
+}
+const ARG_KEY = /(?:token|secret|password|passwd|api[_-]?key|auth|bearer|private[_-]?key|webhook|credential|cookie|session|nonce|pin)$/i;
 
-function canonicalJson(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
-  const keys = Object.keys(value).sort();
-  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
+function leaked(v, depth = 0) {
+  if (depth > 70) return true;
+  if (typeof v === 'string') return redactSecretString(v) !== v;
+  if (Array.isArray(v)) return v.some((x) => leaked(x, depth + 1));
+  if (!obj(v)) return false;
+  return Object.entries(v).some(([k, x]) => redactSecretString(k) !== k || (redactKey(k) ? x !== null && x !== REDACTED : leaked(x, depth + 1)));
 }
 
-function sha256Hex(input) {
-  return createHash('sha256').update(input).digest('hex');
+// Same rule as the DLP credit_card detector: 13 to 19 digits, optionally separated by spaces or hyphens, with a card prefix and a valid Luhn checksum.
+const CARD_RE = /(?<![0-9A-Za-z])(?:\d[ -]?){13,19}(?![0-9A-Za-z])/g;
+function cardInText(text) {
+  for (const m of String(text).matchAll(CARD_RE)) {
+    const trimmed = m[0].trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) continue;
+    const digits = trimmed.replace(/[^0-9]/g, '');
+    if (digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) return true;
+  }
+  return false;
+}
+/** a card number left anywhere in an exported value, including JSON numbers, which redaction does not scan */
+function cardLeft(v, depth = 0) {
+  if (depth > 70) return true;
+  if (typeof v === 'string') return cardInText(v);
+  if (typeof v === 'number') return Number.isFinite(v) && cardInText(String(v));
+  if (typeof v === 'bigint') return cardInText(String(v));
+  if (Buffer.isBuffer(v) || v instanceof Uint8Array) return cardInText(Buffer.from(v).toString('utf8'));
+  if (Array.isArray(v)) return v.some((x) => cardLeft(x, depth + 1));
+  if (!obj(v)) return false;
+  return Object.entries(v).some(([k, x]) => cardInText(k) || cardLeft(x, depth + 1));
 }
 
-function makeBundleError(code, message, detail = {}) {
-  const err = new Error(message);
-  err.code = code;
-  err.detail = detail;
-  return err;
+function bytesOf(p, max = MAX) {
+  const s = lstatSync(p);
+  if (!s.isFile()) throw fail('EVIDENCE_UNSAFE_PATH', p + ' is not a regular file');
+  const fd = openSync(p, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.ino !== s.ino || st.dev !== s.dev || st.size > max) throw fail('EVIDENCE_UNSAFE_PATH', p);
+    const b = Buffer.alloc(st.size); let n = 0;
+    while (n < st.size) { const k = readSync(fd, b, n, st.size - n, n); if (!k) break; n += k; }
+    if (n !== st.size) throw fail('EVIDENCE_JOURNAL_BAD', p + ' changed while it was read');
+    return b;
+  } finally { closeSync(fd); }
+}
+function jsonl(b, p) { try { return b.toString('utf8').split('\n').filter(Boolean).map((l) => { const o = JSON.parse(l); if (!obj(o)) throw 0; return o; }); } catch { throw fail('EVIDENCE_JOURNAL_BAD', p); } }
+/** every component of p below ws (the whole path for a journal kept elsewhere) is free of symlinks */
+function noLinks(ws, p) {
+  const inside = p.startsWith(ws + sep);
+  let cur = inside ? ws : sep;
+  for (const part of (inside ? relative(ws, p) : p.slice(1)).split(sep)) { cur = join(cur, part); if (lstatSync(cur).isSymbolicLink()) throw fail('EVIDENCE_UNSAFE_PATH', cur + ' is a symlink'); }
+}
+const labelOf = (ws, p) => p.startsWith(ws + sep) ? relative(ws, p).split(sep).join('/') : 'outside workspace: ' + basename(p);
+const configBad = (e) => { throw fail('EVIDENCE_CONFIG_BAD', (e?.code ?? 'config') + (e?.detail ? ': ' + e.detail : '')); };
+
+function shellConfig(ws, only) {
+  const live = join(ws, 'mcp', 'guard-mcp.json');
+  // a restore renames the shell config; its journals stay where that config put them
+  const mc = present(live) ? live : live + '.retired';
+  if (!present(mc)) return null;
+  noLinks(ws, mc);
+  const r = loadConfigForStartup(mc);
+  if (r.ok) return r.config;
+  if (only && !only.some((n) => n.startsWith('shell_'))) return null;
+  throw fail('EVIDENCE_CONFIG_BAD', mc + ' does not load (' + r.code + '); use --only to export the other journals');
 }
 
-/**
- * Redact known secret patterns inside a string.
- */
-export function redactSecretString(str) {
-  if (typeof str !== 'string') return str;
-  let out = str;
-  for (const { re } of SECRET_VALUE_PATTERNS) {
-    const fresh = new RegExp(re.source, re.flags);
-    out = out.replace(fresh, '[REDACTED]');
+function collect({ ws, bs, gs }, only) {
+  const out = [];
+  const take = (name, p, rows, head) => { if (rows.length) out.push({ name, rel: labelOf(ws, p), rows, head }); };
+  const bad = (p, why) => fail('EVIDENCE_JOURNAL_BAD', p + (why ? ' ' + why : ''));
+  const bytes = (p, max) => { if (!present(p)) return null; noLinks(ws, p); return bytesOf(p, max); };
+  const chained = (name, p, check = chainCheck) => {
+    const b = bytes(p); if (!b) return null;
+    const c = check(b.toString('utf8'));
+    if (!c.ok) throw bad(p, 'at seq ' + c.bad_seq);
+    const rows = c.rows;
+    const head = { seq: rows.length, chain: rows.at(-1)?.hash ?? ZERO };
+    take(name, p, rows, head);
+    return head;
+  };
+  const dlp = (name, p, witnessPath) => {
+    const head = chained(name, p);
+    if (!witnessPath) return;
+    const c = verifyDlpAuditIntegrity(p, { witnessPath });
+    if (!c.ok) throw bad(p, c.code);
+    if (head && c.tip_hash !== head.chain) throw bad(p, 'changed while it was read');
+  };
+  if (bs) {
+    const d = dirname(bs.jf);
+    const b = bytes(bs.jf);
+    if (b) {
+      const ch = checkJournalChain(b.toString('utf8'), bs.hmac);
+      if (!ch.ok && ch.code !== 'JOURNAL_EMPTY') throw bad(bs.jf, ch.code);
+      if (ch.ok) {
+        const an = checkJournalAnchor(ch, bytesOf(bs.af, 4096).toString('utf8'), bs.hmac);
+        if (!an.ok) throw bad(bs.jf, an.code);
+        take('broker', bs.jf, ch.rows, { seq: ch.macs.length, chain: ch.macs.at(-1) });
+      }
+    }
+    const wp = join(d, WEBHOOK_JOURNAL_FILE), w = bytes(wp);
+    if (w) {
+      const rows = jsonl(w, wp); let prev = ZERO, seq = 0;
+      for (const { mac, ...rest } of rows) { if (rest.prev !== prev || rest.seq !== ++seq || bs.hmac(prev + '\u0000' + canonLine(rest), 'wjournal') !== mac) throw bad(wp); prev = mac; }
+      take('webhook', wp, rows, { seq, chain: prev });
+    }
+    let safety; try { safety = parseBrokerSafety(bs.cfg); } catch (e) { configBad(e); }
+    dlp('broker_dlp', join(d, DLP_JOURNAL), safety.dlp?.witness_path ?? null);
+  }
+
+  const ks = sharedKillSwitch(ws);
+  const own = join(ws, 'broker', 'kill-switch');
+  for (const dir of [ks.primary, ...ks.others]) {
+    const s = killSwitchStore(ks, dir);
+    const v = verifyKillSwitchIntegrity(s.dir, { witnessPath: s.witnessPath, requireInitialized: s.required });
+    const p = killSwitchPaths(s.dir).journal;
+    if (!v.ok) throw bad(p, v.code);
+    if (!v.initialized) continue;
+    const name = s.dir === own ? 'broker_kill_switch' : s.dir === ks.primary || ks.primary === own ? 'kill_switch' : 'kill_switch_default';
+    take(name, p, v.records.map(({ sha256: _, prev_sha256: __, ...r }) => r), { seq: v.journalSeq, chain: v.journalTip });
+  }
+
+  if (gs) {
+    const P = gs.P;
+    if (gs.head) {
+      noLinks(ws, P.g);
+      const v = verifyGateHmacJournal(P.hmacJournal, gs.keyPath, { pinned: gs.head });
+      if (!v.ok) throw bad(P.hmacJournal, 'at seq ' + v.bad_seq);
+      take('gate', P.hmacJournal, v.rows, { seq: v.head.seq, chain: v.head.mac });
+    }
+    chained('gate_policy', P.policyJournal);
+    chained('gate_memory', P.memoryLedger, readLedger);
+    if (present(P.config) || present(P.dlpAudit)) {
+      let cfg, settings; try { cfg = loadGateConfig(ws); settings = gateIfcSettings(ws, cfg).settings; } catch (e) { configBad(e); }
+      dlp('gate_dlp', P.dlpAudit, gateDlpWitness(settings));
+    }
+    chained('gate_monitor', P.runtimeMonitor);
+  }
+
+  const sc = shellConfig(ws, only);
+  if (sc) {
+    for (const [name, p, check] of [['shell_blocks', sc.block_store.path, checkBlockStoreBytes], ['shell_clear_nonces', sc.nonce_store.path, checkNonceStoreBytes]]) {
+      const b = bytes(p); if (!b) continue;
+      const c = check(b);
+      if (!c.ok) throw bad(p, c.code);
+      const rows = jsonl(b, p);
+      take(name, p, rows, { seq: rows.length, chain: c.last_h });
+    }
+    const ap = sc.approval_receiver?.journal_path, ab = ap ? bytes(ap) : null;
+    if (ab) {
+      const c = checkReceiverJournal(ab.toString('utf8'));
+      if (!c.ok) throw bad(ap);
+      take('shell_approvals', ap, c.rows, { seq: c.rows.length, chain: c.rows.at(-1)?.chain ?? ZERO });
+    }
+    const ep = evidencePathOf(sc), eb = ep ? bytes(ep, EVIDENCE_FILE_MAX) : null;
+    if (eb) {
+      let c; try { c = verifyEvidenceFile(eb); } catch (e) { throw bad(ep, e.code); }
+      const rows = jsonl(eb, ep).map((l) => { const { hash, prev, seq, ...r } = l.row; return { at: l.at, guard_row: seq, ...r }; });
+      take('shell_guard', ep, rows, { seq: c.seq, chain: c.head ?? ZERO });
+    }
   }
   return out;
 }
 
-/**
- * Recursively redact sensitive keys and secret string patterns from any JSON-compatible value.
- */
-export function redactSecretsDeep(value, seen = new WeakSet()) {
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return redactSecretString(value);
-  if (typeof value !== 'object') return value;
-  if (seen.has(value)) return '[CIRCULAR]';
-  seen.add(value);
-
-  if (Array.isArray(value)) {
-    return value.map((item) => redactSecretsDeep(item, seen));
-  }
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (isSensitiveKey(k)) {
-      out[k] = '[REDACTED]';
-    } else {
-      out[k] = redactSecretsDeep(v, seen);
-    }
-  }
-  return out;
+function writeNew(p, b) {
+  const fd = openSync(p, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, 0o600);
+  try { let n = 0; while (n < b.length) n += writeSync(fd, b, n, b.length - n); fsyncSync(fd); } finally { closeSync(fd); }
+  chmodSync(p, 0o600);
 }
+function mkdirPrivate(p) { mkdirSync(p, { mode: 0o700 }); chmodSync(p, 0o700); }
+function syncDir(d) { const fd = openSync(d, FS.O_RDONLY | FS.O_DIRECTORY); try { fsyncSync(fd); } finally { closeSync(fd); } }
+const tag = () => randomBytes(6).toString('hex');
 
-/**
- * Scan serialized text for any unredacted secret or private key material.
- * Returns { ok: boolean, findings: [{ pattern, sample_offset }] }.
- */
-function scanParsedJsonForSensitiveKeys(value, findings, seen = new WeakSet(), pathPrefix = '') {
-  if (findings.length >= 20) return;
-  if (value === null || value === undefined || typeof value !== 'object') return;
-  if (seen.has(value)) return;
-  seen.add(value);
-
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      scanParsedJsonForSensitiveKeys(value[i], findings, seen, pathPrefix ? `${pathPrefix}[${i}]` : `[${i}]`);
-      if (findings.length >= 20) return;
-    }
-    return;
-  }
-
-  for (const [k, v] of Object.entries(value)) {
-    const keyPath = pathPrefix ? `${pathPrefix}.${k}` : k;
-    if (isSensitiveKey(k)) {
-      if (typeof v === 'string') {
-        const trimmed = v.trim();
-        if (trimmed.length > 0 && trimmed !== '[REDACTED]') {
-          findings.push({ pattern: 'json_sensitive_key', key: k, path: keyPath });
-          if (findings.length >= 20) return;
-        }
-      } else if (typeof v === 'number' || typeof v === 'boolean') {
-        findings.push({ pattern: 'json_sensitive_key', key: k, path: keyPath });
-        if (findings.length >= 20) return;
-      } else if (v !== null && typeof v === 'object') {
-        const hasEntries = Array.isArray(v) ? v.length > 0 : Object.keys(v).length > 0;
-        if (hasEntries) {
-          findings.push({ pattern: 'json_sensitive_key', key: k, path: keyPath });
-          if (findings.length >= 20) return;
-        }
-      }
-    } else if (v !== null && typeof v === 'object') {
-      scanParsedJsonForSensitiveKeys(v, findings, seen, keyPath);
-      if (findings.length >= 20) return;
-    }
-  }
-}
-
-export function scanForSecretLeaks(text) {
-  if (typeof text !== 'string') return { ok: true, findings: [] };
-  const findings = [];
-  for (const { name, re } of [...SECRET_VALUE_PATTERNS, ...LEAK_SCAN_JSON_KEY_PATTERNS]) {
-    const fresh = new RegExp(re.source, re.flags);
-    let m;
-    while ((m = fresh.exec(text)) !== null) {
-      findings.push({ pattern: name, offset: m.index });
-      if (findings.length >= 20) break;
-    }
-    if (findings.length >= 20) break;
-  }
-
-  // [L-V09-W4-R2-1] Recursive JSON / JSONL key inspection using isSensitiveKey (catches camelCase raw injections)
-  if (findings.length < 20) {
-    const trimmed = text.trim();
-    let parsedWhole = false;
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      try {
-        const obj = JSON.parse(trimmed);
-        parsedWhole = true;
-        scanParsedJsonForSensitiveKeys(obj, findings);
-      } catch {
-        // Fall through to JSONL line-by-line parsing
-      }
-    }
-    if (!parsedWhole && trimmed.includes('\n')) {
-      const lines = trimmed.split('\n');
-      for (const line of lines) {
-        if (findings.length >= 20) break;
-        const t = line.trim();
-        if (!t || (!t.startsWith('{') && !t.startsWith('['))) continue;
-        try {
-          const obj = JSON.parse(t);
-          scanParsedJsonForSensitiveKeys(obj, findings);
-        } catch {
-          // Non-JSON line
-        }
-      }
-    }
-  }
-
-  return { ok: findings.length === 0, findings };
-}
-
-function lstatOrNull(p) {
-  try {
-    return lstatSync(p);
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return null;
-    throw err;
-  }
-}
-
-function validateManifestRelPath(relPath) {
-  if (typeof relPath !== 'string' || relPath.length === 0) return false;
-  if (relPath === '.' || relPath === '..') return false;
-  if (isAbsolute(relPath)) return false;
-  if (relPath.includes('..') || relPath.includes('/') || relPath.includes('\\')) return false;
-  if (/[\x00-\x1f\x7f]/.test(relPath)) return false;
-  return true;
-}
-
-function assertNoSymlinkForExport(targetPath, absState, realState) {
-  if (!targetPath) return;
-  const absTarget = resolve(targetPath);
-  const st = lstatOrNull(absTarget);
-  if (!st) return;
-  if (st.isSymbolicLink()) {
-    throw makeBundleError(
-      'BUNDLE_PATH_ESCAPE',
-      `Symlink source forbidden during evidence bundle export: ${targetPath}`,
-      { path: targetPath },
-    );
-  }
-  if (realState && (absTarget === absState || absTarget.startsWith(absState + sep))) {
-    // Walk every intermediate segment from absState -> absTarget to ensure no symlinked directory
-    const rel = absTarget.slice(absState.length).replace(/^[/\\]+/, '');
-    if (rel) {
-      let cur = absState;
-      for (const seg of rel.split(/[/\\]+/)) {
-        if (!seg) continue;
-        cur = join(cur, seg);
-        const segSt = lstatOrNull(cur);
-        if (segSt && segSt.isSymbolicLink()) {
-          throw makeBundleError(
-            'BUNDLE_PATH_ESCAPE',
-            `Symlink intermediate path forbidden during evidence bundle export: ${cur}`,
-            { path: cur },
-          );
-        }
-      }
-    }
-    const realTarget = realpathSync(absTarget);
-    const statePrefix = realState.endsWith(sep) ? realState : realState + sep;
-    if (realTarget !== realState && !realTarget.startsWith(statePrefix)) {
-      throw makeBundleError(
-        'BUNDLE_PATH_ESCAPE',
-        `Export source resolved outside stateDir: ${targetPath}`,
-        { path: targetPath, real_path: realTarget },
-      );
-    }
-  }
-}
-
-function firstExisting(candidates) {
-  for (const p of candidates) {
-    if (p && lstatOrNull(p) !== null) return p;
-  }
-  return null;
-}
-
-function collectRedactedReceipts(receiptsPath) {
-  if (!receiptsPath || !existsSync(receiptsPath)) return [];
-  const raw = readFileSync(receiptsPath, 'utf8').trim();
-  if (!raw) return [];
-
-  // Handle TxCoordinator JSON ledger ({ transactions: { ... } })
-  if (receiptsPath.endsWith('.json')) {
-    const parsed = JSON.parse(raw);
-    if (parsed && parsed.transactions && typeof parsed.transactions === 'object') {
-      return Object.entries(parsed.transactions)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, tx]) => redactSecretsDeep({ idempotency_key: k, ...tx }));
-    }
-    if (Array.isArray(parsed)) {
-      return parsed.map((item) => redactSecretsDeep(item));
-    }
-    return [redactSecretsDeep(parsed)];
-  }
-
-  // Handle JSONL receipts / audit log
-  return raw
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => redactSecretsDeep(JSON.parse(line)));
-}
-
-/**
- * Export a self-contained, offline-verifiable audit evidence bundle from stateDir -> outputDir.
- * Guarantees ZERO private keys or unredacted secrets in the emitted bundle (Fail-Closed).
- */
-export function exportEvidenceBundle({
-  stateDir,
-  outputDir,
-  privateKeyPem = null,
-  publicKeyPem = null,
-  keyringPath = null,
-  rotationLogPath = null,
-  witnessLogPath = null,
-  receiptsPath = null,
-  policyPath = null,
-  snapshotsDir = null,
-}) {
-  if (!stateDir || typeof stateDir !== 'string') {
-    throw makeBundleError('INVALID_CONFIG', 'stateDir is required');
-  }
-  if (!outputDir || typeof outputDir !== 'string') {
-    throw makeBundleError('INVALID_CONFIG', 'outputDir is required');
-  }
-
-  const absState = resolve(stateDir);
-  const absOut = resolve(outputDir);
-
-  const stateSt = lstatOrNull(absState);
-  if (stateSt && stateSt.isSymbolicLink()) {
-    throw makeBundleError('BUNDLE_PATH_ESCAPE', `stateDir must not be a symlink: ${absState}`, { path: absState });
-  }
-  const realState = stateSt ? realpathSync(absState) : null;
-
-  const outSt = lstatOrNull(absOut);
-  if (outSt && outSt.isSymbolicLink()) {
-    throw makeBundleError('BUNDLE_PATH_ESCAPE', `outputDir must not be a symlink: ${absOut}`, { path: absOut });
-  }
-
-  const resolvedKeyring =
-    keyringPath ||
-    firstExisting([
-      join(absState, 'witness', 'signed-keyring.json'),
-      join(absState, 'signed-keyring.json'),
-      join(absState, 'witness', 'keyring.json'),
-      join(absState, 'keyring.json'),
-    ]);
-
-  const resolvedRotLog =
-    rotationLogPath || (resolvedKeyring ? defaultRotationLogPath(resolvedKeyring) : null);
-
-  const resolvedWitnessLog =
-    witnessLogPath ||
-    firstExisting([
-      join(absState, 'witness', 'signed-chain.jsonl'),
-      join(absState, 'signed-chain.jsonl'),
-      join(absState, 'witness', 'witness-chain.jsonl'),
-      join(absState, 'witness-chain.jsonl'),
-    ]);
-
-  const resolvedReceipts =
-    receiptsPath ||
-    firstExisting([
-      join(absState, 'receipts.jsonl'),
-      join(absState, 'tx', 'tx-ledger.json'),
-      join(absState, 'tx-ledger.json'),
-      join(absState, 'tx', 'tx-audit.jsonl'),
-      join(absState, 'tx-audit.jsonl'),
-    ]);
-
-  const resolvedPolicy =
-    policyPath ||
-    firstExisting([
-      join(absState, 'active-policy.json'),
-      join(absState, 'policy.json'),
-    ]);
-
-  const resolvedSnapshotsDir = snapshotsDir || join(absState, 'snapshots');
-
-  // Fail-Closed symlink & containment check on all resolved export inputs
-  assertNoSymlinkForExport(resolvedKeyring, absState, realState);
-  assertNoSymlinkForExport(resolvedRotLog, absState, realState);
-  assertNoSymlinkForExport(resolvedWitnessLog, absState, realState);
-  assertNoSymlinkForExport(resolvedReceipts, absState, realState);
-  assertNoSymlinkForExport(resolvedPolicy, absState, realState);
-  assertNoSymlinkForExport(resolvedSnapshotsDir, absState, realState);
-
-  // Stage all output file contents in memory first
-  const stagedFiles = new Map();
-
-  // 1. Public keyring (strictly public keys only) + rotation log
-  let keyringEpochs = 0;
-  if (resolvedKeyring && existsSync(resolvedKeyring)) {
-    const pubKeyring = extractPublicWitnessKeyring(resolvedKeyring);
-    keyringEpochs = pubKeyring.keys.length;
-    stagedFiles.set('public-keyring.json', JSON.stringify(pubKeyring, null, 2) + '\n');
-    if (resolvedRotLog && existsSync(resolvedRotLog)) {
-      stagedFiles.set('rotation-log.jsonl', readFileSync(resolvedRotLog, 'utf8'));
-    } else {
-      stagedFiles.set('rotation-log.jsonl', '');
-    }
-  }
-
-  // 2. Witness chain
-  let witnessEntries = 0;
-  if (resolvedWitnessLog && existsSync(resolvedWitnessLog)) {
-    const wRaw = readFileSync(resolvedWitnessLog, 'utf8');
-    witnessEntries = wRaw.split('\n').filter(Boolean).length;
-    stagedFiles.set('witness-chain.jsonl', wRaw);
-  } else {
-    stagedFiles.set('witness-chain.jsonl', '');
-  }
-
-  // 3. Redacted receipts
-  const redactedReceipts = collectRedactedReceipts(resolvedReceipts);
-  stagedFiles.set(
-    'receipts.jsonl',
-    redactedReceipts.map((r) => JSON.stringify(r)).join('\n') + (redactedReceipts.length ? '\n' : ''),
-  );
-
-  // 4. Policy hash & snapshot signature metadata
-  let policyMeta = {
-    active_policy_sha256: null,
-    snapshot_id: null,
-    snapshot_version: null,
-    snapshot_sha256: null,
-    snapshot_signature_b64: null,
-  };
-  if (resolvedPolicy && existsSync(resolvedPolicy)) {
-    const polObj = JSON.parse(readFileSync(resolvedPolicy, 'utf8'));
-    policyMeta.active_policy_sha256 = sha256Hex(canonicalJson(polObj));
-  }
-  const snapIndexPath = join(resolvedSnapshotsDir, 'index.json');
-  assertNoSymlinkForExport(snapIndexPath, absState, realState);
-  if (existsSync(snapIndexPath)) {
-    const idx = JSON.parse(readFileSync(snapIndexPath, 'utf8'));
-    const activeSid = idx.active_snapshot_id;
-    if (activeSid) {
-      const snapFile = join(resolvedSnapshotsDir, `${activeSid}.json`);
-      assertNoSymlinkForExport(snapFile, absState, realState);
-      if (existsSync(snapFile)) {
-        const snap = JSON.parse(readFileSync(snapFile, 'utf8'));
-        policyMeta.snapshot_id = snap.snapshot_id;
-        policyMeta.snapshot_version = snap.version;
-        policyMeta.snapshot_sha256 = snap.snapshot_sha256;
-        policyMeta.snapshot_signature_b64 = snap.signature_b64 || null;
-        if (!policyMeta.active_policy_sha256) {
-          policyMeta.active_policy_sha256 = snap.policy_sha256;
-        }
-      }
-    }
-  }
-  stagedFiles.set('policy-meta.json', JSON.stringify(policyMeta, null, 2) + '\n');
-
-  // 5. Fail-Closed pre-write secret leak scan on ALL staged files
-  for (const [relPath, content] of stagedFiles.entries()) {
-    const scan = scanForSecretLeaks(content);
-    if (!scan.ok) {
-      throw makeBundleError(
-        'EVIDENCE_SECRET_LEAK_DETECTED',
-        `Aborted evidence bundle export: unredacted secret pattern detected in ${relPath}`,
-        { file: relPath, findings: scan.findings },
-      );
-    }
-  }
-
-  // 6. Write bundle files atomically into outputDir (0700)
-  mkdirSync(absOut, { recursive: true, mode: 0o700 });
-  const manifestFiles = {};
-  for (const [relPath, content] of [...stagedFiles.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const buf = Buffer.from(content, 'utf8');
-    atomicWriteFsync(join(absOut, relPath), content, { mode: 0o600 });
-    manifestFiles[relPath] = {
-      sha256: sha256Hex(buf),
-      bytes: buf.length,
-    };
-  }
-
-  const manifestBody = {
-    schema_version: EVIDENCE_BUNDLE_SCHEMA,
-    domain: EVIDENCE_BUNDLE_DOMAIN,
-    generated_at: new Date().toISOString(),
-    policy_sha256: policyMeta.active_policy_sha256,
-    counts: {
-      keyring_epochs: keyringEpochs,
-      witness_entries: witnessEntries,
-      receipts: redactedReceipts.length,
-    },
-    files: manifestFiles,
-  };
-  const manifest_sha256 = sha256Hex(canonicalJson(manifestBody));
-  const manifest = { ...manifestBody, manifest_sha256 };
-
-  if (privateKeyPem) {
-    manifest.bundle_signature_b64 = cryptoSign(
-      null,
-      Buffer.from(EVIDENCE_BUNDLE_DOMAIN + '\n' + canonicalJson(manifestBody), 'utf8'),
-      privateKeyPem,
-    ).toString('base64');
-    manifest.bundle_signer_public_key_pem =
-      publicKeyPem || createPublicKey(privateKeyPem).export({ type: 'spki', format: 'pem' }).toString();
-  }
-
-  const manifestText = JSON.stringify(manifest, null, 2) + '\n';
-  const manifestScan = scanForSecretLeaks(manifestText);
-  if (!manifestScan.ok) {
+export async function exportEvidenceBundle({ dir, out, key = null, only = null }) {
+  if (only && (!only.length || only.some((n) => !JOURNALS.includes(n)))) throw fail('EVIDENCE_JOURNAL_UNKNOWN', 'choose from ' + JOURNALS.join(', '));
+  if (present(resolve(out))) throw fail('EVIDENCE_EXISTS', resolve(out));
+  return withCheckedJournals(dir, (j) => {
+    const target = join(realpathSync(dirname(resolve(out))), basename(resolve(out)));
+    if (target === j.ws || target.startsWith(j.ws + sep)) throw fail('EVIDENCE_UNSAFE_PATH', 'write the bundle outside the workspace');
+    const k = signingKey(j.ws, key);
+    const all = collect(j, only);
+    const hidden = new Set(); for (const x of all) for (const r of x.rows) noncesOf(r, hidden);
+    const mask = masker(hidden);
+    const picked = only ? all.filter((x) => only.includes(x.name)) : all;
+    if (!picked.length) throw fail('EVIDENCE_EMPTY', 'there is no journal row to export');
+    const stage = join(dirname(target), '.' + basename(target) + '.partial-' + tag());
+    mkdirPrivate(stage);
     try {
-      rmSync(absOut, { recursive: true, force: true });
-    } catch {}
-    throw makeBundleError(
-      'EVIDENCE_SECRET_LEAK_DETECTED',
-      'Aborted evidence bundle export: secret detected in manifest',
-      { findings: manifestScan.findings },
-    );
-  }
-  atomicWriteFsync(join(absOut, 'bundle-manifest.json'), manifestText, { mode: 0o600 });
-
-  return {
-    ok: true,
-    bundle_dir: absOut,
-    schema_version: EVIDENCE_BUNDLE_SCHEMA,
-    manifest_sha256,
-    files_exported: Object.keys(manifestFiles).length,
-    keyring_epochs: keyringEpochs,
-    witness_entries: witnessEntries,
-    receipts_count: redactedReceipts.length,
-    bundle_signed: Boolean(privateKeyPem),
-    policy_sha256: policyMeta.active_policy_sha256,
-  };
+      const files = []; let redacted = 0;
+      for (const x of picked) {
+        const stats = { redacted: 0 };
+        const body = Buffer.from(x.rows.map((r) => { const o = redactRow(r, mask, stats); if (leaked(o)) throw fail('EVIDENCE_REDACTION_FAILED', x.rel); if (cardLeft(o)) throw fail('EVIDENCE_CARD_LEAK', 'a card number remained in ' + x.rel); const line = canon(o) + '\n'; if (cardInText(line)) throw fail('EVIDENCE_CARD_LEAK', 'a card number remained in ' + x.rel); return line; }).join(''));
+        writeNew(join(stage, fileOf(x.name)), body);
+        redacted += stats.redacted;
+        files.push({ journal: x.name, source: x.rel, path: fileOf(x.name), rows: x.rows.length, head: x.head, redacted: stats.redacted, size: body.length, sha256: sha256(body) });
+      }
+      const m = { format: EVIDENCE_FORMAT, created_at: new Date().toISOString(), redaction: 'secrets-nonces-personal-data', files };
+      const mb = Buffer.from(JSON.stringify(m, null, 2) + '\n');
+      if (cardInText(mb.toString('utf8'))) throw fail('EVIDENCE_CARD_LEAK', 'a card number remained in ' + MANIFEST);
+      writeNew(join(stage, MANIFEST), mb);
+      writeNew(join(stage, MANIFEST + '.sig'), Buffer.from(sshSign(k, EVIDENCE_NS, mb)));
+      syncDir(stage);
+      if (present(target)) throw fail('EVIDENCE_EXISTS', target);
+      renameSync(stage, target); syncDir(dirname(target));
+      return { ok: true, bundle: target, journals: files.map((f) => ({ journal: f.journal, rows: f.rows, redacted: f.redacted })), redacted };
+    } catch (e) { rmSync(stage, { recursive: true, force: true }); throw e; }
+  });
 }
 
-/**
- * Verify a self-contained audit evidence bundle completely offline (never touches production state).
- * Checks:
- * (a) Manifest schema, manifest_sha256, exact file inventory (no missing/unexpected files), SHA-256 + byte lengths.
- * (b) Ed25519 bundle signature (when present or expectedBundlePublicKeyPem is provided).
- * (c) Secret & private-key non-leakage scan across ALL files in bundleDir.
- * (d) Public keyring continuity (active_epoch === rotationLines.length, active_key_id === 'key_v' + length, no secret keys).
- * (e) Witness chain hash continuity + per-epoch Ed25519 signatures (for ed25519 keyrings).
- */
-export function verifyEvidenceBundle({ bundleDir, expectedBundlePublicKeyPem = null }) {
-  if (!bundleDir || typeof bundleDir !== 'string') {
-    return { ok: false, code: 'INVALID_CONFIG', reason: 'bundleDir is required' };
+export function verifyEvidenceBundle({ from, pubkey }) {
+  const src = resolve(from);
+  if (!lstatSync(src).isDirectory()) throw fail('EVIDENCE_UNSAFE_PATH', src + ' is not a directory');
+  const mb = bytesOf(join(src, MANIFEST), 4 << 20), sigText = bytesOf(join(src, MANIFEST + '.sig'), 8192).toString('utf8');
+  const signersBytes = pubLine(resolve(pubkey), PRINCIPAL, EVIDENCE_NS);
+  const scratch = join(realpathSync(dirname(src)), '.evidence-check-' + tag());
+  let good;
+  try { good = sshVerify({ signersBytes, principal: PRINCIPAL, ns: EVIDENCE_NS, bytes: mb, sigText, scratchDir: scratch }); } finally { rmSync(scratch, { recursive: true, force: true }); }
+  if (!good) throw fail('EVIDENCE_SIGNATURE_BAD', 'the bundle was not signed by the key of ' + pubkey);
+  let m; try { m = JSON.parse(mb.toString('utf8')); } catch { throw fail('EVIDENCE_BUNDLE_BAD', 'manifest'); }
+  if (!obj(m) || m.format !== EVIDENCE_FORMAT || !Array.isArray(m.files) || !m.files.length) throw fail('EVIDENCE_BUNDLE_BAD', 'manifest');
+  const want = new Set([MANIFEST, MANIFEST + '.sig']);
+  for (const f of m.files) {
+    if (!obj(f) || typeof f.journal !== 'string' || !JOURNALS.includes(f.journal) || typeof f.source !== 'string' || !f.source || isAbsolute(f.source) || f.path !== fileOf(f.journal) || want.has(f.path)) throw fail('EVIDENCE_BUNDLE_BAD', 'manifest');
+    want.add(f.path);
+    const p = join(src, f.path);
+    if (!present(p)) throw fail('EVIDENCE_TAMPERED', f.path + ' is missing');
+    const b = bytesOf(p);
+    if (b.length !== f.size || sha256(b) !== f.sha256) throw fail('EVIDENCE_TAMPERED', f.path);
+    const rows = jsonl(b, f.path);
+    if (rows.length !== f.rows) throw fail('EVIDENCE_BUNDLE_BAD', f.path);
+    if (rows.some((r) => leaked(r))) throw fail('EVIDENCE_SECRET_LEAK', f.path);
   }
-  const absDir = resolve(bundleDir);
-  const dirSt = lstatOrNull(absDir);
-  if (!dirSt) {
-    return { ok: false, code: 'BUNDLE_NOT_FOUND', reason: `Bundle directory not found: ${absDir}` };
-  }
-  if (dirSt.isSymbolicLink()) {
-    return { ok: false, code: 'BUNDLE_PATH_ESCAPE', reason: `Bundle directory must not be a symlink: ${absDir}` };
-  }
-  if (!dirSt.isDirectory()) {
-    return { ok: false, code: 'BUNDLE_NOT_FOUND', reason: `Bundle path is not a directory: ${absDir}` };
-  }
-  const realBundleDir = realpathSync(absDir);
-  const expectedPrefix = realBundleDir.endsWith(sep) ? realBundleDir : realBundleDir + sep;
-
-  // (c-pre) Scan EVERY file in bundleDir for secrets / private keys (catches smuggled key files & symlinks)
-  const dirEntries = readdirSync(absDir);
-  for (const name of dirEntries) {
-    const fullPath = join(absDir, name);
-    const st = lstatSync(fullPath);
-    if (st.isSymbolicLink()) {
-      return { ok: false, code: 'BUNDLE_PATH_ESCAPE', reason: `Symlink entry forbidden in bundle: ${name}` };
-    }
-    if (!st.isFile()) {
-      return { ok: false, code: 'UNEXPECTED_BUNDLE_ENTRY', reason: `Non-file entry in bundle: ${name}` };
-    }
-    const realFull = realpathSync(fullPath);
-    if (!realFull.startsWith(expectedPrefix) || dirname(realFull) !== realBundleDir) {
-      return { ok: false, code: 'BUNDLE_PATH_ESCAPE', reason: `Bundle entry escaped bundleDir: ${name}` };
-    }
-    const content = readFileSync(fullPath, 'utf8');
-    const scan = scanForSecretLeaks(content);
-    if (!scan.ok) {
-      return {
-        ok: false,
-        code: 'EVIDENCE_SECRET_LEAK_DETECTED',
-        reason: `Secret or private key material found in bundle file: ${name}`,
-        details: { file: name, findings: scan.findings },
-      };
-    }
-  }
-
-  const manifestPath = join(absDir, 'bundle-manifest.json');
-  if (!existsSync(manifestPath)) {
-    return { ok: false, code: 'BUNDLE_MANIFEST_MISSING', reason: 'bundle-manifest.json is missing' };
-  }
-
-  let manifest;
-  try {
-    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  } catch {
-    return { ok: false, code: 'BUNDLE_MANIFEST_CORRUPT', reason: 'bundle-manifest.json is malformed JSON' };
-  }
-
-  if (manifest.schema_version !== EVIDENCE_BUNDLE_SCHEMA || manifest.domain !== EVIDENCE_BUNDLE_DOMAIN) {
-    return { ok: false, code: 'BUNDLE_MANIFEST_CORRUPT', reason: 'Unsupported bundle schema_version or domain' };
-  }
-
-  const { manifest_sha256, bundle_signature_b64, bundle_signer_public_key_pem, ...manifestBody } = manifest;
-  if (sha256Hex(canonicalJson(manifestBody)) !== manifest_sha256) {
-    return { ok: false, code: 'BUNDLE_MANIFEST_TAMPERED', reason: 'manifest_sha256 mismatch' };
-  }
-
-  // (b) Bundle signature check
-  const bundleSigned = typeof bundle_signature_b64 === 'string' && bundle_signature_b64.length > 0;
-  if (expectedBundlePublicKeyPem || bundleSigned) {
-    const pubKey = expectedBundlePublicKeyPem || bundle_signer_public_key_pem;
-    if (!pubKey || !bundleSigned) {
-      return { ok: false, code: 'BUNDLE_SIGNATURE_INVALID', reason: 'Missing bundle signature or public key' };
-    }
-    let sigOk = false;
-    try {
-      sigOk = cryptoVerify(
-        null,
-        Buffer.from(EVIDENCE_BUNDLE_DOMAIN + '\n' + canonicalJson(manifestBody), 'utf8'),
-        pubKey,
-        Buffer.from(bundle_signature_b64, 'base64'),
-      );
-    } catch {
-      sigOk = false;
-    }
-    if (!sigOk) {
-      return { ok: false, code: 'BUNDLE_SIGNATURE_INVALID', reason: 'Ed25519 bundle signature verification failed' };
-    }
-  }
-
-  // (a) Verify exact file inventory and SHA-256 + byte lengths
-  const expectedFiles = manifest.files && typeof manifest.files === 'object' ? manifest.files : {};
-  const allowedSet = new Set(['bundle-manifest.json', ...Object.keys(expectedFiles)]);
-  for (const name of dirEntries) {
-    if (!allowedSet.has(name)) {
-      return {
-        ok: false,
-        code: 'UNEXPECTED_BUNDLE_FILE',
-        reason: `Unexpected file not listed in bundle-manifest.json: ${name}`,
-      };
-    }
-  }
-
-  for (const [relPath, meta] of Object.entries(expectedFiles)) {
-    if (!validateManifestRelPath(relPath)) {
-      return {
-        ok: false,
-        code: 'BUNDLE_PATH_ESCAPE',
-        reason: `Invalid or escaping manifest file path: ${relPath}`,
-        details: { file: relPath },
-      };
-    }
-    const fullPath = resolve(absDir, relPath);
-    if (dirname(fullPath) !== absDir) {
-      return {
-        ok: false,
-        code: 'BUNDLE_PATH_ESCAPE',
-        reason: `Manifest file path escapes bundle directory: ${relPath}`,
-        details: { file: relPath },
-      };
-    }
-    const st = lstatOrNull(fullPath);
-    if (!st) {
-      return { ok: false, code: 'BUNDLE_FILE_MISSING', reason: `Listed file missing: ${relPath}` };
-    }
-    if (st.isSymbolicLink()) {
-      return {
-        ok: false,
-        code: 'BUNDLE_PATH_ESCAPE',
-        reason: `Manifest file must not be a symlink: ${relPath}`,
-        details: { file: relPath },
-      };
-    }
-    if (!st.isFile()) {
-      return {
-        ok: false,
-        code: 'UNEXPECTED_BUNDLE_ENTRY',
-        reason: `Manifest entry is not a regular file: ${relPath}`,
-        details: { file: relPath },
-      };
-    }
-    const realFull = realpathSync(fullPath);
-    if (!realFull.startsWith(expectedPrefix) || dirname(realFull) !== realBundleDir) {
-      return {
-        ok: false,
-        code: 'BUNDLE_PATH_ESCAPE',
-        reason: `Manifest file resolved outside bundle directory: ${relPath}`,
-        details: { file: relPath },
-      };
-    }
-    const buf = readFileSync(fullPath);
-    if (!meta || typeof meta !== 'object' || buf.length !== meta.bytes || sha256Hex(buf) !== meta.sha256) {
-      return {
-        ok: false,
-        code: 'BUNDLE_FILE_TAMPERED',
-        reason: `Integrity check failed for ${relPath} (SHA-256 or size mismatch)`,
-        details: { file: relPath },
-      };
-    }
-  }
-
-  // (d) & (e) Keyring continuity & Witness chain verification
-  let keyringEpochs = 0;
-  let witnessCount = 0;
-  let keyringAlg = null;
-  let integrityOnly = false;
-  let hmacSignatureVerified = null;
-  let cryptographicSignatureVerified = bundleSigned;
-  let verificationNote = null;
-  if (Object.hasOwn(expectedFiles, 'public-keyring.json')) {
-    let pubKeyring;
-    try {
-      pubKeyring = JSON.parse(readFileSync(join(absDir, 'public-keyring.json'), 'utf8'));
-    } catch {
-      return { ok: false, code: 'KEYRING_CORRUPT', reason: 'public-keyring.json malformed' };
-    }
-    if (!Array.isArray(pubKeyring.keys)) {
-      return { ok: false, code: 'KEYRING_CORRUPT', reason: 'public-keyring.json missing keys array' };
-    }
-    for (const k of pubKeyring.keys) {
-      if (k && (k.private_key_pem !== undefined || k.key_hex !== undefined)) {
-        return {
-          ok: false,
-          code: 'EVIDENCE_SECRET_LEAK_DETECTED',
-          reason: 'public-keyring.json contains private key or symmetric secret field',
-        };
-      }
-    }
-    const rotRaw = existsSync(join(absDir, 'rotation-log.jsonl'))
-      ? readFileSync(join(absDir, 'rotation-log.jsonl'), 'utf8')
-      : '';
-    const rotLines = rotRaw.split('\n').filter(Boolean);
-    const witnessRaw = existsSync(join(absDir, 'witness-chain.jsonl'))
-      ? readFileSync(join(absDir, 'witness-chain.jsonl'), 'utf8')
-      : '';
-    const witnessLines = witnessRaw.split('\n').filter(Boolean);
-    witnessCount = witnessLines.length;
-
-    keyringAlg = pubKeyring.alg || 'hmac-sha256';
-    if (pubKeyring.alg === 'ed25519') {
-      const kChk = verifySignedWitnessKeyringChain(pubKeyring, rotLines);
-      if (!kChk.ok) return kChk;
-      keyringEpochs = kChk.epochs;
-      const wChk = verifySignedWitnessChainOffline(witnessLines, pubKeyring, rotLines);
-      if (!wChk.ok) return wChk;
-      integrityOnly = false;
-      hmacSignatureVerified = null;
-      cryptographicSignatureVerified = true;
-    } else {
-      // Offline structural + SHA-256 hash-chain integrity check for stripped HMAC keyrings
-      if (rotLines.length === 0 || rotLines.length !== pubKeyring.keys.length) {
-        return { ok: false, code: 'KEYRING_CORRUPT', reason: 'rotation log length does not match keyring epoch count' };
-      }
-      if (pubKeyring.active_epoch !== rotLines.length || pubKeyring.active_key_id !== 'key_v' + rotLines.length) {
-        return { ok: false, code: 'KEYRING_CORRUPT', reason: 'active_epoch or active_key_id mismatch' };
-      }
-      let prevRotHash = '0'.repeat(64);
-      for (let i = 0; i < rotLines.length; i++) {
-        let rec;
-        try {
-          rec = JSON.parse(rotLines[i]);
-        } catch {
-          return { ok: false, code: 'KEYRING_CORRUPT', reason: `malformed rotation log JSON at line ${i + 1}` };
-        }
-        const expectedEpoch = i + 1;
-        const expectedKeyId = 'key_v' + expectedEpoch;
-        if (rec.epoch !== expectedEpoch || rec.new_key_id !== expectedKeyId || rec.prev_rotation_hash !== prevRotHash) {
-          return { ok: false, code: 'KEYRING_CORRUPT', reason: `rotation chain link broken at epoch ${expectedEpoch}` };
-        }
-        const { rotation_hash, prev_key_hmac, ...rotBody } = rec;
-        if (typeof rotation_hash !== 'string' || sha256Hex(canonicalJson(rotBody)) !== rotation_hash) {
-          return { ok: false, code: 'KEYRING_CORRUPT', reason: `rotation_hash tampered at epoch ${expectedEpoch}` };
-        }
-        prevRotHash = rotation_hash;
-      }
-      keyringEpochs = rotLines.length;
-      integrityOnly = true;
-      hmacSignatureVerified = false;
-      cryptographicSignatureVerified = false;
-      verificationNote =
-        'Stripped HMAC keyring verified for hash-chain integrity only (HMAC signatures are not verifiable offline because symmetric secrets are excluded; use Ed25519 witness keyrings for full offline cryptographic verification).';
-      let prevHash = '0'.repeat(64);
-      let lastEpoch = 1;
-      for (let i = 0; i < witnessLines.length; i++) {
-        let entry;
-        try {
-          entry = JSON.parse(witnessLines[i]);
-        } catch {
-          return { ok: false, code: 'WITNESS_CHAIN_TAMPERED', reason: 'malformed witness entry JSON' };
-        }
-        if (entry.seq !== i + 1 || entry.prev_hash !== prevHash) {
-          return { ok: false, code: 'WITNESS_CHAIN_TAMPERED', reason: `witness hash chain broken at entry ${i + 1}` };
-        }
-        if (!Number.isInteger(entry.epoch) || entry.epoch < lastEpoch || entry.epoch > rotLines.length) {
-          return {
-            ok: false,
-            code: 'WITNESS_CHAIN_TAMPERED',
-            reason: `witness epoch out of range or regressed at entry ${i + 1} (epoch=${entry.epoch}, max=${rotLines.length})`,
-          };
-        }
-        if (entry.key_id !== 'key_v' + entry.epoch) {
-          return {
-            ok: false,
-            code: 'WITNESS_CHAIN_TAMPERED',
-            reason: `witness key_id mismatch at entry ${i + 1} (expected key_v${entry.epoch}, got ${entry.key_id})`,
-          };
-        }
-        const { entry_hash, entry_hmac, ...body } = entry;
-        if (typeof entry_hash !== 'string' || !/^[0-9a-f]{64}$/.test(entry_hash) || sha256Hex(canonicalJson(body)) !== entry_hash) {
-          return {
-            ok: false,
-            code: 'WITNESS_CHAIN_TAMPERED',
-            reason: `witness entry_hash tampered at entry ${i + 1}`,
-          };
-        }
-        lastEpoch = entry.epoch;
-        prevHash = entry_hash;
-      }
-    }
-  }
-
-  // Validate receipts.jsonl parses cleanly
-  let receiptsCount = 0;
-  if (Object.hasOwn(expectedFiles, 'receipts.jsonl')) {
-    const rRaw = readFileSync(join(absDir, 'receipts.jsonl'), 'utf8');
-    const rLines = rRaw.split('\n').filter(Boolean);
-    for (let i = 0; i < rLines.length; i++) {
-      try {
-        JSON.parse(rLines[i]);
-      } catch {
-        return { ok: false, code: 'RECEIPTS_CORRUPT', reason: `malformed JSON in receipts.jsonl line ${i + 1}` };
-      }
-    }
-    receiptsCount = rLines.length;
-  }
-
-  return {
-    ok: true,
-    schema_version: manifest.schema_version,
-    manifest_sha256,
-    files_verified: Object.keys(expectedFiles).length,
-    keyring_epochs: keyringEpochs,
-    witness_entries: witnessCount,
-    receipts_count: receiptsCount,
-    bundle_signed: bundleSigned,
-    keyring_alg: keyringAlg,
-    integrity_only: integrityOnly,
-    hmac_signature_verified: hmacSignatureVerified,
-    cryptographic_signature_verified: cryptographicSignatureVerified,
-    ...(verificationNote ? { verification_note: verificationNote } : {}),
-    policy_sha256: manifest.policy_sha256 ?? null,
-  };
+  for (const n of readdirSync(src)) if (!want.has(n)) throw fail('EVIDENCE_TAMPERED', n + ' does not belong to the bundle');
+  return { ok: true, created_at: m.created_at, journals: m.files.map((f) => ({ journal: f.journal, rows: f.rows, redacted: f.redacted, head: f.head })) };
 }

@@ -25,6 +25,7 @@ import { PassThrough } from 'node:stream';
 import { createServer } from 'node:net';
 import { createMockStripeServer } from '../examples/ops/stripe-test-refund/mock-stripe-server.mjs';
 import { delegationSha } from '../src/delegation.mjs';
+import { cardStatement } from './helpers/card-statement.mjs';
 import { helperSpec, socketPathMax } from '../src/platform.mjs';
 import {
   runWatchLoop,
@@ -529,7 +530,7 @@ test('Interactive watch: expired pending request is handled safely without crash
   const dir = mkdtempSync(join(TMP_BASE, 'exp-')); chmodSync(dir, 0o700);
   const keys = setupKeys(dir);
   const sock = join(TMP_BASE, 'exp.sock');
-  const stmt = 'IMMUNE-GUARD-APPROVE-v1\n' + JSON.stringify({ preview: { text: 'reversible: true\nnote: short ttl' } });
+  const stmt = cardStatement('git.push_commits', 'git-commits:refs/heads/main', 'short ttl');
   const stmtSha = sha(Buffer.from(stmt));
   const pid = 'p_' + 'a'.repeat(32);
   let expAt = new Date(Date.now() + 250).toISOString();
@@ -649,7 +650,7 @@ test('Approval card What happens (mcp-broker): long values end with "... (press 
   ];
   for (const c of cases) {
     const sock = join(TMP_BASE, 'wh-' + c.pid.slice(2, 3) + '.sock');
-    const stmt = 'IMMUNE-GUARD-APPROVE-v1\n' + JSON.stringify({ preview: { text: 'reversible: true\npayload: ' + c.note } });
+    const stmt = cardStatement('git.push_commits', 'git-commits:refs/heads/main', 'payload: ' + c.note);
     const stmtSha = sha(Buffer.from(stmt));
     const expAt = new Date(Date.now() + 600000).toISOString();
     const srv = createServer((conn) => {
@@ -660,7 +661,7 @@ test('Approval card What happens (mcp-broker): long values end with "... (press 
         if (i < 0) return;
         const msg = JSON.parse(b.slice(0, i));
         if (msg.op === 'list') {
-          conn.end(JSON.stringify({ ok: true, cards: [{ pending_id: c.pid, op_kind: 'deploy.staging_release', target: 'staging:release', expires_at: expAt, statement_sha256: stmtSha, statement: stmt }] }) + '\n');
+          conn.end(JSON.stringify({ ok: true, cards: [{ pending_id: c.pid, op_kind: 'git.push_commits', target: 'git-commits:refs/heads/main', expires_at: expAt, statement_sha256: stmtSha, statement: stmt }] }) + '\n');
         } else {
           conn.end(JSON.stringify({ ok: false, code: 'UNKNOWN_PENDING_ID' }) + '\n');
         }

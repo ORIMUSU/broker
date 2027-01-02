@@ -2,7 +2,7 @@
 // 30/30 sends used to get through in an earlier measurement. The design below closes that:
 // nothing hands out the power to brand a function. These tests assert: (1) no export marks a function you give it; (2) a host that tries every
 // "claim first" move still reaches nothing, for send (http / internal) and fileActuator, flag absent and false; (3) a configuration that never
-// loads webhook-sink makes no branded function; (4) the brand is tied to the Guard's own Broker socket; (5) tampered brand primitives refuse start.
+// never builds a sink has no branded function; (4) the brand is tied to the Guard's own Broker socket; (5) tampered brand primitives refuse start.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,readFileSync,readdirSync,chmodSync,symlinkSync} from 'node:fs';
@@ -15,7 +15,6 @@ import {createEvidence} from '../src/evidence.mjs';
 import {createPlacement} from '../src/placement.mjs';
 import {createRegistry} from '../src/registry.mjs';
 import * as SINK from '../src/delegated-sink.mjs';
-import * as WSINK from '../src/webhook-sink.mjs';
 import {sha256} from '../src/canon.mjs';
 const base=mkdtempSync(join(process.env.TMPDIR||tmpdir(),'bc-'));const kids=[];
 test.after(()=>{for(const k of kids)try{k();}catch{}rmSync(base,{recursive:true,force:true});});
@@ -35,7 +34,6 @@ const closed=(r)=>{assert.equal(r.decision,'DENY',JSON.stringify(r));assert.ok(r
 
 test('S4/E 1: no exported API in src/ takes a function and marks it delegated (0 such exports)',()=>{
   assert.deepEqual(Object.keys(SINK).sort(),['ACTUATE_CALL_TIMEOUT_MS','WEBHOOK_SEND_TIMEOUT_MS','assertBrandIntact','createActuatorSink','createDiscordWebhookSink','isDelegated']);   // S4 C4: + createActuatorSink (builds and brands its own function inside the module; takes options, never a function) and its timeout constant
-  assert.deepEqual(Object.keys(WSINK).sort(),['WEBHOOK_SEND_TIMEOUT_MS','createDiscordWebhookSink']);
   for(const n of ['claimBrander','markDelegated','brand','DELEGATED'])assert.equal(SINK[n],undefined,n);
   const hits=[];for(const dir of ['src','src/actuators'])for(const f of readdirSync(join(ROOT,dir)).filter((x)=>x.endsWith('.mjs'))){
     const t=readFileSync(join(ROOT,dir,f),'utf8');for(const m of t.matchAll(/^export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)|^export\s*\{([^}]*)\}/gm)){const names=(m[1]??m[2]);if(names.trim()!=='assertBrandIntact'&&/claimBrander|markDelegated|brand(?!ed)|setDelegated|delegate[A-Z]\w*Mark/i.test(names))hits.push(`${dir}/${f}: ${names}`);}}
@@ -60,7 +58,7 @@ for(const [label,flag] of [['flag absent',{}],['testOnlyUndelegatedExits:false',
       }
       assert.equal(calls,0);real.close();
     });
-test('S4/E 3: a configuration that never loads webhook-sink has no way to make a branded function (child process: guard + delegated-sink only)',async()=>{
+test('S4/E 3: a process that has built no sink has no way to mark a function branded (child process: guard + delegated-sink only)',async()=>{
   const {sock}=await broker();
   const code=`import * as G from ${JSON.stringify(new URL('../src/guard.mjs',import.meta.url).href)};
     import * as S from ${JSON.stringify(new URL('../src/delegated-sink.mjs',import.meta.url).href)};

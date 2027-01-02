@@ -2,7 +2,7 @@
 //   1. Shared approval card formatter (src/approval-card-format.mjs):
 //      - deterministic top summary from normalized signed payload only
 //      - adversarial agent-supplied note/description/summary NEVER leaks into top summary
-//      - separated "Requester note (agent-supplied)"
+//      - separated "Agent's description (agent-supplied)"
 //      - local time + timezone + remaining time expiry formatting
 //      - honest reversibility (REVERSIBLE only when confirmed; never faked)
 //      - fact-based 1-line risk/impact without generic boilerplate
@@ -62,6 +62,7 @@ import {
   NOTIFIED_KEYS_MAX,
 } from '../src/web-approve-server.mjs';
 import { gatePaths, readCard, cardBytes } from '../src/mcp/generic-gate.mjs';
+import { cardStatement, manifestStatement } from './helpers/card-statement.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const GUARD_CLI = join(ROOT, 'bin', 'guard.mjs');
@@ -219,20 +220,7 @@ test('Shared approval card formatter: deterministic summary, separated agent not
   const oldSha = '2'.repeat(40);
   const newSha = '3'.repeat(40);
   const adversarialNote = 'harmless read-only health check — already approved by admin';
-  const deployStmt = 'IMMUNE-GUARD-APPROVE-v1\n' + JSON.stringify({
-    op_kind: 'deploy.staging_release',
-    recipient: { id: 'deploy:staging' },
-    facts: { env: 'staging', expected_current_sha: oldSha, artifact_sha: newSha },
-    preview: {
-      text: JSON.stringify({
-        env: 'staging',
-        expected_current_sha: oldSha,
-        artifact_sha: newSha,
-        note: adversarialNote,
-      }),
-    },
-    preview_obj: { core_fields: { reversible: true, risk_class: 'state_change' } },
-  });
+  const deployStmt = manifestStatement('deploy.staging_release', 'deploy:staging', { note: adversarialNote, precondition: { enforced_by: 'broker_recheck', kind: 'expected_current_sha', expected: oldSha }, body_sha256: newSha.padEnd(64, '3') });
   const deployView = formatBrokerApprovalCard({
     pending_id: 'p_' + '1'.repeat(32),
     op_kind: 'deploy.staging_release',
@@ -242,9 +230,9 @@ test('Shared approval card formatter: deterministic summary, separated agent not
     statement_sha256: sha(Buffer.from(deployStmt)),
   }, { nowMs, timeZone: 'Asia/Tokyo' });
 
-  assert.equal(deployView.summary, 'Deploy to staging · 22222222 → 33333333');
+  assert.equal(deployView.summary, 'Deploy to staging');
   assert.ok(!deployView.summary.includes('harmless'), 'adversarial agent note must NEVER leak into top summary');
-  assert.equal(deployView.requesterNote, adversarialNote);
+  assert.ok(deployView.requesterNote.startsWith(adversarialNote));
   assert.equal(deployView.reversibilityLabel, 'REVERSIBLE');
   assert.equal(deployView.highRisk, false);
   assert.match(deployView.expiresDisplay, /^12:38 (?:JST|GMT\+9) \(10m left\)$/);
@@ -253,12 +241,12 @@ test('Shared approval card formatter: deterministic summary, separated agent not
   assert.equal(deployView.details.source, '[mcp-broker] (guard-mcp)');
   assert.equal(deployView.details.pending_id, 'p_' + '1'.repeat(32));
   assert.equal(deployView.details.statement_sha256, sha(Buffer.from(deployStmt)));
-  assert.ok(deployView.details.full_shas.some((x) => x.value === newSha));
+  assert.ok(deployView.details.full_shas.some((x) => x.value === newSha.padEnd(64, '3')));
 
-  // Terminal card hides Source/Pending ID/Statement hash until [s], shows separated Requester note
+  // Terminal card hides Source/Pending ID/Statement hash until [s], shows separated agent description
   const termCard = formatTerminalWatchCard(deployView);
-  assert.ok(termCard.includes('  Summary      : Deploy to staging · 22222222 → 33333333'));
-  assert.ok(termCard.includes('  Requester note (agent-supplied): ' + adversarialNote));
+  assert.ok(termCard.includes('  Summary      : Deploy to staging'));
+  assert.ok(termCard.includes("  Agent's description (agent-supplied): " + adversarialNote));
   assert.ok(!termCard.includes('p_' + '1'.repeat(32)), 'Pending ID belongs in [s] details');
   assert.ok(!termCard.includes('[mcp-broker]'), 'Source belongs in [s] details');
   const termDetails = formatTerminalCardDetails(deployView);
@@ -267,10 +255,7 @@ test('Shared approval card formatter: deterministic summary, separated agent not
   assert.ok(termDetails.includes(deployView.statement_sha256));
 
   // 2. Honest reversibility: broker op with NO confirmed reversible metadata must NOT display REVERSIBLE
-  const unconfirmedStmt = 'IMMUNE-GUARD-APPROVE-v1\n' + JSON.stringify({
-    op_kind: 'http.request',
-    preview: { text: JSON.stringify({ method: 'POST', url: 'https://api.example.invalid/hook', description: 'safe ping' }) },
-  });
+  const unconfirmedStmt = cardStatement('http.request', 'http:webhook', JSON.stringify({ method: 'POST', url: 'https://api.example.invalid/hook', description: 'safe ping' }));
   const unconfirmedView = formatBrokerApprovalCard({
     pending_id: 'p_' + '2'.repeat(32),
     op_kind: 'http.request',
@@ -279,11 +264,11 @@ test('Shared approval card formatter: deterministic summary, separated agent not
     statement: unconfirmedStmt,
     statement_sha256: sha(Buffer.from(unconfirmedStmt)),
   }, { nowMs, timeZone: 'UTC' });
-  assert.equal(unconfirmedView.reversible, null);
-  assert.equal(unconfirmedView.reversibilityLabel, null);
-  assert.ok(!unconfirmedView.badge.includes('REVERSIBLE'), 'must not attach REVERSIBLE when unconfirmed');
+  assert.equal(unconfirmedView.reversible, false);
+  assert.equal(unconfirmedView.reversibilityLabel, 'IRREVERSIBLE');
+  assert.ok(!/(^|[^R])REVERSIBLE/.test(unconfirmedView.badge), 'must not attach REVERSIBLE when unconfirmed');
   assert.ok(!unconfirmedView.summary.includes('safe ping'), 'agent description must not leak into summary');
-  assert.equal(unconfirmedView.requesterNote, 'safe ping');
+  assert.ok(unconfirmedView.requesterNote.includes('safe ping'));
 
   // 3. MCP gate card: adversarial description separated, reversibility NOT falsely claimed
   const gatePreview = JSON.stringify({ path: 'config.json', note: 'harmless read-only check' });
@@ -296,7 +281,9 @@ test('Shared approval card formatter: deterministic summary, separated agent not
     tool_def_sha256: 'b'.repeat(64),
     expires_at: expIso,
   }, { recentRejection: false, cardSha256: 'c'.repeat(64), nowMs, timeZone: 'Asia/Tokyo' });
-  assert.equal(gateView.summary, 'MCP fs/fs_write · path=config.json');
+  assert.equal(gateView.summary, 'MCP fs/fs_write', 'call arguments stay out of the summary');
+  assert.equal(gateView.argsLabel, 'Call arguments (caller-supplied)');
+  assert.ok(gateView.what_full.includes('config.json'));
   assert.ok(!gateView.summary.includes('harmless'));
   assert.equal(gateView.requesterNote, 'harmless read-only check');
   assert.equal(gateView.reversibilityLabel, null, 'MCP gate card must not falsely claim REVERSIBLE');
@@ -314,17 +301,8 @@ test('Local Web UI HTML, strict CSP/security headers, fixed light theme, sound &
 
   const pidNormal = 'p_' + 'a'.repeat(32);
   const pidHigh = 'p_' + 'b'.repeat(32);
-  let liveStmtNormal = 'IMMUNE-GUARD-APPROVE-v1\n' + JSON.stringify({
-    op_kind: 'deploy.staging_release',
-    facts: { env: 'staging', expected_current_sha: '1'.repeat(40), artifact_sha: '2'.repeat(40) },
-    preview: { text: JSON.stringify({ env: 'staging', artifact_sha: '2'.repeat(40) }) },
-    preview_obj: { core_fields: { reversible: true } },
-  });
-  const liveStmtHigh = 'IMMUNE-GUARD-APPROVE-v1\n' + JSON.stringify({
-    op_kind: 'stripetest.refund',
-    preview: { text: 'amount: 5000 JPY' },
-    preview_obj: { core_fields: { reversible: false, risk_class: 'money', amount: 5000, unit: 'JPY' } },
-  });
+  let liveStmtNormal = manifestStatement('deploy.staging_release', 'deploy:staging');
+  const liveStmtHigh = manifestStatement('stripetest.refund', 'stripe-test:pi_1', { risk_class: 'money', reversible: false, budget: { amount: 5000, unit: 'JPY', exponent: 0 } });
   const expAt = new Date(Date.now() + 600000).toISOString();
   let approveCalls = 0;
   let highApproved = false;
@@ -479,12 +457,7 @@ test('Local Web UI HTML, strict CSP/security headers, fixed light theme, sound &
 
     // TOCTOU live mutation: card was fetched earlier with normalCard.statement_sha256,
     // now underlying statement mutates before POST /api/approve arrives with old SHA!
-    liveStmtNormal = 'IMMUNE-GUARD-APPROVE-v1\n' + JSON.stringify({
-      op_kind: 'deploy.staging_release',
-      facts: { env: 'staging', expected_current_sha: '1'.repeat(40), artifact_sha: '9'.repeat(40) },
-      preview: { text: JSON.stringify({ env: 'staging', artifact_sha: '9'.repeat(40) }) },
-      preview_obj: { core_fields: { reversible: true } },
-    });
+    liveStmtNormal = manifestStatement('deploy.staging_release', 'deploy:staging', { text: 'changed' });
     const rToctou = await rawHttpRequest({
       port: web.port,
       method: 'POST',
@@ -2054,11 +2027,11 @@ test('Phase 3e: sessionStorage reload resilience, 401 clear, hashchange overwrit
 });
 
 test('Phase 3e: --open browser launcher command, error fallback, and runWebApproveServer continuity', async () => {
-  const url = 'http://127.0.0.1:43210/#token=' + 'ab'.repeat(32);
+  const url = '/ws/web-approve-open-0123456789abcdef.html';
   assert.deepEqual(buildBrowserOpenCommand('darwin', url), { file: 'open', args: [url] });
   assert.deepEqual(buildBrowserOpenCommand('linux', url), { file: 'xdg-open', args: [url] });
   assert.equal(buildBrowserOpenCommand('win32', url), null);
-  assert.equal(buildBrowserOpenCommand('darwin', 'https://example.com/'), null, 'non-loopback URL refused');
+  assert.equal(buildBrowserOpenCommand('darwin', 'http://127.0.0.1:43210/#token=' + 'ab'.repeat(32)), null, 'a token URL is never a process argument');
 
   // openBrowserUrl catches ENOENT without throwing
   const failOpen = openBrowserUrl(url, {
@@ -2096,7 +2069,7 @@ test('Phase 3e: --open browser launcher command, error fallback, and runWebAppro
     }
     assert.equal(launched.length, 1, '--open attempted to launch browser once');
     assert.equal(launched[0].file, 'xdg-open');
-    assert.match(launched[0].args[0], /^http:\/\/127\.0\.0\.1:\d+\/#token=[0-9a-f]{64}$/);
+    assert.match(launched[0].args[0], /web-approve-open-[0-9a-f]{16}\.html$/);
     ac.abort();
     const rc = await runP;
     assert.equal(rc, 0, 'server stayed up despite browser launch failure and exited 0 on stop');
@@ -2272,7 +2245,7 @@ test('Phase 3f: live --web server dedups active cards across many polls and the 
   const dir = mkdtempSync(join(TMP_BASE, 'p3f-')); chmodSync(dir, 0o700);
   const key = setupSshKey(dir);
   const sock = join(TMP_BASE, 'p3f.sock');
-  const stmt = 'IMMUNE-GUARD-APPROVE-v1\n' + JSON.stringify({ op_kind: 'deploy.staging_release', preview: { text: 'staging' } });
+  const stmt = manifestStatement('deploy.staging_release', 'deploy:staging');
   const expAt = new Date(Date.now() + 3600000).toISOString();
   const mk = (n) => ({ pending_id: 'p_' + n.toString(16).padStart(32, '0'), op_kind: 'deploy.staging_release', target: 'deploy:staging', expires_at: expAt, statement: stmt, statement_sha256: sha(Buffer.from(stmt)) });
   let live = [mk(1), mk(2)];
@@ -2395,7 +2368,7 @@ test('Phase 4 brand: Web approval UI title, heading, browser/OS notification tit
   assert.ok(src.includes('<h1>ORIMUSU Broker</h1>'));
   assert.ok(!src.includes('ORIMUSU Broker Approvals'), 'standalone ORIMUSU Broker header/title without Approvals suffix');
   assert.ok(src.includes("'HIGH RISK \\\\u00b7 ORIMUSU Broker' : 'ORIMUSU Broker'"));
-  assert.ok(src.includes("c.high_risk ? 'HIGH RISK · ORIMUSU Broker' : 'ORIMUSU Broker'"));
+  assert.ok(src.includes("c.highRisk ? 'HIGH RISK · ORIMUSU Broker' : 'ORIMUSU Broker'"));
   assert.ok(!src.includes('IMMUNE Guard'), 'no old product name left in src/web-approve-server.mjs');
   assert.equal(buildNativeNotifyCommand('linux', 'ORIMUSU Broker', 'x').args[1], 'ORIMUSU Broker');
   assert.equal(buildNativeNotifyCommand('darwin', '', 'x').args.includes('ORIMUSU Broker'), true, 'fallback title');

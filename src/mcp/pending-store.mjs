@@ -9,11 +9,12 @@
 // - Terminal records (executed / refused-after-card / unknown / expired / not_pending) are kept for guard_status, at most
 //   maxRecords; the oldest terminal ones are evicted first. Live records are never evicted.
 // - Restart loses everything. Not verified: whether the Guard's own pending survives a restart (design says no).
+import { randomPrefixedId } from '../id-random.mjs';
 import {randomBytes} from 'node:crypto';
 const fail=(c)=>Object.assign(new Error(c),{code:c});
 const LIVE=new Set(['in_flight','pending']);
 export const isLive=(r)=>LIVE.has(r.state);
-export function createPendingStore({cap=5,maxRecords=256,now=Date.now,newId=()=>'p_'+randomBytes(16).toString('hex'),isStillPending=()=>true}={}){
+export function createPendingStore({cap=5,maxRecords=256,now=Date.now,newId=()=>randomPrefixedId('p_',16),isStillPending=()=>true}={}){
   if(!Number.isInteger(cap)||cap<1||cap>64||!Number.isInteger(maxRecords)||maxRecords<cap)throw fail('STORE_BAD');
   const byId=new Map(),byKey=new Map(),byNonce=new Map();
   function retire(r,state,code=null){
@@ -73,10 +74,12 @@ export function createPendingStore({cap=5,maxRecords=256,now=Date.now,newId=()=>
         byNonce.set(r.nonce,r);
       }else if(out.state==='executed'){
         r.state='executed';r.record_ref=typeof out.record_ref==='string'?out.record_ref:null;
+        if(out.attempt_ref)r.attempt_ref=out.attempt_ref;if(out.verification)r.verification=out.verification;
         if(byKey.get(key)===r)byKey.delete(key);
       }else{
         r.state=out.state==='unknown'?'unknown':'refused';r.code=out.code??'REFUSED';
         if(r.state==='unknown'&&typeof out.record_ref==='string')r.record_ref=out.record_ref;
+        if(r.state==='unknown'){if(out.attempt_ref)r.attempt_ref=out.attempt_ref;if(out.verification)r.verification=out.verification;}
         if(byKey.get(key)===r)byKey.delete(key);
         if(r.state==='refused'){byId.delete(r.id);}   // refused attempts keep no id
       }
@@ -98,6 +101,8 @@ export function createPendingStore({cap=5,maxRecords=256,now=Date.now,newId=()=>
     else r.state=st;
     r.code=typeof outcome.code==='string'?outcome.code:null;
     r.record_ref=typeof outcome.record_ref==='string'?outcome.record_ref:null;
+    r.attempt_ref=typeof outcome.attempt_ref==='string'?outcome.attempt_ref:null;
+    r.verification=typeof outcome.verification==='string'?outcome.verification:null;
     if(st==='started'){
       r.job_id=typeof outcome.job_id==='string'?outcome.job_id:(r.record_ref??null);
       r.request_id=typeof outcome.request_id==='string'?outcome.request_id:null;

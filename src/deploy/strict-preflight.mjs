@@ -13,6 +13,7 @@ import {
   constants as fsConstants,
 } from 'node:fs';
 import { resolve, relative, dirname, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -252,7 +253,7 @@ function checkStrictSecretFile(filePath, allowedBaseDir, findings, label, opts =
   }
 
   const mode = sym.lstat.mode & 0o777;
-  if ((mode & 0o077) !== 0 || (mode & 0o111) !== 0) {
+  if ((mode & (opts.publicKeyList ? 0o022 : 0o077)) !== 0 || (mode & 0o111) !== 0) {
     findings.push({
       code: 'STRICT_SECRET_PERMS_TOO_OPEN',
       severity: 'error',
@@ -392,7 +393,12 @@ export function checkStrictDeployment(config) {
       message: 'allowedSignersPath is required in strict mode',
     });
   } else {
+    // The signer list guard pin http writes holds public keys and sits in the private mcp-gate directory of the state.
+    const gateDir = typeof config.stateDir === 'string' && config.stateDir.trim() ? join(resolve(config.stateDir), 'mcp-gate') : null;
+    const own = !!gateDir && resolve(config.allowedSignersPath) === join(gateDir, 'owner_signers');
+    if (own) checkStrictDir(gateDir, resolve(config.stateDir), findings, 'mcp-gate');
     const text = checkStrictSecretFile(config.allowedSignersPath, rootDir || dirname(resolve(config.allowedSignersPath)), findings, 'allowed_signers', {
+      publicKeyList: own,
       missingCode: 'STRICT_ALLOWED_SIGNERS_MISSING',
       emptyCode: 'STRICT_ALLOWED_SIGNERS_EMPTY',
       readText: true,
@@ -435,6 +441,22 @@ export function checkStrictDeployment(config) {
     }
   }
 
+  // The executor and the channel the kits use, when given.
+  if (config.executorPath !== undefined) {
+    const p = typeof config.executorPath === 'string' && config.executorPath.trim() ? config.executorPath : null;
+    const x = p ? checkNoSymlinkPath(p, rootDir, findings, 'executorPath') : { exists: false };
+    if (!x.escaped && (!x.exists || !x.lstat.isFile())) findings.push({ code: 'STRICT_EXECUTOR_MISSING', severity: 'error', path: String(config.executorPath), message: 'executorPath must name an existing executor module' });
+    else if (!x.escaped && (x.lstat.mode & 0o022)) findings.push({ code: 'STRICT_EXECUTOR_WRITABLE', severity: 'error', path: p, message: 'executorPath is writable by group or others' });
+  }
+  if (config.channelDir !== undefined) {
+    const p = typeof config.channelDir === 'string' && config.channelDir.trim() ? config.channelDir : null;
+    const x = p ? checkNoSymlinkPath(p, rootDir, findings, 'channelDir') : { exists: false };
+    if (!x.escaped) {
+      const m = x.exists ? x.lstat.mode & 0o777 : 0;
+      if (!x.exists || !x.lstat.isDirectory() || (m & 0o027) || (m & 0o050) !== 0o050) findings.push({ code: 'STRICT_CHANNEL_BAD', severity: 'error', path: String(config.channelDir), message: 'channelDir must be a directory shared read-only with its group (0750 or 2750)' });
+    }
+  }
+
   // 6. Environment variable raw secret leak detection
   let envKeysChecked = 0;
   if (config.env && typeof config.env === 'object' && !Array.isArray(config.env)) {
@@ -474,7 +496,12 @@ function sanitizeToken(val, fallback, pattern, label) {
   return s;
 }
 
+const KIT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'deploy');
+const kit = (rel) => readFileSync(join(KIT, rel), 'utf8');
+const badParam = (m) => Object.assign(new Error(m), { code: 'STRICT_BAD_PARAM' });
+
 export function renderSystemdTemplates(opts = {}) {
+  const executor = sanitizeToken(opts.executor, '/opt/orimusu-executor/executor.mjs', /^\/[A-Za-z0-9._/-]+$/, 'executor');
   const brokerUser = sanitizeToken(opts.brokerUser, 'orimusu-broker', /^[a-z_][a-z0-9_-]{0,31}$/, 'brokerUser');
   const installDir = sanitizeToken(opts.installDir, '/opt/orimusu-broker', /^\/[A-Za-z0-9._/-]+$/, 'installDir');
   const stateDir = sanitizeToken(opts.stateDir, '/var/lib/orimusu-broker', /^\/[A-Za-z0-9._/-]+$/, 'stateDir');
@@ -496,128 +523,33 @@ export function renderSystemdTemplates(opts = {}) {
     throw err;
   }
 
-  const brokerUnit = `[Unit]
-Description=ORIMUSU Broker (strict profile local daemon)
-Documentation=https://github.com/ORIMUSU/broker
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=${brokerUser}
-Group=${brokerUser}
-WorkingDirectory=${stateDir}
-StateDirectory=orimusu-broker
-StateDirectoryMode=0700
-RuntimeDirectory=orimusu-broker
-RuntimeDirectoryMode=0750
-
-LoadCredential=allowed_signers:${credDir}/allowed_signers
-LoadCredential=hmac_key:${credDir}/hmac_key
-LoadCredential=service_credentials:${credDir}/service_credentials.json
-
-Environment=NODE_ENV=production
-Environment=GUARD_NO_NATIVE_NOTIFY=1
-
-ExecStart=/usr/bin/node ${installDir}/bin/guard.mjs http-serve --dir ${stateDir} --host 127.0.0.1 --port ${port} --token-file ${runtimeDir}/http-token
-Restart=on-failure
-RestartSec=5s
-
-UMask=0077
-NoNewPrivileges=yes
-CapabilityBoundingSet=
-AmbientCapabilities=
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-LockPersonality=yes
-RestrictNamespaces=yes
-RestrictRealtime=yes
-RestrictSUIDSGID=yes
-RestrictAddressFamilies=AF_UNIX AF_INET
-# Node.js V8 JIT requires W+X mappings unless --jitless is passed to node.
-MemoryDenyWriteExecute=no
-ReadWritePaths=${stateDir} ${runtimeDir}
-
-[Install]
-WantedBy=multi-user.target
-`;
-
-  const remoteUnit = `[Unit]
-Description=ORIMUSU Broker Remote Approval Server (HTTPS/mTLS, sshsig-only)
-Documentation=https://github.com/ORIMUSU/broker
-After=network-online.target orimusu-broker.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=${brokerUser}
-Group=${brokerUser}
-WorkingDirectory=${stateDir}
-StateDirectory=orimusu-broker
-StateDirectoryMode=0700
-RuntimeDirectory=orimusu-broker
-RuntimeDirectoryMode=0750
-
-LoadCredential=tls_cert:${credDir}/tls-cert.pem
-LoadCredential=tls_key:${credDir}/tls-key.pem
-LoadCredential=tls_ca:${credDir}/tls-ca.pem
-LoadCredential=allowed_signers:${credDir}/allowed_signers
-LoadCredential=slack_signing_secret:${credDir}/slack_signing_secret
-
-Environment=NODE_ENV=production
-Environment=GUARD_NO_NATIVE_NOTIFY=1
-
-ExecStart=/usr/bin/node ${installDir}/bin/guard.mjs remote-approve --dir ${stateDir} --host ${remoteHost} --port ${remotePort} --tls-cert %d/tls_cert --tls-key %d/tls_key --tls-ca %d/tls_ca --allowed-signers %d/allowed_signers --allowed-hosts ${allowedHosts} --token-file ${runtimeDir}/remote-token --slack-signing-secret-file %d/slack_signing_secret
-Restart=on-failure
-RestartSec=5s
-
-UMask=0077
-NoNewPrivileges=yes
-CapabilityBoundingSet=
-AmbientCapabilities=
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-LockPersonality=yes
-RestrictNamespaces=yes
-RestrictRealtime=yes
-RestrictSUIDSGID=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-# Node.js V8 JIT requires W+X mappings unless --jitless is passed to node.
-MemoryDenyWriteExecute=no
-ReadWritePaths=${stateDir} ${runtimeDir}
-
-[Install]
-WantedBy=multi-user.target
-`;
-
-  const sysusers = `# ORIMUSU Broker dedicated system user and group (strict profile)
-g ${brokerUser} -
-u ${brokerUser} - "ORIMUSU Broker service user" ${stateDir} /usr/sbin/nologin
-`;
-
-  const tmpfiles = `# ORIMUSU Broker strict profile directory permissions
-d ${stateDir} 0700 ${brokerUser} ${brokerUser} -
-d /etc/orimusu-broker 0750 root ${brokerUser} -
-d ${credDir} 0700 ${brokerUser} ${brokerUser} -
-d ${runtimeDir} 0750 ${brokerUser} ${brokerUser} -
-`;
-
+  const map = {
+    '/opt/orimusu-broker': installDir, '/var/lib/orimusu-broker': stateDir, '/etc/orimusu-broker/credentials': credDir,
+    '/run/orimusu-broker': runtimeDir, '/run/orimusu-broker-remote': runtimeDir + '-remote', '/opt/orimusu-executor/executor.mjs': executor,
+    'orimusu-broker': brokerUser, '41880': String(port), '0.0.0.0': remoteHost, '8443': String(remotePort), 'approve.example.internal': allowedHosts,
+  };
+  const re = /\/opt\/orimusu-broker|\/var\/lib\/orimusu-broker|\/etc\/orimusu-broker\/credentials|\/run\/orimusu-broker-remote|\/run\/orimusu-broker|\/opt\/orimusu-executor\/executor\.mjs|(?<=^RuntimeDirectory=)orimusu-broker-remote|(?<=^StateDirectory=)orimusu-broker|(?<=^(?:User|Group)=)orimusu-broker|(?<=^[gud] (?:\S+ \d+ )?)orimusu-broker|(?<=orimusu-broker )orimusu-broker(?= -$)|(?<=root )orimusu-broker(?= -$)|(?<=--port )41880|(?<=--host )0\.0\.0\.0|(?<=--port )8443|(?<=--allowed-hosts )approve\.example\.internal/gm;
+  const sub = (t) => t.replace(re, (m, off) => {
+    if (t.slice(off - 17, off) === 'RuntimeDirectory=') return (runtimeDir + '-remote').replace(/^\/run\//, '');
+    if (t.slice(off - 15, off) === 'StateDirectory=') return stateDir.replace(/^\/var\/lib\//, '');
+    return map[m];
+  });
+  const render = (name) => {
+    let t = sub(kit('systemd/' + name));
+    // StateDirectory and RuntimeDirectory only name directories under /var/lib and /run.
+    if (!stateDir.startsWith('/var/lib/') || dirname(stateDir) !== '/var/lib') t = t.replace(/^StateDirectory(Mode)?=.*\n/gm, '');
+    if (dirname(runtimeDir) !== '/run') {
+      t = t.replace(/^RuntimeDirectory(Mode)?=.*\n/gm, '');
+      if (name.endsWith('.tmpfiles.conf')) t += 'd ' + runtimeDir + '-remote 0700 ' + brokerUser + ' ' + brokerUser + ' -\n';
+    }
+    return t;
+  };
   return [
-    { relPath: 'orimusu-broker.service', targetPath: '/etc/systemd/system/orimusu-broker.service', mode: 0o644, content: brokerUnit },
-    { relPath: 'orimusu-broker-remote-approve.service', targetPath: '/etc/systemd/system/orimusu-broker-remote-approve.service', mode: 0o644, content: remoteUnit },
-    { relPath: 'orimusu-broker.sysusers.conf', targetPath: '/etc/sysusers.d/orimusu-broker.conf', mode: 0o644, content: sysusers },
-    { relPath: 'orimusu-broker.tmpfiles.conf', targetPath: '/etc/tmpfiles.d/orimusu-broker.conf', mode: 0o644, content: tmpfiles },
-  ];
+    { relPath: 'orimusu-broker.service', targetPath: '/etc/systemd/system/orimusu-broker.service', mode: 0o644 },
+    { relPath: 'orimusu-broker-remote-approve.service', targetPath: '/etc/systemd/system/orimusu-broker-remote-approve.service', mode: 0o644 },
+    { relPath: 'orimusu-broker.sysusers.conf', targetPath: '/etc/sysusers.d/orimusu-broker.conf', mode: 0o644 },
+    { relPath: 'orimusu-broker.tmpfiles.conf', targetPath: '/etc/tmpfiles.d/orimusu-broker.conf', mode: 0o644 },
+  ].map((i) => ({ ...i, content: render(i.relPath) }));
 }
 
 export function renderDockerTemplates(opts = {}) {
@@ -646,98 +578,25 @@ export function renderDockerTemplates(opts = {}) {
     throw err;
   }
 
-  const compose = `# Rendered ORIMUSU Broker Strict Docker Compose
-services:
-  broker:
-    build:
-      context: ../..
-      dockerfile: deploy/docker/Dockerfile
-    user: "${brokerUid}:${brokerUid}"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 128
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=16m
-    environment:
-      NODE_ENV: production
-      GUARD_NO_NATIVE_NOTIFY: "1"
-      ORIMUSU_BROKER_DIR: /var/lib/orimusu-broker
-      ORIMUSU_SECRETS_DIR: /run/secrets
-      ORIMUSU_RUNTIME_DIR: /run/orimusu-broker
-      ORIMUSU_BROKER_PORT: "${port}"
-    secrets:
-      - source: broker_hmac_key
-        target: /run/secrets/broker_hmac_key
-        uid: "${brokerUid}"
-        gid: "${brokerUid}"
-        mode: 0400
-      - source: allowed_signers
-        target: /run/secrets/allowed_signers
-        uid: "${brokerUid}"
-        gid: "${brokerUid}"
-        mode: 0400
-      - source: service_credentials
-        target: /run/secrets/service_credentials
-        uid: "${brokerUid}"
-        gid: "${brokerUid}"
-        mode: 0400
-    volumes:
-      - broker_state:/var/lib/orimusu-broker
-      - broker_runtime:/run/orimusu-broker
-    networks:
-      - broker_internal
-    restart: unless-stopped
-
-  agent:
-    image: \${AGENT_IMAGE:-node:22-bookworm-slim}
-    user: "${agentUid}:${agentUid}"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 128
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=16m
-    environment:
-      NODE_ENV: production
-      ORIMUSU_RUNTIME_DIR: /run/orimusu-broker
-    volumes:
-      - broker_runtime:/run/orimusu-broker:ro
-    depends_on:
-      - broker
-    networks:
-      - broker_internal
-    command: ["node", "-e", "setInterval(() => {}, 60000)"]
-
-secrets:
-  broker_hmac_key:
-    file: ./secrets/broker_hmac_key
-  allowed_signers:
-    file: ./secrets/allowed_signers
-  service_credentials:
-    file: ./secrets/service_credentials.json
-
-volumes:
-  broker_state:
-  broker_runtime:
-
-networks:
-  broker_internal:
-    internal: true
-`;
-
-  const envExample = `# Rendered non-secret configuration (never put tokens or keys here)
-AGENT_IMAGE=node:22-bookworm-slim
-ORIMUSU_BROKER_PORT=${port}
-`;
-
+  const clientGid = Number(opts.clientGid ?? 10003);
+  // A rendered compose file lives elsewhere, so it names the repository and its own Dockerfile by absolute path.
+  const out = opts.outDir ? resolve(opts.outDir) : null;
+  if (out && !/^[A-Za-z0-9._/-]+$/.test(out + KIT)) throw badParam('render and install paths may hold only letters, digits, ., _, - and /');
+  if (!Number.isInteger(clientGid) || clientGid <= 0 || clientGid === brokerUid || clientGid === agentUid) throw badParam('clientGid must be a positive integer distinct from brokerUid and agentUid');
+  const ids = { 10001: brokerUid, 10002: agentUid, 10003: clientGid };
+  const compose = kit('docker/docker-compose.strict.yml')
+    .replace(/\b1000[123]\b/g, (m) => String(ids[m]))
+    .replace('"--port", "41880"', '"--port", "' + port + '"')
+    .replace(/context: \.\.\/\.\./g, () => 'context: ' + (out ? dirname(KIT) : '../..'))
+    .replace(/dockerfile: deploy\/docker\/Dockerfile/g, () => 'dockerfile: ' + (out ? join(out, 'Dockerfile') : 'deploy/docker/Dockerfile'));
+  const dockerfile = kit('docker/Dockerfile')
+    .replace(/\b(10001|10003)\b/g, (m) => String(ids[m]))
+    .replace('"--port", "41880"', '"--port", "' + port + '"');
   return [
     { relPath: 'docker-compose.strict.yml', targetPath: './deploy/docker/docker-compose.strict.yml', mode: 0o644, content: compose },
-    { relPath: '.env.example', targetPath: './deploy/docker/.env.example', mode: 0o644, content: envExample },
+    { relPath: 'Dockerfile', targetPath: './deploy/docker/Dockerfile', mode: 0o644, content: dockerfile },
+    { relPath: 'Dockerfile.dockerignore', targetPath: './deploy/docker/Dockerfile.dockerignore', mode: 0o644, content: kit('docker/Dockerfile.dockerignore') },
+    { relPath: '.env.example', targetPath: './deploy/docker/.env.example', mode: 0o644, content: kit('docker/.env.example') },
   ];
 }
 

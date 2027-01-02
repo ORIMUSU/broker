@@ -1,4 +1,5 @@
 // IMMUNE Guard MCP shell: approval-receiver outcome mapping. Trusted side; never reachable from an MCP tool.
+// A SINK_FAILED that the Broker marked as not sent for this request (broker:true, not_sent:true) is refused with the Broker's code.
 // mapApproveResult(ret) turns the return value of the Guard's approve() into what approval-receiver records. `refused` ONLY when the reason proves the Guard refused BEFORE
 // sending ; SINK_FAILED is ALWAYS `unknown` (exec() was called: the sink may have sent); anything unknown, malformed or thrown is `unknown`.
 //   decision EXECUTED                                                   -> executed
@@ -14,7 +15,8 @@
 // an OUTCOME_NOT_OBSERVED block of the same key and nh) and then the outcome; a later outcome for the same nh is refused by the store (M8_OUTCOME_CONFLICT), so an
 // `unknown` (SINK_FAILED included) is never overwritten and its block is removed ONLY by a signed owner clear (owner-clear.mjs).
 export const REFUSED_BEFORE_SEND=Object.freeze(['GUARD_SUPERSEDED','EXPIRED','STALE_APPROVAL','BAD_SIGNATURE','SOURCE_READ_ERROR','FP_MISMATCH','SCOPE_CHANGED',
-  'AGGREGATE_CHANGED','DENIED_DURING_VERIFY','SEND_SEAL_LATCHED','SEND_INTENT_SEAL_FAILED']);
+  'AGGREGATE_CHANGED','DENIED_DURING_VERIFY','SEND_SEAL_LATCHED','SEND_INTENT_SEAL_FAILED',
+  'REREQUEST_BLOCKED','REJECTED_RETRY_BLOCKED','M8_STORE_INTEGRITY','SHELL_STOPPED','CHARTER_EXPIRED','PRE_EXECUTION_CHECK_FAILED']);
 const CODE_RE=/^[A-Z][A-Z0-9_]{0,39}$/,REF_RE=/^[A-Za-z0-9._:-]{1,64}$/;
 const NO_CODE='NO_CODE',NO_REF='none';   // the block store requires both fields; choice of the placeholders
 /** -> {record:false} | {record:true,status,code,attempt_ref}. Never throws. opts: {nonOverridable: the Guard's identifier (string) or undefined} */
@@ -26,6 +28,8 @@ export function mapApproveResult(ret,opts={}){
     const code=sinkFailed?'SINK_FAILED':r0!==null&&CODE_RE.test(r0)?r0:(ret&&typeof ret==='object'&&typeof ret.decision==='string'&&CODE_RE.test(ret.decision)?ret.decision:NO_CODE);
     const ref=ret&&typeof ret==='object'&&typeof ret.attempt_ref==='string'&&REF_RE.test(ret.attempt_ref)?ret.attempt_ref:NO_REF;
     const out=(status)=>({record:true,status,code,attempt_ref:ref});
+    // the Broker's own statement that this signed request was not sent, for any earlier attempt of it either
+    if(sinkFailed&&ret.decision==='DENY'&&reasons.length===1&&ret.broker===true&&ret.not_sent===true&&typeof ret.detail==='string'&&CODE_RE.test(ret.detail)&&ret.detail!=='SINK_FAILED'&&ret.detail!=='UNKNOWN_DELIVERY')return {record:true,status:'refused',code:ret.detail,attempt_ref:ref};
     if(sinkFailed)return out('unknown');
     if(!ret||typeof ret!=='object'||typeof ret.decision!=='string')return out('unknown');
     if(r0==='APPROVAL_SCREEN_RECORD_REQUIRED')return {record:false};   // reached only without SINK_FAILED

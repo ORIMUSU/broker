@@ -23,7 +23,7 @@ Run two memory servers with separate storage and register them as two upstreams 
 }
 ~~~
 
-The `memory` object is new in 0.3.0-rc7. Each entry names an upstream of `gate.json` and lists its write tools and read tools (tool names as the upstream lists them; a tool cannot be both). Optional keys: `banner` (default `true`) and `secret_scan` (`"refuse"`, the default, or `"off"`). Any other key, an unknown server, or a malformed list stops the gate (`MCP_CONFIG_BAD`). The `memory` entry of a server is part of that server's policy digest, so after you add or change it, run `guard pin mcp` again; until then every call to that server is refused with `MCP_PIN_STALE`. A server without a `memory` entry keeps the digest it had before rc7, so existing pins stay valid.
+The `memory` object is new in 0.3.0-rc7. Each entry names an upstream of `gate.json`, or a server named in `classes` for the HTTP surface, and lists its write tools and read tools (tool names as the upstream lists them; a tool cannot be both). Optional keys: `banner` (default `true`) and `secret_scan` (`"refuse"`, the default, or `"off"`). Any other key, an unknown server, or a malformed list stops the gate (`MCP_CONFIG_BAD`). The `memory` entry of a server is part of that server's policy digest, so after you add or change it, run `guard pin mcp` again; until then every call to that server is refused with `MCP_PIN_STALE`. A server without a `memory` entry keeps the digest it had before rc7, so existing pins stay valid.
 
 The `memory` object never changes a level. Levels stay per tool, in `classes`.
 

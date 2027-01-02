@@ -9,7 +9,7 @@ import {createGuard} from '../src/guard.mjs';
 import {createEvidence} from '../src/evidence.mjs';
 import {createPlacement} from '../src/placement.mjs';
 import {createRegistry} from '../src/registry.mjs';
-import {createDiscordWebhookSink} from '../src/webhook-sink.mjs';
+import {createDiscordWebhookSink} from '../src/delegated-sink.mjs';
 import {delegationSha} from '../src/delegation.mjs';
 import {sha256} from '../src/canon.mjs';
 import {createSshVerifier} from '../src/sshsig.mjs';

@@ -83,6 +83,21 @@ const isPlainObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const isFiniteNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const normNum = (v) => (v === 0 ? 0 : v);
 
+/** The first prototype-pollution key anywhere in parsed JSON arguments, or null. Iterative and without a size limit. */
+export function findPoisonedKey(value) {
+  const stack = [value];
+  while (stack.length) {
+    const v = stack.pop();
+    if (v === null || typeof v !== 'object') continue;
+    if (Array.isArray(v)) { for (const x of v) stack.push(x); continue; }
+    for (const k of Object.getOwnPropertyNames(v)) {
+      if (POISONED_KEYS.has(k)) return k;
+      stack.push(v[k]);
+    }
+  }
+  return null;
+}
+
 /** Check whether a raw object (e.g. from JSON.parse) contains prototype-pollution keys,
  *  non-finite numbers, or exceeds structural depth/node limits. */
 export function inspectArgStructure(value, depth = 0, state = { nodes: 0 }) {
@@ -534,22 +549,33 @@ export function evaluateArgPolicyWithBudget(toolPolicy, args, baseTier = 'DENY',
   principal = 'unknown',
   scope = 'unknown',
   nowMs = Date.now(),
+  record = true,
+  deferred = null,
+  minimized = false,
 } = {}) {
   const res = evaluateArgPolicy(toolPolicy, args, baseTier);
-  if (!budgetTracker || !budgetTracker.enabled || res.action === 'DENY' || res.action === 'APPROVE') {
+  // a minimized approval runs without a card, so it is charged like an automatic call
+  if (!budgetTracker || !budgetTracker.enabled || res.action === 'DENY' || (res.action === 'APPROVE' && !minimized)) {
     return res;
   }
   const matchedRule = Array.isArray(toolPolicy?.rules)
     ? toolPolicy.rules.find((r) => r.id === res.rule_id)
     : null;
-  if (!matchedRule || !matchedRule.when) return res;
+  const declared = typeof toolPolicy?.cumulative_budget?.field === 'string' ? toolPolicy.cumulative_budget.field : null;
+  if (!declared && (!matchedRule || !matchedRule.when)) return res;
 
-  for (const [path, cond] of Object.entries(matchedRule.when)) {
-    if (!cond || typeof cond !== 'object') continue;
-    const singleMax = Number.isFinite(cond.lte) ? cond.lte : (Number.isFinite(cond.lt) ? cond.lt : null);
-    if (singleMax === null || singleMax <= 0) continue;
+  for (const [path, cond] of declared ? [[declared, null]] : Object.entries(matchedRule.when)) {
+    let singleMax = 0;
+    if (!declared) {
+      if (!cond || typeof cond !== 'object') continue;
+      singleMax = Number.isFinite(cond.lte) ? cond.lte : (Number.isFinite(cond.lt) ? cond.lt : null);
+      if (singleMax === null || singleMax <= 0) continue;
+    }
     const { found, value } = getPathValue(args, path);
-    if (!found || !isFiniteNum(value) || value < 0) continue;
+    if (!found || !isFiniteNum(value) || value < 0) {
+      if (declared) return { action: 'DENY', code: 'BUDGET_AMOUNT_INVALID', rule_id: '_cumulative_budget', reason: 'cumulative budget field is missing or not a non-negative number', risk: 'HIGH' };
+      continue;
+    }
     const maxCumulative = Number.isFinite(toolPolicy?.cumulative_budget?.max_cumulative)
       ? Number(toolPolicy.cumulative_budget.max_cumulative)
       : (Number.isFinite(budgetTracker.defaultMaxCumulative)
@@ -558,7 +584,7 @@ export function evaluateArgPolicyWithBudget(toolPolicy, args, baseTier = 'DENY',
     const windowMs = Number.isFinite(toolPolicy?.cumulative_budget?.window_s)
       ? Number(toolPolicy.cumulative_budget.window_s) * 1000
       : null;
-    const chk = budgetTracker.checkAndRecord({
+    const charge = {
       principal,
       scope,
       field: path,
@@ -566,6 +592,12 @@ export function evaluateArgPolicyWithBudget(toolPolicy, args, baseTier = 'DENY',
       maxCumulative,
       windowMs,
       nowMs,
+      record: deferred ? false : record,
+    };
+    const chk = budgetTracker.checkAndRecord(charge);
+    if (deferred && !chk.blocked) deferred.push(() => {
+      const r = budgetTracker.checkAndRecord({ ...charge, record: true, releasable: true });
+      return r.charge ? { ...r, release: () => budgetTracker.release(r.charge) } : r;
     });
     if (chk.blocked) {
       return {
@@ -581,4 +613,10 @@ export function evaluateArgPolicyWithBudget(toolPolicy, args, baseTier = 'DENY',
     }
   }
   return res;
+}
+
+/** records the budget charges deferred by evaluateArgPolicyWithBudget; null, or the blocking result. taken collects their releases. */
+export function commitBudget(deferred, taken = []) {
+  for (const c of deferred.splice(0)) { const r = c(); if (r.blocked) return r; if (r.release) taken.push(r.release); }
+  return null;
 }

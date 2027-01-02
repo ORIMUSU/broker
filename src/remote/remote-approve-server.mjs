@@ -11,13 +11,16 @@
 import http from 'node:http';
 import https from 'node:https';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, openSync, writeSync, closeSync, readFileSync, constants as FS } from 'node:fs';
+import { existsSync, openSync, writeSync, closeSync, readFileSync, linkSync, unlinkSync, fsyncSync, constants as FS } from 'node:fs';
 import { join } from 'node:path';
 import { sha256 } from '../canon.mjs';
 import { safeMkdirSync } from '../safe-mkdir.mjs';
-import { CARD_FORMAT, checkGatePath, readGateFile } from '../mcp/gate-core.mjs';
-import { gatePaths, readCard, readDenial, deniedTargetHash } from '../mcp/generic-gate.mjs';
-import { appendGateHmacJournal, summarizeArgsSafe } from '../mcp/gate-hmac-journal.mjs';
+import { CARD_FORMAT, checkGatePath, readGateFile, NS_CALL } from '../mcp/gate-core.mjs';
+import { gatePaths, readCard, readDenial, readDeniedTarget, writeDenialFile, deniedTargetHash, loadGateConfig, loadPinDoc, pinStamp, cardBytes, cardRecorded } from '../mcp/generic-gate.mjs';
+import { remoteApprovalOf, remoteCardStatement, remoteCardRefusal, verifyRemoteCardSig, checkRevocationFile } from '../mcp/remote-card.mjs';
+import { appendGateHmacJournal, checkGateHmacJournal, gateJournalSegmentsDir, summarizeArgsSafe } from '../mcp/gate-hmac-journal.mjs';
+import { openGateAnchor, pinAnchorMismatch } from '../mcp/gate-anchor.mjs';
+import { cardKillSwitch, cardPinRefusal } from '../mcp/card-approval-check.mjs';
 import {
   NS_REMOTE_APPROVE,
   buildRemoteApprovalStatement,
@@ -56,6 +59,16 @@ function writePrivateFile(filePath, data, excl = false) {
   } finally {
     closeSync(fd);
   }
+}
+
+/** creates a whole private file under its final name, never replacing one */
+function writeAtomic(filePath, data) {
+  const tmp = filePath + '.' + randomBytes(6).toString('hex') + '.tmp';
+  const fd = openSync(tmp, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, 0o600);
+  try {
+    try { writeSync(fd, data); fsyncSync(fd); } finally { closeSync(fd); }
+    linkSync(tmp, filePath);
+  } finally { unlinkSync(tmp); }
 }
 
 function safeEqualStr(a, b) {
@@ -154,6 +167,7 @@ export function createRemoteApproveServer({
   rateLimitWindowMs = DEFAULT_RATE_LIMIT_WINDOW_MS,
   nowFn = () => Date.now(),
   publicBaseUrl = null,
+  anchorLaunch = null,
 } = {}) {
   if (typeof dir !== 'string' || !dir) {
     throw Object.assign(Error('REMOTE_DIR_REQUIRED'), { code: 'REMOTE_DIR_REQUIRED' });
@@ -185,6 +199,21 @@ export function createRemoteApproveServer({
   safeMkdirSync(P.deniedTargets, { mode: 0o700 });
   safeMkdirSync(P.scratch, { mode: 0o700 });
   safeMkdirSync(remoteNoncesDir, { mode: 0o700 });
+  if (existsSync(P.hmacJournal) || existsSync(gateJournalSegmentsDir(P.hmacJournal))) checkGateHmacJournal(P, { full: true });
+  const anchor = openGateAnchor(dir, P, anchorLaunch);
+  // A workspace's cards are approved only against the pin that issued them, confirmed by the external anchor when there is one.
+  const cfg = loadGateConfig(dir);
+  const exec = remoteApprovalOf(cfg);
+  const namespace = exec ? NS_CALL : NS_REMOTE_APPROVE;
+  if (exec) {
+    const given = Buffer.isBuffer(allowedSignersBytes) && allowedSignersBytes.length ? allowedSignersBytes : allowedSignersPath ? readGateFile(allowedSignersPath, { max: 256 * 1024 }) : cfg.owner_signers_bytes;
+    if (!given.equals(cfg.owner_signers_bytes)) throw Object.assign(Error('REMOTE_SIGNERS_MISMATCH'), { code: 'REMOTE_SIGNERS_MISMATCH', detail: 'with remote_approval in gate.json only its owner_signers can approve' });
+    if ((krlPath !== null && krlPath !== exec.krl) || (revokedFingerprintsPath !== null && revokedFingerprintsPath !== exec.revoked) || revokedFingerprints !== null)
+      throw Object.assign(Error('REMOTE_REVOCATION_UNPINNED'), { code: 'REMOTE_REVOCATION_UNPINNED', detail: 'set krl and revoked_fingerprints under remote_approval in gate.json, so execution checks them too' });
+    allowedSignersBytes = cfg.owner_signers_bytes;
+    krlPath = exec.krl;
+    revokedFingerprintsPath = exec.revoked;
+  }
 
   // Load and validate allowed_signers into memory once at startup
   let signersBuf = null;
@@ -208,6 +237,7 @@ export function createRemoteApproveServer({
       throw Object.assign(Error('REMOTE_KRL_MISSING'), { code: 'REMOTE_KRL_MISSING' });
     }
     checkGatePath(krlPath, { kind: 'file', priv: false });
+    if (exec) checkRevocationFile(krlPath);
   }
 
   // Load revoked fingerprints
@@ -221,6 +251,7 @@ export function createRemoteApproveServer({
     if (!existsSync(revokedFingerprintsPath)) {
       throw Object.assign(Error('REMOTE_REVOKED_LIST_MISSING'), { code: 'REMOTE_REVOKED_LIST_MISSING' });
     }
+    if (exec) checkRevocationFile(revokedFingerprintsPath);
     const rawRev = readGateFile(revokedFingerprintsPath, { max: 256 * 1024, priv: false });
     for (const fp of parseRevokedFingerprints(rawRev)) revokedSet.add(fp);
   }
@@ -303,14 +334,7 @@ export function createRemoteApproveServer({
 
   function readPersistentTargetDeny(card) {
     if (!card || !card.server || !card.tool || !card.args_sha256) return null;
-    const h = deniedTargetHash(card.server, card.tool, card.args_sha256);
-    const f = join(P.deniedTargets, h + '.json');
-    if (!existsSync(f)) return null;
-    try {
-      return JSON.parse(readFileSync(f, 'utf8'));
-    } catch {
-      return { code: 'OWNER_DENIED', do_not_retry: true };
-    }
+    return readDeniedTarget(P, card.server, card.tool, card.args_sha256);
   }
 
   function inspectCard(cardId, nowMs) {
@@ -319,7 +343,12 @@ export function createRemoteApproveServer({
     if (!card || card.format !== CARD_FORMAT || card.card_id !== cardId) {
       return { state: 'not_found', status: 404, code: 'CARD_NOT_FOUND' };
     }
-    const denial = readDenial(P, cardId) ?? readPersistentTargetDeny(card);
+    let denial;
+    try {
+      denial = readDenial(P, cardId) ?? readPersistentTargetDeny(card);
+    } catch {
+      denial = { code: 'MCP_DENIAL_UNREADABLE', do_not_retry: true };   // unreadable: never approved
+    }
     if (denial) {
       return { state: 'denied', status: 409, code: 'OWNER_DENIED', card, denial };
     }
@@ -340,16 +369,38 @@ export function createRemoteApproveServer({
     return { state: 'pending', status: 200, card, expMs };
   }
 
+  function pinnedDoc(kind) {
+    const d = loadPinDoc(dir, cfg, kind);
+    if (anchor) return anchor.verifyPin(kind, d);
+    const m = d.ok ? pinAnchorMismatch(d.doc, null) : null;
+    return m ? { ok: false, code: m } : d;
+  }
+  const stamps = () => pinStamp(P) + '|' + pinStamp(P, 'http');
+  /** null when the card is bound to the pin in force, else {status, code} */
+  async function pinRefusal(card) {
+    const no = (code) => ({ status: /^ANCHOR_|MCP_HMAC_/.test(code) ? 503 : 409, code });
+    try {
+      if (anchor) await anchor.checkJournal();
+      const bad = await cardPinRefusal(dir, cfg, card, pinnedDoc);
+      if (bad) return no(bad);
+      if (!cardRecorded(P, cfg, card)) return no('MCP_CARD_NOT_RECORDED');
+      const why = exec ? remoteCardRefusal(cfg, card) : null;
+      return why ? no(why) : null;
+    } catch (e) {
+      return { status: 503, code: typeof e?.code === 'string' ? e.code : 'MCP_PIN_UNAVAILABLE' };
+    }
+  }
+
   function getOrCreateChallenge(card, expMs, nowMs) {
     const existing = activeChallenges.get(card.card_id);
-    if (existing && existing.expires_at_ms > nowMs) {
+    if (existing && existing.expires_at_ms > nowMs && existing.card_sha256 === sha256(cardBytes(card))) {
       const consumedPath = join(remoteNoncesDir, sha256(existing.challenge_nonce) + '.json');
       if (!existsSync(consumedPath)) return existing;
     }
     const challengeNonce = randomBytes(32).toString('hex');
     const challengeExpMs = Math.min(expMs, nowMs + challengeTtlMs);
     const challengeExpIso = new Date(challengeExpMs).toISOString();
-    const { statement, bytes, statement_sha256 } = buildRemoteApprovalStatement({
+    const { statement, bytes, statement_sha256 } = exec ? remoteCardStatement(card, challengeNonce, challengeExpIso) : buildRemoteApprovalStatement({
       card_id: card.card_id,
       server: card.server,
       tool: card.tool,
@@ -359,6 +410,7 @@ export function createRemoteApproveServer({
     });
     const ch = {
       card_id: card.card_id,
+      card_sha256: sha256(cardBytes(card)),
       challenge_nonce: challengeNonce,
       exact_statement: statement,
       statement_bytes: bytes,
@@ -385,10 +437,10 @@ export function createRemoteApproveServer({
       reason: String(reason ?? 'denied remotely').slice(0, 200),
       at,
     };
-    writePrivateFile(join(P.denied, card.card_id), JSON.stringify(denyRec, null, 2) + '\n', false);
+    writeDenialFile(P, join(P.denied, card.card_id), JSON.stringify(denyRec, null, 2) + '\n', { replace: true });
     const targetHash = deniedTargetHash(card.server, card.tool, card.args_sha256);
     const targetRec = { ...denyRec, target_hash: targetHash };
-    writePrivateFile(join(P.deniedTargets, targetHash + '.json'), JSON.stringify(targetRec, null, 2) + '\n', false);
+    writeDenialFile(P, join(P.deniedTargets, targetHash + '.json'), JSON.stringify(targetRec, null, 2) + '\n', { replace: true });
     activeChallenges.delete(card.card_id);
 
     appendGateHmacJournal(P, {
@@ -520,6 +572,8 @@ export function createRemoteApproveServer({
       }
 
       if (vr.action_type === 'approve') {
+        const pr = await pinRefusal(st.card);
+        if (pr) return sendJson(res, pr.status, { ok: false, code: pr.code }, effectiveHttps);
         // INVARIANT: Slack NEVER approves a card directly! Card stays pending.
         const ch = getOrCreateChallenge(st.card, st.expMs, nowMs);
         appendGateHmacJournal(P, {
@@ -543,9 +597,9 @@ export function createRemoteApproveServer({
           card_id: st.card.card_id,
           statement_sha256: ch.statement_sha256,
           challenge_nonce: ch.challenge_nonce,
-          namespace: NS_REMOTE_APPROVE,
+          namespace,
           submit_url: submitUrl,
-          sign_command: 'ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n ' + NS_REMOTE_APPROVE + ' statement-' + st.card.card_id + '.txt',
+          sign_command: 'ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n ' + namespace + ' statement-' + st.card.card_id + '.txt',
           text: 'Slack cannot approve actions directly. Sign the Exact Statement with your SSH key and submit the signature to ' + submitUrl + ' (statement_sha256: ' + ch.statement_sha256 + ').',
         }, effectiveHttps);
       }
@@ -603,6 +657,8 @@ export function createRemoteApproveServer({
       if (st.state === 'expired') return sendJson(res, 410, { ok: false, code: 'CARD_EXPIRED', status: 'expired' }, effectiveHttps);
       if (st.state === 'tampered') return sendJson(res, 409, { ok: false, code: 'CARD_TAMPERED' }, effectiveHttps);
 
+      const pr = await pinRefusal(st.card);
+      if (pr) return sendJson(res, pr.status, { ok: false, code: pr.code }, effectiveHttps);
       const ch = getOrCreateChallenge(st.card, st.expMs, nowMs);
       let safePreview = {};
       try { safePreview = summarizeArgsSafe(JSON.parse(st.card.preview)); } catch { safePreview = {}; }
@@ -619,12 +675,12 @@ export function createRemoteApproveServer({
           expires_at: st.card.expires_at,
           sanitized_args: safePreview,
         },
-        namespace: NS_REMOTE_APPROVE,
+        namespace,
         exact_statement: ch.exact_statement,
         statement_sha256: ch.statement_sha256,
         challenge_nonce: ch.challenge_nonce,
         challenge_expires_at: ch.expires_at,
-        sign_command: 'ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n ' + NS_REMOTE_APPROVE + ' statement-' + st.card.card_id + '.txt',
+        sign_command: 'ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n ' + namespace + ' statement-' + st.card.card_id + '.txt',
       }, effectiveHttps);
     }
 
@@ -694,8 +750,20 @@ export function createRemoteApproveServer({
         return sendJson(res, 409, { ok: false, code: 'STATEMENT_TAMPERED' }, effectiveHttps);
       }
 
+      const before = stamps();
+      const pr = await pinRefusal(st.card);
+      if (pr) return sendJson(res, pr.status, { ok: false, code: pr.code }, effectiveHttps);
+      // nothing awaits from here until the approval is recorded
+      const again = inspectCard(cardId, nowFn());
+      if (again.state !== 'pending') return sendJson(res, again.status, { ok: false, code: again.code }, effectiveHttps);
+      if (before !== stamps()) return sendJson(res, 409, { ok: false, code: 'MCP_PIN_STALE' }, effectiveHttps);
+      const ks = cardKillSwitch(dir, cfg, again.card);
+      if (ks) return sendJson(res, 409, { ok: false, code: ks }, effectiveHttps);
+      if (sha256(cardBytes(again.card)) !== ch.card_sha256 || activeChallenges.get(cardId) !== ch) return sendJson(res, 409, { ok: false, code: 'STATEMENT_TAMPERED' }, effectiveHttps);
+      if (ch.expires_at_ms <= nowFn()) return sendJson(res, 410, { ok: false, code: 'CHALLENGE_EXPIRED' }, effectiveHttps);
+
       // Independent cryptographic sshsig verification
-      const vr = verifyMultiApproverSshSig({
+      const vr = exec ? verifyRemoteCardSig(P, cfg, ch.statement_bytes, signature) : verifyMultiApproverSshSig({
         signersBytes: signersBuf,
         krlPath,
         revokedFingerprints: revokedSet,
@@ -747,6 +815,7 @@ export function createRemoteApproveServer({
 
       const approvalRecord = {
         card_id: cardId,
+        ...(exec ? { executable: true, challenge_nonce: ch.challenge_nonce, challenge_expires_at: ch.expires_at } : {}),
         status: 'APPROVED',
         server: st.card.server,
         tool: st.card.tool,
@@ -759,9 +828,10 @@ export function createRemoteApproveServer({
         channel: 'remote-web',
         verified_at: verifiedAt,
       };
+      checkGateHmacJournal(P);
       try {
-        writePrivateFile(join(P.cards, cardId + '.remote-approved.json'), JSON.stringify(approvalRecord, null, 2) + '\n', true);
-        writePrivateFile(join(P.cards, cardId + '.remote.sig'), signature.trim() + '\n', true);
+        writeAtomic(join(P.cards, cardId + '.remote.sig'), signature.trim() + '\n');
+        writeAtomic(join(P.cards, cardId + '.remote-approved.json'), JSON.stringify(approvalRecord, null, 2) + '\n');
       } catch (e) {
         if (e && e.code === 'EEXIST') {
           return sendJson(res, 409, { ok: false, code: 'CARD_ALREADY_APPROVED' }, effectiveHttps);
@@ -784,7 +854,9 @@ export function createRemoteApproveServer({
         outcome: 'APPROVED',
       });
 
-      return sendJson(res, 200, { ok: true, ...approvalRecord }, effectiveHttps);
+      if (anchor) await anchor.flush();
+      const { challenge_nonce: _n, ...shown } = approvalRecord;
+      return sendJson(res, 200, { ok: true, ...shown }, effectiveHttps);
     }
 
     // POST /v1/approvals/:id/deny
@@ -849,6 +921,10 @@ export function createRemoteApproveServer({
 
   return {
     async start() {
+      if (anchor) {
+        await anchor.anchorJournal();
+        for (const kind of ['mcp', 'http']) { const v = await pinnedDoc(kind); if (!v.ok && (v.code === 'MCP_PIN_ROLLED_BACK' || /^ANCHOR_/.test(v.code))) throw Object.assign(Error(v.code), { code: v.code, detail: 'the external anchor does not confirm the ' + kind + ' pin' }); }
+      }
       if (useTls) {
         const tlsOpts = {
           cert: Buffer.isBuffer(tlsCert) ? tlsCert : readFileSync(tlsCert),
@@ -888,6 +964,7 @@ export function createRemoteApproveServer({
         mtls: useMtls,
         token: bearerToken,
         csrfToken: expectedCsrf,
+        executable: !!exec,
       };
     },
     async stop() {
@@ -895,6 +972,7 @@ export function createRemoteApproveServer({
       const s = server;
       server = null;
       await new Promise((resolve) => s.close(() => resolve()));
+      if (anchor) await anchor.flush();
     },
     get token() { return bearerToken; },
     get csrfToken() { return expectedCsrf; },

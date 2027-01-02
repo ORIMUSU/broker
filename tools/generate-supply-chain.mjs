@@ -2,6 +2,7 @@
 // ORIMUSU Broker Stage C-5: Supply-Chain Traceability (CycloneDX 1.5 SBOM, SLSA v1.0 Provenance, Reproducible Tarball Verifier)
 // Zero external dependencies. Deterministic outputs with fixed SOURCE_DATE_EPOCH, uid=0/gid=0, sorted entries, gzip -n.
 // Usage: node tools/generate-supply-chain.mjs [--out-dir <dir>] [--verify-repro] [--conformance-sha <hex>] [--json]
+//        node tools/generate-supply-chain.mjs --write-repository-sbom
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -86,6 +87,96 @@ export function generateCycloneDxSbom(rootDir = ROOT) {
     sbom,
     external_runtime_dependencies: runtimeDeps.length,
     sbom_sha256: sha256Buf(Buffer.from(JSON.stringify(sbom, null, 2) + '\n', 'utf8')),
+  };
+}
+
+/**
+ * The inventory stored as sbom.json in the repository. It names no checksum digest, because SHA256SUMS covers this file.
+ * The release SBOM bound to SHA256SUMS is generateCycloneDxSbom().
+ */
+export function generateRepositorySbom(rootDir = ROOT) {
+  const root = resolve(rootDir);
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const runtimeDeps = Object.entries(pkg.dependencies || {});
+  const devDeps = Object.entries(pkg.devDependencies || {});
+  const ref = 'pkg:npm/' + pkg.name + '@' + pkg.version;
+  const npm = (scope) => ([name, version]) => ({
+    type: 'library',
+    'bom-ref': 'pkg:npm/' + name + '@' + version,
+    name,
+    version: String(version),
+    scope,
+    purl: 'pkg:npm/' + name + '@' + version,
+  });
+  const prop = (name, value) => ({ name: 'orimusu:' + name, value: String(value) });
+  const own = (path, type, description) => ({
+    type,
+    'bom-ref': 'file:' + path,
+    name: path,
+    description,
+    licenses: [{ license: { id: pkg.license } }],
+  });
+  const host = (name, scope, description) => ({
+    type: 'application',
+    'bom-ref': 'host:' + name,
+    name,
+    scope,
+    description,
+    properties: [prop('bundled', false)],
+  });
+  const components = [
+    ...runtimeDeps.map(npm('required')),
+    ...devDeps.map(npm('excluded')),
+    own('src/broker-peercred.c', 'file', 'C source of the peer credential helper, compiled by guard init'),
+    own('src/set-nondumpable.c', 'file', 'C source of the library that disables core dumps, compiled by guard init'),
+    own('src/actuators/git-credential-fd.sh', 'file', 'Shell credential helper for git.push over HTTPS'),
+    own('sdk/python/orimusu_broker.py', 'file', 'Python 3 client using only the standard library'),
+    own('tools/immune-approve.py', 'file', 'Python 3 signer-side approval tool using only the standard library'),
+    {
+      type: 'file',
+      'bom-ref': 'file:CODE_OF_CONDUCT.md',
+      name: 'CODE_OF_CONDUCT.md',
+      description: 'Adapted from the Contributor Covenant, version 2.1',
+      licenses: [{ license: { id: 'CC-BY-4.0' } }],
+      externalReferences: [{ type: 'website', url: 'https://www.contributor-covenant.org/version/2/1/code_of_conduct.html' }],
+    },
+    host('node', 'required', 'Node.js ' + pkg.engines.node),
+    host('git', 'required', 'git'),
+    host('ssh-keygen', 'required', 'OpenSSH ssh-keygen at /usr/bin/ssh-keygen'),
+    host('cc', 'required', 'C compiler used by guard init for the native helpers'),
+    host('python3', 'optional', 'Python 3 for the Python client, tools/immune-approve.py and the --ssh loopback demo'),
+    host('bwrap', 'optional', 'bubblewrap at /usr/bin/bwrap for the opt-in agent sandbox on Linux'),
+  ];
+  return {
+    bomFormat: 'CycloneDX',
+    specVersion: '1.5',
+    version: 1,
+    metadata: {
+      component: {
+        type: 'application',
+        'bom-ref': ref,
+        name: pkg.name,
+        version: pkg.version,
+        licenses: [{ license: { id: pkg.license } }],
+        purl: ref,
+        externalReferences: [
+          ...(pkg.repository?.url ? [{ type: 'vcs', url: pkg.repository.url }] : []),
+          ...(pkg.homepage ? [{ type: 'website', url: pkg.homepage }] : []),
+        ],
+      },
+      properties: [
+        prop('runtime-dependencies-count', runtimeDeps.length),
+        prop('dev-dependencies-count', devDeps.length),
+        prop('node-engine', pkg.engines.node),
+        prop('os', pkg.os.join(',')),
+        prop('build-step', 'none; guard init compiles the native helpers on the host'),
+        prop('third-party-notices', 'THIRD-PARTY-NOTICES.txt'),
+        prop('checksums', 'SHA256SUMS for the repository, SHA256SUMS.dist for the package'),
+        prop('container-image', 'deploy/docker/Dockerfile builds from node:22-bookworm-slim; no image is distributed'),
+      ],
+    },
+    components,
+    dependencies: [{ ref, dependsOn: components.filter((c) => c.scope !== 'excluded').map((c) => c['bom-ref']) }],
   };
 }
 
@@ -316,6 +407,11 @@ export function verifyReproducibleTarball({
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === '--write-repository-sbom') {
+    writeFileSync(join(ROOT, 'sbom.json'), JSON.stringify(generateRepositorySbom(ROOT), null, 2) + '\n', 'utf8');
+    process.stdout.write('wrote sbom.json\n');
+    process.exit(0);
+  }
   let outDir = null;
   let verifyRepro = false;
   let conformanceSha = null;

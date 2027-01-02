@@ -31,15 +31,17 @@ async function strict(declared,fileOwner){
     report:(r)=>{rows=r;return r.some((x)=>x.st==='FAIL')?1:0;},deps:{idOf,lstat:fileOwner===undefined?lstatSync:ownedBy(fileOwner)}});
   return {rc,rows,by:Object.fromEntries(rows.map((r)=>[r.name,r])),fails:rows.filter((r)=>r.st==='FAIL').map((r)=>r.name)};}
 const OWNED=['Broker config owner','Broker directory','socket directory','evidence key'];
+// actuator configs are owner-checked too, but only report a row when they fail
+const OWNED_FAILS=[...OWNED,'actuator config'];
 
 test('a declared Broker user that does not own the Broker files fails, naming the path, the expected user and the real owner uid (nobody)',async()=>{
   const d=await strict('nobody');   // the files really belong to the user running the test
   assert.equal(d.rc,1);assert.equal(d.by['separate OS user'].st,'PASS','the user exists and differs from this one: that alone proves nothing');
-  assert.deepEqual([...d.fails].sort(),[...OWNED].sort());
-  for(const n of OWNED){assert.match(d.by[n].msg,new RegExp('owned by uid '+me+', but the Broker user nobody is uid 65534'),n);assert.ok(d.by[n].msg.startsWith(ws+'/'),n+' names the path');assert.match(d.by[n].next,/chown nobody /,n);}
+  assert.deepEqual([...d.fails].sort(),[...OWNED_FAILS].sort());
+  for(const n of OWNED_FAILS){assert.match(d.by[n].msg,new RegExp('owned by uid '+me+', but the Broker user nobody is uid 65534'),n);assert.ok(d.by[n].msg.startsWith(ws+'/'),n+' names the path');assert.match(d.by[n].next,/chown nobody /,n);}
 });
 test('a declared Broker user that does not own the Broker files fails (daemon)',async()=>{
-  const d=await strict('daemon');assert.equal(d.rc,1);assert.equal(d.by['separate OS user'].st,'PASS');assert.deepEqual([...d.fails].sort(),[...OWNED].sort());
+  const d=await strict('daemon');assert.equal(d.rc,1);assert.equal(d.by['separate OS user'].st,'PASS');assert.deepEqual([...d.fails].sort(),[...OWNED_FAILS].sort());
   assert.match(d.by['evidence key'].msg,/the Broker user daemon is uid 1/);
 });
 test('the files belong to the declared separate Broker user: every check passes',async()=>{
@@ -48,7 +50,7 @@ test('the files belong to the declared separate Broker user: every check passes'
   for(const n of OWNED)assert.equal(d.by[n].st,'PASS',n);
 });
 test('the files belong to another user than the declared one: fails even though both users are real',async()=>{
-  const d=await strict('otherbroker',54321);assert.equal(d.rc,1);assert.deepEqual([...d.fails].sort(),[...OWNED].sort());
+  const d=await strict('otherbroker',54321);assert.equal(d.rc,1);assert.deepEqual([...d.fails].sort(),[...OWNED_FAILS].sort());
   assert.match(d.by['Broker directory'].msg,/owned by uid 54321, but the Broker user otherbroker is uid 54322/);
 });
 test('root, the user running the check, and a user that does not exist fail as before',async()=>{
@@ -73,6 +75,6 @@ test('through the guard command: a real nobody (or daemon) that owns nothing her
     writeFileSync(gj,JSON.stringify({...JSON.parse(orig),profile:'strict',broker_user:bu}),{mode:0o600});
     const r=guard('doctor','--profile','strict','--dir',ws,'--json');const o=JSON.parse(r.out);
     assert.equal(r.rc,1,bu);assert.equal(o.checks.find((c)=>c.name==='separate OS user').st,'PASS',bu);
-    for(const n of OWNED){const c=o.checks.find((x)=>x.name===n);assert.equal(c.st,'FAIL',bu+' '+n);assert.match(c.msg,new RegExp('the Broker user '+bu+' is uid '+u.stdout.trim()),n);}}}
+    for(const n of OWNED_FAILS){const c=o.checks.find((x)=>x.name===n);assert.equal(c.st,'FAIL',bu+' '+n);assert.match(c.msg,new RegExp('the Broker user '+bu+' is uid '+u.stdout.trim()),n);}}}
   finally{writeFileSync(gj,orig,{mode:0o600});}
 });

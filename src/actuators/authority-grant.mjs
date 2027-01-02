@@ -8,8 +8,10 @@
 // one line built here from those values; the bind signs target, principal, sorted scopes and ttl.
 // POST /v1/grants (Idempotency-Key = the attempt id) -> {id:"grant_...", ...}. Whatever secret the API returns (a key, a token) is
 // DROPPED here: it never reaches the journal, the Broker answer, the Guard or an MCP client. Only the grant id is kept.
+import {unsent,builtin} from './unsent.mjs';
 import {createHash} from 'node:crypto';
 import {readFileSync,lstatSync} from 'node:fs';
+import {actuatorConfig} from './config.mjs';
 import {join,isAbsolute} from 'node:path';
 import {canonicalScopes,grantLine} from '../actuator-lines.mjs';
 const sha=(s)=>createHash('sha256').update(s).digest('hex');
@@ -18,7 +20,7 @@ export const meta=Object.freeze({op_kind:'authority.grant',reversible:false,wide
 export const HARD_MAX_TTL_SECONDS=30*24*3600;
 const TARGET=/^(iam|oauth|apikey):([A-Za-z0-9._\/-]{1,128})$/, PRINCIPAL=/^[A-Za-z0-9._@:\/+-]{1,128}$/, SCOPE=/^[A-Za-z0-9._:\/-]{1,64}$/, REC=/^grant_[A-Za-z0-9]{1,64}$/;
 function conf(ctx){let c=ctx&&ctx.config&&typeof ctx.config.api_base==='string'?ctx.config:null;
-  if(!c){try{c=JSON.parse(readFileSync(join(process.cwd(),'actuator-config','authority.grant.json'),'utf8'));}catch{return null;}}
+  if(!c){c=actuatorConfig('authority.grant',null);if(!c)return null;}
   let u;try{u=new URL(c.api_base);}catch{return null;}if(u.protocol!=='http:'||u.hostname!=='127.0.0.1'||u.pathname!=='/'||u.search||u.hash)return null;
   if(typeof c.token_path!=='string'||!isAbsolute(c.token_path)||!c.targets||typeof c.targets!=='object'||Array.isArray(c.targets))return null;
   let st;try{st=lstatSync(c.token_path);}catch{return null;}if(!st.isFile()||(st.mode&0o077)||st.uid!==process.getuid())return null;
@@ -43,7 +45,7 @@ export function resolveTarget(req,ctx){const c=conf(ctx);if(!c)return {ok:false,
     body:{content:line,target_type:type,name,principal:a.principal,scopes,ttl_seconds:a.ttl_seconds},
     body_digest:sha(JSON.stringify(['authority.grant',type,name,a.principal,scopes,a.ttl_seconds])),deny_key:sha(JSON.stringify([a.target,a.principal,scopes,a.ttl_seconds])),
     bind:{target_id:a.target,principal:a.principal,scopes,ttl_seconds:a.ttl_seconds,api_base:c.base}}};}
-export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'AUTHORITY_NOT_READY'};const b=plan.body;
+export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return unsent({outcome:'NOT_SENT',record_ref:null,claims:{},code:'AUTHORITY_NOT_READY'});const b=plan.body;
   let r;try{r=await call(c,'POST','/v1/grants',{target_type:b.target_type,target_id:b.name,principal:b.principal,scopes:b.scopes,ttl_seconds:b.ttl_seconds},key);}
   catch{return {outcome:'UNKNOWN',record_ref:null,claims:{},code:'AUTHORITY_NO_ANSWER'};}
   // only the grant id leaves this function; the rest of the answer (including any issued secret) is dropped here
@@ -51,6 +53,7 @@ export async function execute(plan,key,ctx){const c=conf(ctx);if(!c)return {outc
   if(id)return {outcome:'DELIVERED',record_ref:id,claims:{principal:b.principal,scopes_sha256:scopesSha(b.scopes)},detail:{http_status:200}};
   if(status===200||status>=500||status<200)return {outcome:'UNKNOWN',record_ref:null,claims:{},code:status===200?'AUTHORITY_ANSWER_BAD':'AUTHORITY_5XX',detail:{http_status:status}};   // it may have granted
   return {outcome:'NOT_SENT',record_ref:null,claims:{},code:'AUTHORITY_REFUSED',detail:{http_status:status}};}
+builtin(meta.op_kind,execute);
 export async function verify(rc,ctx){const c=conf(ctx);if(!c)return {reachable:false,found:false,observed:{}};if(!rc||typeof rc.record_ref!=='string'||!REC.test(rc.record_ref))return {reachable:true,found:false,observed:{}};
   let r;try{r=await call(c,'GET','/v1/grants/'+rc.record_ref);}catch{return {reachable:false,found:false,observed:{}};}
   if(r.status!==200||!r.j||typeof r.j.principal!=='string'||!Array.isArray(r.j.scopes))return {reachable:true,found:false,observed:{}};

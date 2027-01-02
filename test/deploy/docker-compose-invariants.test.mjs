@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isSecretEnvKey } from '../../src/deploy/strict-preflight.mjs';
@@ -24,7 +24,8 @@ function extractServiceBlock(yamlText, serviceName) {
 
 test('Dockerfile enforces non-root dedicated UID, openssh-client, selective COPY, and non-secret HEALTHCHECK', () => {
   const df = readFileSync(join(DOCKER_DIR, 'Dockerfile'), 'utf8');
-  const di = readFileSync(join(DOCKER_DIR, '.dockerignore'), 'utf8');
+  const di = readFileSync(join(DOCKER_DIR, 'Dockerfile.dockerignore'), 'utf8');
+  for (const [, src] of df.matchAll(/^COPY\s+(?:--\S+\s+)*(\S+)/gm)) assert.ok(existsSync(join(ROOT, src)), 'Dockerfile copies an existing path: ' + src);
 
   assert.match(df, /^USER\s+10001:10001$/m, 'Dockerfile must switch to fixed non-root UID:GID 10001:10001');
   assert.doesNotMatch(df, /^USER\s+(root|0)(:0)?$/m, 'Dockerfile must never end as root');
@@ -62,18 +63,22 @@ test('docker-compose.strict.yml enforces read_only, cap_drop ALL, no-new-privile
   assert.ok(agentUid > 0, 'agent UID must be non-root');
   assert.notEqual(brokerUid, agentUid, 'broker and agent must use distinct UIDs');
 
-  // Broker mounts 0400 Docker secrets
-  assert.match(broker, /^\s+secrets:$/m, 'broker must mount secrets via Docker secrets');
-  assert.match(broker, /source:\s*broker_hmac_key/, 'broker must mount broker_hmac_key');
-  assert.match(broker, /source:\s*allowed_signers/, 'broker must mount allowed_signers');
-  assert.match(broker, /source:\s*service_credentials/, 'broker must mount service_credentials');
-  assert.match(broker, /mode:\s*0400/, 'broker secrets must be mode 0400');
+  assert.match(broker, /- \.\/secrets:\/run\/credentials:ro/, 'broker mounts its credentials read-only');
+  assert.match(broker, /- \.\/executor:\/opt\/orimusu-executor:ro/, 'broker mounts its executor read-only');
+  const cmd = (blk) => JSON.parse(blk.match(/^\s+command: (\[.*\])$/m)[1]);
+  const df = JSON.parse(readFileSync(join(DOCKER_DIR, 'Dockerfile'), 'utf8').match(/^CMD (\[.*\])$/m)[1]);
+  assert.deepEqual(cmd(broker), df);
+  const channel = extractServiceBlock(yml, 'channel');
+  assert.deepEqual(cmd(channel).slice(0, 3), ['http-relay', '--channel-dir', '/run/orimusu-broker']);
+  assert.match(channel, /network_mode: "service:agent"/);
+  for (const blk of [broker, agent, channel]) assert.match(blk, /group_add:\n\s+- "10003"/);
+  assert.doesNotMatch(channel, /broker_state|credentials|executor/);
 
   // Agent MUST have zero secrets and zero access to broker_state (strip comments first)
   const agentNoComments = agent.split(/\r?\n/).filter((l) => !l.trim().startsWith('#')).join('\n');
   assert.doesNotMatch(agentNoComments, /^\s+secrets:/m, 'agent must have zero secrets declarations');
   assert.doesNotMatch(agentNoComments, /broker_state/, 'agent must never mount broker_state');
-  assert.doesNotMatch(agentNoComments, /\/run\/secrets/, 'agent must never mount /run/secrets');
+  assert.doesNotMatch(agentNoComments, /\/run\/credentials|secrets|executor/, 'agent must never mount credentials or the executor');
   assert.doesNotMatch(agentNoComments, /allowed_signers|hmac_key|service_credentials/, 'agent must not reference broker secrets');
 });
 

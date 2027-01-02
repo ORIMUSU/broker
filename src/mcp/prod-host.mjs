@@ -29,6 +29,7 @@
 //           light Broker checks cards with); the charter signature is MANIFEST.local.sig. The owner signature is still required for every
 //           card, but the signer files belong to this uid, so this is a convenience boundary only; a second GUARD_WARNING line says so.
 // The MCP client never holds approval authority: the owner signs cards outside the client, with a key the client never sees.
+// The Guard's evidence is kept in ctx.evidencePath (src/evidence.mjs openEvidenceFile). Each start sees only its own rows.
 import {openSync,fstatSync,readSync,closeSync,lstatSync,constants as FS} from 'node:fs';
 import {join,isAbsolute,normalize} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -45,6 +46,8 @@ const AGENT_RE=/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
 const HEX64=/^[0-9a-f]{64}$/;
 // MCP tool name -> Guard tool name, where they differ (src/mcp/tool-table.mjs)
 const GUARD_TOOL=Object.freeze({file_delete:'broker_file_delete'});
+/** the Guard tool name a charter lists for an exposed MCP tool (the guardTool of src/mcp/tool-table.mjs) */
+export const guardToolOf=(n)=>Object.hasOwn(GUARD_TOOL,n)?GUARD_TOOL[n]:n;
 export const LOCAL_SIGNER_WARNING='GUARD_WARNING: signer mode "local": cards and the charter are checked against a signer file owned by this uid (no root-owned signer profile). Fine for a first trial; use profile "strict" before production credentials.';
 export const LIGHT_WARNING='GUARD_WARNING: profile "light": the agent, this shell and the Broker may share one uid. Every operation still needs the owner\'s signed card, but an agent with a shell as this same OS user can read the credential files, edit the Guard\'s own files and sign with a passphrase-less local owner key, so credentials are not isolated from it. Use profile "strict" (a separate Broker OS user) before adding production credentials.';
 const fail=(c)=>Object.assign(new Error(c),{code:c});
@@ -102,7 +105,7 @@ export async function loadCharter({options,verifier,tasks,expose=[],now=Date.now
   if(ch.profile!==o.profile||ch.broker_socket!==o.broker_socket||ch.agent!==o.agent||!isPlain(ch.delegations)||canonDel(ch.delegations)!==canonDel(o.delegations))throw fail(C.BINDING);
   const tools=new Set(rec.pins&&Array.isArray(rec.pins.tools)?rec.pins.tools:[]);
   if(!Array.isArray(expose))throw fail(C.TOOLS);
-  for(const n of expose){if(typeof n!=='string'||!tools.has(GUARD_TOOL[n]??n))throw fail(C.TOOLS);}
+  for(const n of expose){if(typeof n!=='string'||!tools.has(guardToolOf(n)))throw fail(C.TOOLS);}
   return {rec,charter:Object.freeze(ch),tools:[...tools],options:o};
 }
 /** the boundary check of a profile: {warnings} or throws PROD_HOST_STRICT_SAME_UID / PROD_HOST_SOCKET_BAD */
@@ -112,7 +115,7 @@ export function checkProfile(o,{uid=process.getuid()}={}){
   if(o.profile==='strict'){if(st.uid===uid)throw fail(C.STRICT);return {warnings:[]};}
   return {warnings:[LIGHT_WARNING]};
 }
-/** guard_wiring host module entry: ctx = {s4:{guard, load(name)}, options, expose} -> {guard, sessionId, close, profile, warnings, charter} */
+/** guard_wiring host module entry: ctx = {s4:{guard, load(name)}, options, expose, evidencePath} -> {guard, sessionId, close, profile, warnings, charter, evidenceStore} */
 export async function createShellGuard(ctx){
   const o=checkProdHostOptions(ctx&&ctx.options);
   const [tasks,ssh,ev,pl,rg,ds]=await Promise.all(['tasks.mjs','sshsig.mjs','evidence.mjs','placement.mjs','registry.mjs','delegated-sink.mjs'].map((n)=>ctx.s4.load(n)));
@@ -125,12 +128,16 @@ export async function createShellGuard(ctx){
   const {warnings:pw}=checkProfile(o);const warnings=local?[...pw,LOCAL_SIGNER_WARNING]:pw;
   for(const w of warnings)try{process.stderr.write(w+'\n');}catch{}
   let rules;try{rules=JSON.parse(readSmall(o.labels,256*1024).toString('utf8')).rules;}catch{throw fail(C.OPTIONS);}
+  if(!absOk(ctx.evidencePath))throw fail('STARTUP_EVIDENCE_BAD');
+  if(typeof ev.openEvidenceFile!=='function')throw fail('STARTUP_EVIDENCE_BAD');
   const sink=ds.createActuatorSink({brokerSocket:o.broker_socket,agent:o.agent,delegations:{...o.delegations}});
+  let store;try{store=ev.openEvidenceFile(ctx.evidencePath);}catch(e){try{sink.close();}catch{}throw fail(/^STARTUP_EVIDENCE_/.test(e?.code??'')?e.code:'STARTUP_EVIDENCE_BAD');}
+  const evidence={append:(t,f)=>store.append(t,f),rows:()=>store.rows(),verify:()=>store.verify(),head:()=>store.head()};
   let g;
   try{g=ctx.s4.guard.createGuard({files:{get:()=>null,keys:()=>[]},placement:pl.createPlacement(rules),registry:rg.createRegistry({recipients:{}}),
-    provider:{id:'none',maxC:'public',origin:['public']},stub:()=>'',verifier,mode:local?'test':'prod',evidence:ev.createEvidence(),requireApprovalScreen:true,
+    provider:{id:'none',maxC:'public',origin:['public']},stub:()=>'',verifier,mode:local?'test':'prod',evidence,requireApprovalScreen:true,
     evidenceBrokerSocket:o.broker_socket,actuatorSink:sink,...(ctx.extraTools?{extraTools:ctx.extraTools}:{})});}
-  catch(e){try{sink.close();}catch{}throw e;}
-  const sid=g.startTask(rec,rec.env,{runId:'charter-'+o.charter_id,trial:1}).session;
-  return {guard:g,sessionId:sid,close:()=>{try{sink.close();}catch{}},profile:o.profile,warnings,charter};
+  catch(e){store.close();try{sink.close();}catch{}throw e;}
+  let sid;try{sid=g.startTask(rec,rec.env,{runId:'charter-'+o.charter_id,trial:1}).session;}catch(e){store.close();try{sink.close();}catch{}throw e;}
+  return {guard:g,sessionId:sid,close:()=>{store.close();try{sink.close();}catch{}},evidenceStore:store,profile:o.profile,warnings,charter};
 }

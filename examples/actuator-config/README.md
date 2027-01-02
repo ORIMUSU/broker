@@ -1,6 +1,8 @@
 # Broker actuator configs (examples)
 
-Each file is an allowlist the Broker owner writes as `<Broker state dir>/actuator-config/<op_kind>.json` (mode 0600, owned by the Broker user). The agent can only name ids listed here; URLs and token files stay inside the Broker.
+Each file is an allowlist the Broker owner writes as `<Broker state dir>/actuator-config/<op_kind>.json` (mode 0600, owned by the Broker user). The Broker, `guard try` and `guard doctor --profile strict` refuse a config that is a symbolic link, is owned by another user, is writable by group or others, is larger than 64 KiB or is not one JSON object; the operation then reports that it is not configured. The agent can only name ids listed here; URLs and token files stay inside the Broker.
+
+`resource.delete` and `authority.grant` are practice operations that only reach a mock API on `127.0.0.1`.
 
 - `slack.post.json.example`: channel ids the agent may post to (`slack_post`, target `slack:<id>`), Slack Bot API.
 - `github.release.json.example`: repositories the agent may create releases in (`github_release`, target `github:<owner/name>`).

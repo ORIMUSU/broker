@@ -160,3 +160,18 @@ test('Broker journal + approval-receiver journal together: an approval through t
   const r=run('--json','--now','2026-12-11T12:00:00Z',d);assert.equal(r.rc,0,r.err);const j=JSON.parse(r.out);
   assert.equal(j.decisions.APPROVE,1);assert.equal(j.cards.total,1);assert.equal(j.inputs.journal_rows,4);
 });
+
+test('--prometheus and --otlp print the same figures and leak none of the rows',()=>{
+  const d=fixture();const m=JSON.parse(run('--json','--now',NOW,d).out);
+  const p=run('--prometheus','--now',NOW,d);assert.equal(p.rc,0,p.err);assert.deepEqual(leak(p.out),[]);
+  const got=new Map();for(const l of p.out.trim().split('\n')){if(l.startsWith('# ')){assert.match(l,/^# (HELP|TYPE) orimusu_broker_\w+ .+$/);continue;}
+    const x=/^(orimusu_broker_\w+)(?:\{([a-z]+="[^"]*")\})? (-?[0-9.e+-]+)$/.exec(l);assert.ok(x,l);got.set(x[1]+(x[2]?':'+x[2].split('"')[1]:''),Number(x[3]));}
+  assert.equal(got.get('orimusu_broker_cards'),m.cards.total);assert.equal(got.get('orimusu_broker_cards_by_op:unknown'),1);
+  assert.equal(got.get('orimusu_broker_decisions:DENY'),m.decisions.DENY);assert.equal(got.get('orimusu_broker_approval_latency_ms:p95'),m.approval_latency_ms.p95);
+  const o=run('--otlp','--now',NOW,d);assert.equal(o.rc,0,o.err);assert.deepEqual(leak(o.out),[]);
+  const pts=new Map();for(const s of JSON.parse(o.out).resourceMetrics[0].scopeMetrics[0].metrics)for(const q of s.gauge.dataPoints){assert.equal(q.timeUnixNano,String(Date.parse(NOW))+'000000');
+    pts.set(s.name+(q.attributes.length?':'+q.attributes[0].value.stringValue:''),Number(q.asInt??q.asDouble));}
+  assert.deepEqual(pts,got);
+  const two=run('--json','--otlp',d);assert.equal(two.rc,2);assert.match(two.err,/Next step/);
+  const e=join(base,'none.jsonl');writeFileSync(e,'');const r0=run('--prometheus',e);assert.equal(r0.rc,0,r0.err);assert.ok(!/null|NaN/.test(r0.out));
+});

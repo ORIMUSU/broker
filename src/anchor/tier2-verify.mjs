@@ -10,7 +10,7 @@
 // confirmation the sink has no record of), ANCHOR_RECEIPT_INVALID, ANCHOR_BODY_BAD, WITNESS_* (the witness directory), ANCHOR_GIT_UNREADABLE.
 import {spawnSync} from 'node:child_process';
 import {readWitnessLog} from './witness.mjs';
-import {openWitness,checkWitnessReceipt} from './witness-server.mjs';
+import {openWitness,checkWitnessReceipt,keyIdOf} from './witness-server.mjs';
 import {parseAnchorFile} from './git-sink.mjs';
 const ZERO='0'.repeat(64);
 const no=(code,extra={})=>({ok:false,code,...extra});
@@ -27,10 +27,11 @@ export function verifyWitnessDir({dir,key,journal,macs,claims,receipt}){
   const O=openWitness(dir,{readOnly:true});   // never writes; a state one record behind (the crash window) is reported as it is
   if(!O.ok)return no(O.code);
   if(!key.equals(O.key))return no('WITNESS_KEY_BAD');
-  const L=readWitnessLog({dir,key});if(!L.ok)return no('WITNESS_LOG_BAD');
+  const L=readWitnessLog({dir,key,epochs:O.epochs});if(!L.ok)return no('WITNESS_LOG_BAD');
   const recs=L.rows.filter((r)=>r.journal===journal);
   const c=coverage(recs,macs,claims);if(!c.ok)return c;
-  if(receipt!==undefined&&!checkWitnessReceipt(key,receipt,L.rows))return no('ANCHOR_RECEIPT_INVALID');
+  const rk=O.epochs&&receipt?O.epochs.list.find((e)=>keyIdOf(e.key)===receipt.witness_key_id)?.key??key:key;
+  if(receipt!==undefined&&!checkWitnessReceipt(rk,receipt,L.rows))return no('ANCHOR_RECEIPT_INVALID');
   const last=recs.at(-1)??null;
   return {ok:true,records:recs.length,seq:last?last.seq:null,behind:last?macs.length-last.seq:null,wseq:L.rows.length,key_id:O.key_id};}
 const GENV={PATH:'/usr/bin:/bin',HOME:'/nonexistent',XDG_CONFIG_HOME:'/nonexistent',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',LC_ALL:'C'};

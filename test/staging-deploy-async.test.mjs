@@ -345,7 +345,7 @@ test('Phase 2 E2E: async staging deploy lifecycle (started -> running -> succeed
       'approve', '--socket', aSock, '--pending-id', pid1, '--key', K.ownerKey, '--ns', 'immune-guard-test-v1', '--confirm', 'deploy:staging',
     ]);
     assert.equal(ap1.rc, 0, 'approve1 failed: ' + ap1.out + ' ' + ap1.err);
-    assert.equal(ap1.out.trim(), 'started', ap1.out);
+    assert.match(ap1.out.trim(), /^started\nStarted \(attempt [0-9a-f]{12}\): read-back pending\.$/, ap1.out);
 
     // Poll 1: guard_status -> running (verification PENDING)
     const st1a = parseSc(await mcp.req(++rpcId, 'tools/call', { name: 'guard_status', arguments: { pending_id: pid1 } }));
@@ -390,7 +390,7 @@ test('Phase 2 E2E: async staging deploy lifecycle (started -> running -> succeed
       'approve', '--socket', aSock, '--pending-id', pid2, '--key', K.ownerKey, '--ns', 'immune-guard-test-v1', '--confirm', 'deploy:staging',
     ]);
     assert.equal(ap2.rc, 0, 'approve2 failed: ' + ap2.out + ' ' + ap2.err);
-    assert.equal(ap2.out.trim(), 'started');
+    assert.match(ap2.out.trim(), /^started\nStarted \(attempt [0-9a-f]{12}\): read-back pending\.$/);
 
     // Poll 1 -> running
     const st2a = parseSc(await mcp.req(++rpcId, 'tools/call', { name: 'guard_status', arguments: { pending_id: pid2 } }));
@@ -426,7 +426,7 @@ test('Phase 2 E2E: async staging deploy lifecycle (started -> running -> succeed
       'approve', '--socket', aSock, '--pending-id', pid3, '--key', K.ownerKey, '--ns', 'immune-guard-test-v1', '--confirm', 'deploy:staging',
     ]);
     assert.equal(ap3.rc, 0, ap3.err);
-    assert.equal(ap3.out.trim(), 'started');
+    assert.match(ap3.out.trim(), /^started\nStarted \(attempt [0-9a-f]{12}\): read-back pending\.$/);
 
     const st3a = parseSc(await mcp.req(++rpcId, 'tools/call', { name: 'guard_status', arguments: { pending_id: pid3 } }));
     assert.equal(st3a.status, 'running');
@@ -456,7 +456,7 @@ test('Phase 2 E2E: async staging deploy lifecycle (started -> running -> succeed
       'approve', '--socket', aSock, '--pending-id', pid4, '--key', K.ownerKey, '--ns', 'immune-guard-test-v1', '--confirm', 'deploy:staging',
     ]);
     assert.equal(ap4.rc, 0, ap4.err);
-    assert.equal(ap4.out.trim(), 'started');
+    assert.match(ap4.out.trim(), /^started\nStarted \(attempt [0-9a-f]{12}\): read-back pending\.$/);
 
     const st4a = parseSc(await mcp.req(++rpcId, 'tools/call', { name: 'guard_status', arguments: { pending_id: pid4 } }));
     assert.equal(st4a.status, 'running');

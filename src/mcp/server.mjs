@@ -26,6 +26,7 @@ const isObj=(v)=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const validId=(id)=>(typeof id==='string'&&id.length>=1&&id.length<=256)||(typeof id==='number'&&Number.isSafeInteger(id));
 const rpcErr=(id,code,dataCode)=>({jsonrpc:'2.0',id:validId(id)?id:null,error:{code,message:MESSAGES[code]??'Error',...(dataCode?{data:{code:dataCode}}:{})}});
 const rpcOk=(id,result)=>({jsonrpc:'2.0',id,result});
+const seen=(r)=>({...(r.attempt_ref?{attempt_ref:r.attempt_ref}:{}),...(r.verification?{verification:r.verification}:{})});
 function onlyKeys(o,allowed){for(const k of Object.keys(o))if(!allowed.includes(k))return false;return true;}
 /**
  * @param {object} o
@@ -79,8 +80,8 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
       if(res&&res.__timeout===true)return {state:'unknown',code:'GUARD_CALL_TIMEOUT'};
       const c=interpretGuardResult(res,{entry,args:gargs,now,grantId});
       if(c.kind==='refused')return {state:'refused',code:c.code};
-      if(c.kind==='executed')return {state:'executed',record_ref:c.attemptRef};   // logged git.push: the Broker ran it without a card
-      if(c.kind==='unknown')return {state:'unknown',code:c.code,record_ref:c.attemptRef};
+      if(c.kind==='executed')return {state:'executed',record_ref:c.attemptRef,attempt_ref:c.attemptRef,verification:c.verification};   // logged git.push: the Broker ran it without a card
+      if(c.kind==='unknown')return {state:'unknown',code:c.code,record_ref:c.attemptRef,attempt_ref:c.attemptRef,verification:c.verification};
       if(c.kind==='latch'){latch(c.code);return {state:'refused',code:c.code};}
       if(c.kind==='bad_card'){
         // F-06: a card whose nonce cannot be read cannot be withdrawn; the shell cannot know it is gone -> latch.
@@ -97,8 +98,8 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
     const r=got.record;
     if(!r)return toolResult({status:'refused',code:'INTERNAL',tool:entry.name});
     if(r.state==='pending')return toolResult({status:'pending_approval',pending_id:r.id,tool:entry.name,expires_at:r.expires_at,duplicate:got.duplicate});
-    if(r.state==='unknown')return toolResult({status:'unknown',code:r.code,pending_id:r.id,tool:entry.name});
-    if(r.state==='executed')return toolResult({status:'executed',pending_id:r.id,tool:entry.name,record_ref:r.record_ref??undefined});
+    if(r.state==='unknown')return toolResult({status:'unknown',code:r.code,pending_id:r.id,tool:entry.name,...seen(r)});
+    if(r.state==='executed')return toolResult({status:'executed',pending_id:r.id,tool:entry.name,record_ref:r.record_ref??undefined,...seen(r)});
     return toolResult({status:'refused',code:r.code??'REFUSED',tool:entry.name});
   }
 
@@ -118,7 +119,7 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
       if(st===false)store.markNotPending(r);
       else if(st!==true)return toolResult({pending_id:r.id,tool:r.tool,status:'unknown',code:'PENDING_STATE_UNKNOWN'});
     }
-    const base={pending_id:r.id,tool:r.tool};
+    const base={pending_id:r.id,tool:r.tool,...(r.attempt_ref?{attempt_ref:r.attempt_ref}:{})};
     if((r.state==='started'||r.state==='running')&&typeof pollJobStatus==='function'&&r.request_id&&r.op_kind){
       let ps=null;try{ps=pollJobStatus({request_id:r.request_id,op_kind:r.op_kind});}catch{ps=null;}
       if(!ps||ps.ok!==true)return toolResult({...base,status:'unknown',code:ps&&typeof ps.error==='string'?ps.error:'JOB_STATUS_UNAVAILABLE',job_id:r.job_id??undefined,verification:'UNREACHABLE'});
@@ -161,9 +162,9 @@ export function createMcpServer({host,table,now=Date.now,guardTimeoutMs=DEFAULT_
       case 'succeeded':return toolResult({...base,status:'succeeded',...(r.asyncFinal??{job_id:r.job_id??undefined,record_ref:r.record_ref??undefined})});
       case 'mismatch':return toolResult({...base,status:'mismatch',code:r.code??'ARTIFACT_SHA_MISMATCH',...(r.asyncFinal??{job_id:r.job_id??undefined,record_ref:r.record_ref??undefined})});
       case 'failed':return toolResult({...base,status:'failed',code:r.code??'JOB_FAILED',...(r.asyncFinal??{job_id:r.job_id??undefined,record_ref:r.record_ref??undefined})});
-      case 'executed':return toolResult({...base,status:'executed',record_ref:r.record_ref??undefined});
+      case 'executed':return toolResult({...base,status:'executed',record_ref:r.record_ref??undefined,...seen(r)});
       case 'refused':return toolResult({...base,status:'refused',code:r.code??'REFUSED'});
-      case 'unknown':return toolResult({...base,status:'unknown',code:r.code??'UNKNOWN_DELIVERY'});
+      case 'unknown':return toolResult({...base,status:'unknown',code:r.code??'UNKNOWN_DELIVERY',...seen(r)});
       case 'expired':return toolResult({...base,status:'expired',code:'APPROVAL_EXPIRED'});
       default:return toolResult({...base,status:'not_pending',code:r.code??'OUTCOME_NOT_OBSERVED'});
     }

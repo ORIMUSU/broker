@@ -1,6 +1,6 @@
 // guard journal policy: the policy changes the Broker journaled (delegations file, Broker settings at start, grants issued and revoked),
 // with the chain check of the whole journal first. Read only. Times are shown with this machine's UTC offset.
-import {existsSync,readFileSync} from 'node:fs';
+import {existsSync,lstatSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {isoLocal} from './guard-mcp-cards.mjs';
@@ -31,3 +31,48 @@ export function journalPolicy(v,{fail,say,wsDir,readWorkspace,paths,ROOT}){
   if(!rows.length)say('no policy changes journaled yet');for(const x of rows)for(const l of lines(x))say(l);
   say('who: the OS user and program this machine saw (for a delegations file edit, the file owner), not a person');
   return chain.ok?0:1;}
+
+/** guard journal gate: verify the HMAC journal that the MCP gate and the HTTP surface share. Read only. */
+export async function journalGate(v,{fail,say,wsDir}){
+  const [{gatePaths},{inspectGateHmacJournal}]=await Promise.all([import('../mcp/generic-gate.mjs'),import('../mcp/gate-hmac-journal.mjs')]);
+  const d=wsDir(v);const P=gatePaths(d);
+  if(!existsSync(P.g))fail('GUARD_JOURNAL_MISSING','there is no MCP gate in '+d+' (guard mcp wrap-config makes one)');
+  const {unfinished,present,...chain}=inspectGateHmacJournal(P);
+  if(v.json){say(JSON.stringify({at:isoLocal(),journal:P.hmacJournal,present,chain,unfinished}));return chain.ok?0:1;}
+  say('gate journal '+P.hmacJournal);
+  if(!present){say('none yet (the MCP gate and guard http-serve write it)');return 0;}
+  if(!chain.ok){say('journal check FAILED ('+chain.code+(chain.bad_seq?' at entry '+chain.bad_seq:'')+'): keep the file as it is for review; run this as the user that runs the gate');return 1;}
+  say('HMAC chain: OK ('+chain.count+' entries'+(chain.sealed_segments?', '+chain.sealed_segments+' sealed segment(s) included':'')+')');
+  for(const u of unfinished)say('  no recorded outcome for entry '+u.seq+' ('+vis(u.at)+', '+vis(u.server)+'/'+vis(u.tool)+(u.card_id?', card '+vis(u.card_id):'')+'): still running, or interrupted after it may have run');
+  return 0;}
+
+/** the 'gate journal' row of guard doctor (light and strict); no row without a gate journal.
+ *  separateUsers: in the strict layout the checker may be another user than the gate's, who then cannot read the journal. */
+export async function doctorGateJournal(d,add,{separateUsers=false,uid=process.getuid(),lstat=lstatSync}={}){
+  const g=join(d,'mcp-gate');let st;try{st=lstat(g);}catch(e){if(e&&e.code==='ENOENT')return;st=null;}
+  if(separateUsers&&st&&st.uid!==uid){add('WARN','gate journal','not checked: '+g+' belongs to uid '+st.uid,'run guard journal gate --dir '+d+' as uid '+st.uid);return;}
+  const [{gatePaths},{inspectGateHmacJournal}]=await Promise.all([import('../mcp/generic-gate.mjs'),import('../mcp/gate-hmac-journal.mjs')]);
+  const r=inspectGateHmacJournal(gatePaths(d));
+  if(r.present)add(!r.ok?'FAIL':r.unfinished.length?'WARN':'PASS','gate journal',r.ok?'HMAC chain OK ('+r.count+' entries)'+(r.unfinished.length?'; '+r.unfinished.length+' execution(s) without a recorded outcome':''):r.code+(r.bad_seq?' at entry '+r.bad_seq:''),'run guard journal gate --dir '+d+(r.ok?' for the entries':' as the user that runs the gate'));}
+
+export const BUNDLE_USAGE='guard evidence export [--dir DIR] --out BUNDLE [--only JOURNAL,...] [--key FILE] [--json]\nguard evidence verify --from BUNDLE --pubkey FILE [--json]';
+/** guard evidence export|verify: a redacted, owner-signed copy of the workspace journals */
+export async function evidenceCmd(rest,{fail,say,wsDir}){
+  const sub=rest[0],s={type:'string'},f={type:'boolean'};
+  const O={export:{dir:s,out:s,only:s,key:s,json:f},verify:{from:s,pubkey:s,json:f}};
+  if(!Object.hasOwn(O,sub??''))fail('GUARD_USAGE',BUNDLE_USAGE);
+  const {parseArgs}=await import('node:util');
+  let v;try{v=parseArgs({args:rest.slice(1),allowPositionals:false,options:O[sub]}).values;}catch(e){fail('GUARD_USAGE',String(e.message).split('\n')[0]+'\n'+BUNDLE_USAGE);}
+  if(sub==='export'?!v.out:!v.from||!v.pubkey)fail('GUARD_USAGE',BUNDLE_USAGE);
+  const dir=sub==='export'?wsDir(v):null;
+  const m=await import('../security/evidence-bundle.mjs');
+  let r;try{r=sub==='export'?await m.exportEvidenceBundle({dir,out:v.out,key:v.key??null,only:v.only===undefined?null:v.only.split(',')}):m.verifyEvidenceBundle({from:v.from,pubkey:v.pubkey});}
+  catch(e){const c=e?.code;
+    if(typeof c==='string'&&c.startsWith('BACKUP_'))fail('EVIDENCE_'+c.slice(7),e.detail||e.message);
+    if(c==='ENOENT'||c==='ENOTDIR'||c==='EACCES')fail('EVIDENCE_PATH_BAD',e.path??e.message);
+    if(typeof c==='string'&&/^(EVIDENCE_|MCP_|KILL_SWITCH_|ACTUATOR_|IDENTITY_)/.test(c))fail(c,e.detail||e.message||c);
+    throw e;}
+  if(v.json){say(JSON.stringify(r));return 0;}
+  say(sub==='export'?'evidence bundle written to '+r.bundle+' ('+r.redacted+' values redacted; no journal keys)':'evidence bundle OK: signed at '+r.created_at);
+  for(const j of r.journals)say('  '+j.journal+'  '+j.rows+' rows, '+j.redacted+' redacted');
+  return 0;}

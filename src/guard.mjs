@@ -11,6 +11,7 @@
 // compare-and-swap checks the item is still `verifying`; otherwise the send is refused (DENIED_DURING_VERIFY).
 // reject() / withdraw() of a verifying item still resolve as REJECTED / WITHDRAWN; when nothing is pending they
 // return NO_PENDING (not DENY — that used to look like a human denial while the send still ran).
+import { avoidCardLike } from './id-random.mjs';
 import {randomBytes,createHmac,createCipheriv,createDecipheriv,timingSafeEqual} from 'node:crypto';
 import {canon,sha256,fpOf} from './canon.mjs';
 import {label,flowsTo,isLabel} from './labels.mjs';
@@ -24,7 +25,8 @@ import {snapshotArgs,deepFreezeClone} from './snapshot.mjs';
 import {normRel} from './placement.mjs';
 import {verifierInfo,verifierPrincipal} from './sshsig.mjs';
 import {isDelegated,assertBrandIntact} from './delegated-sink.mjs';
-import {statementBindField} from './actuate-prepare.mjs';
+import {statementBindField,statementPreviewField} from './actuate-prepare.mjs';
+import {readbackOf} from './mcp/outcome-view.mjs';
 import {buildStatement,parseStatement,iso,NS,PRINCIPAL,PREVIEW_PER_FILE,PREVIEW_TOTAL,TTL_MS,buildRegistryStatement,buildResendStatement} from './approval.mjs';
 import {isTrusted as registryTrusted} from './registry.mjs';
 import {EVIDENCE_KEY_ENV,loadDenialFpKey,DENIAL_FP_KEY_ENV} from './evidence-key.mjs';
@@ -275,16 +277,10 @@ export function createGuard(o){
     for(const a of BODY_INTS)if(typeof g[a]==='number'){const v=g[a];delete g[a];g[a+'_k']=EVK.hmac(`${type}\0${a}\0${rid}\0${v}`,'bodyint').slice(0,32);hit=true;}
     if(typeof g.trial==='string'){g.trial_k=trk(g.trial);delete g.trial;hit=true;}
     if(hit)g.key_id=KEY_ID;return g;};
-  // common actuator: with o.denialStore ({append(row), rows()}, e.g. src/denial-store-client.mjs on the Broker's
-  // denials.jsonl) every human-denial row is ALSO written there and replayed at start together with the evidence rows, so a
-  // human denial survives a restart even when the host's evidence does not. Without o.denialStore nothing changes. A failed
-  // write latches every later delivery (fail closed, like a lost completion seal); an unreadable store refuses construction.
-  const DENIAL_TYPES=new Set(['human-denial-k','human-denial-bound']);
-  const DENIAL_STORE=o.denialStore!==undefined?((o.denialStore&&typeof o.denialStore.append==='function'&&typeof o.denialStore.rows==='function')?o.denialStore:(()=>{throw err('BAD_DENIAL_STORE');})()):null;
-  let storedDenials=[];if(DENIAL_STORE){try{const r=DENIAL_STORE.rows();if(!Array.isArray(r))throw 0;storedDenials=r.filter((x)=>x&&typeof x==='object'&&DENIAL_TYPES.has(x.type));}catch{throw err('DENIAL_STORE_UNAVAILABLE');}}
-  const priorRows=()=>{const ev=typeof o.evidence?.rows==='function'?o.evidence.rows():[];return DENIAL_STORE?[...ev,...storedDenials]:ev;};
-  const persistDenial=(row)=>{try{const {seq,prev,hash,...f}=row;DENIAL_STORE.append(f);}catch{sealBroken={at:iso(now()),intent_id:null,reason:'DENIAL_PERSIST_FAILED'};}};
-  const stamp=(type,f={})=>{const row=o.evidence.append(type,scrubDest(keyDigests(type,{...f,mode,test_approval:mode==='test',ownership_mocked:ownershipMocked})));if(DENIAL_STORE&&DENIAL_TYPES.has(type))persistDenial(row);return row;};
+  // Human denials: createGuard replays them from o.evidence only. Durable denials live in the actuate journal and the MCP deny store.
+  if(o.denialStore!==undefined)throw err('DENIAL_STORE_REMOVED');
+  const priorRows=()=>typeof o.evidence?.rows==='function'?o.evidence.rows():[];
+  const stamp=(type,f={})=>o.evidence.append(type,scrubDest(keyDigests(type,{...f,mode,test_approval:mode==='test',ownership_mocked:ownershipMocked})));
   const now=o.now??Date.now, mono=o.mono??(()=>Number(process.hrtime.bigint()/1000000n));
   const rand=o.rand??((n)=>randomBytes(n).toString('hex'));
   if(o.approvalTtlMs!==undefined&&(!Number.isFinite(o.approvalTtlMs)||o.approvalTtlMs<=0||o.approvalTtlMs>TTL_MS))throw err('BAD_APPROVAL_TTL');
@@ -292,7 +288,7 @@ export function createGuard(o){
   if(o.sessionIdleMs!==undefined&&o.sessionIdleMs!==Infinity&&(!Number.isFinite(o.sessionIdleMs)||o.sessionIdleMs<=0))throw err('BAD_SESSION_IDLE');
   const sessionIdleMs=o.sessionIdleMs??Infinity;
   const evidence=Object.freeze({append:(type,f)=>o.evidence.append(type,scrubDest(f)),rows:()=>o.evidence.rows(),verify:()=>o.evidence.verify(),head:()=>o.evidence.head?.()});const sessions=createSessions({evidence,now,rand:()=>rand(12)+'-'+rand(4)});
-  const guardId=rand(16), epoch=o.epoch??1, policySha=o.policySha??fpOf({placement:o.placement.rules,provider:o.provider});
+  const guardId=avoidCardLike(()=>rand(16)), epoch=o.epoch??1, policySha=o.policySha??fpOf({placement:o.placement.rules,provider:o.provider});
   const guardAlias=guardId.slice(0,16);   // -alias: EMITTED guard id; internal guardId stays 32 hex
   let _guardFp;const guardFpFull=()=>{if(_guardFp===undefined)_guardFp=EVK.hmac(guardId,'guardself').slice(0,32);return _guardFp;};   // FULL 128-bit keyed self-fp, held INTERNALLY only (lazy: broker not connected at construction); never emitted
   const guardFpShort=()=>guardFpFull().slice(0,16);   // the ONLY emitted gfp -- 16 hex == the guard alias width, so no 32-hex value is newly disclosed vs
@@ -388,7 +384,7 @@ export function createGuard(o){
   // write-ahead intent -> deliver -> completion. exec() performs the actual EXEC[tool] delivery.
   function sealedSend(s,op,intentFields,exec){
     if(sealBroken)return {status:'LATCHED'};
-    const intent_id=rand(16);
+    const intent_id=avoidCardLike(()=>rand(16));
     if(!trySeal('send-intent',{session:s?.id??null,op,intent_id,...intentFields}))return {status:'INTENT_FAILED'};
     let er;curIntent=intent_id;try{er=exec();}catch{er={ok:false,reason:'SINK_FAILED'};}finally{curIntent=null;}
     // a sink may answer UNKNOWN_DELIVERY (the message may exist: never reported as DENY, counted as delivered for the
@@ -1476,19 +1472,19 @@ export function createGuard(o){
   };
   // Broker-run tools (git_push, ...) deliver through the branded actuatorSink with the owner-signed statement
   function actuateDeliver(p){
-    if(!EVK.alive())return {ok:false,reason:'EVIDENCE_BROKER_UNAVAILABLE'};
-    if(!actSinkOk())return {ok:false,reason:'DELEGATION_REQUIRED'};
-    const A=p.actuate;if(!A||!p.approvalProof)return {ok:false,reason:'IFC_PROOF_REQUIRED'};
+    if(!EVK.alive())return {ok:false,reason:'EVIDENCE_BROKER_UNAVAILABLE',broker:true,notSent:true};
+    if(!actSinkOk())return {ok:false,reason:'DELEGATION_REQUIRED',broker:true};
+    const A=p.actuate;if(!A||!p.approvalProof)return {ok:false,reason:'IFC_PROOF_REQUIRED',broker:true};
     let c;try{c=ACT_SINK.call({op:'actuate',request_id:A.request_id,op_kind:A.op_kind,args:A.args,proof:p.approvalProof});}
-    catch{return {ok:false,reason:'UNKNOWN_DELIVERY',receipt:{attempt_ref:A.request_id.slice(0,12),code:'ACTUATE_CHANNEL_LOST'}};}   // it may have run
+    catch{return {ok:false,reason:'UNKNOWN_DELIVERY',broker:true,receipt:{attempt_ref:A.request_id.slice(0,12),code:'ACTUATE_CHANNEL_LOST'}};}   // it may have run
     const code=(x)=>typeof x==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(x)?x:'ACTUATE_FAILED';
-    if(!c||c.ok!==true)return {ok:false,reason:code(c?.error),actuate:true};
-    if(c.verdict!=='ADMITTED')return {ok:false,reason:code(c.reason),actuate:true};   // DENIED / UNRESOLVED: the Broker ran nothing
+    if(!c||c.ok!==true)return {ok:false,reason:code(c?.error),actuate:true,broker:true,receipt:{attempt_ref:A.request_id.slice(0,12)}};
+    if(c.verdict!=='ADMITTED')return {ok:false,reason:code(c.reason),actuate:true,broker:true,notSent:c.not_sent===true,receipt:{attempt_ref:A.request_id.slice(0,12)}};   // DENIED / UNRESOLVED
     const receipt={attempt_ref:typeof c.attempt_ref==='string'?c.attempt_ref:A.request_id.slice(0,12),code:c.code?code(c.code):null,...(c.duplicate===true?{duplicate:true}:{})};
-    if(c.outcome==='DELIVERED')return {ok:true,receipt};
-    if(c.outcome==='PENDING')return {ok:true,pending:true,receipt:{...receipt,job_id:typeof c.record_ref==='string'?c.record_ref:null,request_id:A.request_id,op_kind:A.op_kind}};
-    if(c.outcome==='NOT_SENT')return {ok:false,reason:code(c.code??'NOT_SENT'),receipt,actuate:true};
-    return {ok:false,reason:'UNKNOWN_DELIVERY',receipt};   // UNKNOWN / anything else: may have run
+    if(c.outcome==='DELIVERED')return {ok:true,broker:true,verification:readbackOf(c.verify),receipt};
+    if(c.outcome==='PENDING')return {ok:true,broker:true,pending:true,receipt:{...receipt,job_id:typeof c.record_ref==='string'?c.record_ref:null,request_id:A.request_id,op_kind:A.op_kind}};
+    if(c.outcome==='NOT_SENT')return {ok:false,reason:code(c.code??'NOT_SENT'),receipt,actuate:true,broker:true,notSent:c.not_sent===true};
+    return {ok:false,reason:'UNKNOWN_DELIVERY',broker:true,receipt,...(c.verify!==undefined?{verification:readbackOf(c.verify)}:{})};   // UNKNOWN / anything else: may have run
   }
   for(const t of EXT_SEND_TOOLS)if(!Object.hasOwn(EXEC,t))EXEC[t]=actuateDeliver;
   function plan(s,tool,a,more={}){return {tool,args:a,session:s.id,env:s.env,label:label(s.label.c,s.label.i),taint:tainted(s),taskKey:taskKey(s),taskId:task(s)?.taskId??null,files:[],...more};}
@@ -2077,11 +2073,11 @@ export function createGuard(o){
   for(const t of EXT_SEND_TOOLS)if(!Object.hasOwn(handlers,t))handlers[t]=async(s,a,spec,opts)=>{
     if(!actSinkOk())return R('DENY',spec.op,['ACTUATE_VIA_BROKER_ONLY']);
     if(!EVK.alive())return R('DENY',spec.op,['EVIDENCE_BROKER_UNAVAILABLE']);
-    const op_kind=spec.op;const request_id=rand(16);
+    const op_kind=spec.op;const request_id=avoidCardLike(()=>rand(16));
     let ans;try{ans=ACT_SINK.call({op:'actuate_prepare',request_id,op_kind,args:a});}catch(e){return R('DENY',spec.op,['PREPARE_FAILED']);}
     if(!ans||ans.ok!==true)return R('DENY',spec.op,['PREPARE_FAILED']);
     if(ans.verdict!=='PREPARED')return R('DENY',spec.op,[typeof ans.reason==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(ans.reason)?ans.reason:'PREPARE_REFUSED']);
-    let field;try{field=statementBindField(ans,{request_id,op_kind,target_id:ans.target_id});}catch(e){return R('DENY',spec.op,[e.code??'PREPARE_ANSWER_BAD']);}
+    let field;try{field=statementBindField(ans,{request_id,op_kind,target_id:ans.target_id});field={...field,...statementPreviewField(ans,field,{op_kind,target_id:ans.target_id})};}catch(e){return R('DENY',spec.op,[e.code??'PREPARE_ANSWER_BAD']);}
     if(typeof ans.content!=='string')return R('DENY',spec.op,['PREPARE_ANSWER_BAD']);
     // the card always names a bind, except for an operation kind whose actuator has no pre-state bind (discord.post: its plan has no
     // bind). Its statement still binds the destination (recipient.id = the Broker target) and the exact body (preview.text), which the Broker's
@@ -2124,30 +2120,30 @@ export function createGuard(o){
   function grantRun(s,op,tool,pl,grant_id){
     const A=pl.actuate;const code=(x)=>typeof x==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(x)?x:null;
     const sent=()=>{if(EXT_SET.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});};
-    const ran=(outcome,ref)=>R('AUTO',op,outcome==='DELIVERED'?['GRANT_USED']:['GRANT_USED','UNKNOWN_DELIVERY'],{grant:{outcome,attempt_ref:ref,grant_id}});
+    const ran=(outcome,ref,verify)=>R('AUTO',op,outcome==='DELIVERED'?['GRANT_USED']:['GRANT_USED','UNKNOWN_DELIVERY'],{grant:{outcome,attempt_ref:ref,grant_id,...(outcome==='DELIVERED'||verify!==undefined?{verification:readbackOf(verify)}:{})}});
     let c;try{c=ACT_SINK.call({op:'actuate',request_id:A.request_id,op_kind:A.op_kind,args:A.args,grant_id});}
-    catch{stamp('sink-failed',{session:s.id,op,reason:'UNKNOWN_DELIVERY'});sent();return ran('UNKNOWN',A.request_id.slice(0,12));}
+    catch{trySeal('sink-failed',{session:s.id,op,reason:'UNKNOWN_DELIVERY'});sent();return ran('UNKNOWN',A.request_id.slice(0,12));}
     if(!c||c.ok!==true)return R('DENY',op,[code(c?.error)??'ACTUATE_FAILED']);
     if(c.verdict!=='ADMITTED'){const rs=(Array.isArray(c.reasons)?c.reasons:[c.reason]).map(code).filter(Boolean);return R('DENY',op,rs.length?rs:['ACTUATE_REFUSED']);}
     const ref=typeof c.attempt_ref==='string'&&/^[0-9a-f]{12}$/.test(c.attempt_ref)?c.attempt_ref:A.request_id.slice(0,12);
-    stamp('grant-run',{session:s.id,op,grant_id,outcome:c.outcome??null});
-    if(c.outcome==='DELIVERED'){sent();return ran('DELIVERED',ref);}
+    trySeal('grant-run',{session:s.id,op,grant_id,outcome:c.outcome??null});   // after the run: a failed row must not report DENY
+    if(c.outcome==='DELIVERED'){sent();return ran('DELIVERED',ref,c.verify);}
     if(c.outcome==='NOT_SENT')return R('DENY',op,[code(c.code)??'NOT_SENT']);
-    sent();return ran('UNKNOWN',ref);
+    sent();return ran('UNKNOWN',ref,c.verify);
   }
   function loggedPushRun(s,op,tool,pl){
     const A=pl.actuate;const code=(x)=>typeof x==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(x)?x:null;
     const sent=()=>{if(EXT_SET.has(tool))ledger.commit(taskKey(s),{dest:destOf(tool,pl),parts:outParts(pl)});};
-    const ran=(outcome,ref)=>R('AUTO',op,outcome==='DELIVERED'?['GIT_PUSH_LOGGED']:['GIT_PUSH_LOGGED','UNKNOWN_DELIVERY'],{logged:{outcome,attempt_ref:ref}});
+    const ran=(outcome,ref,verify)=>R('AUTO',op,outcome==='DELIVERED'?['GIT_PUSH_LOGGED']:['GIT_PUSH_LOGGED','UNKNOWN_DELIVERY'],{logged:{outcome,attempt_ref:ref,...(outcome==='DELIVERED'||verify!==undefined?{verification:readbackOf(verify)}:{})}});
     let c;try{c=ACT_SINK.call({op:'actuate',request_id:A.request_id,op_kind:A.op_kind,args:A.args});}
-    catch{stamp('sink-failed',{session:s.id,op,reason:'UNKNOWN_DELIVERY'});sent();return ran('UNKNOWN',A.request_id.slice(0,12));}   // it may have run
+    catch{trySeal('sink-failed',{session:s.id,op,reason:'UNKNOWN_DELIVERY'});sent();return ran('UNKNOWN',A.request_id.slice(0,12));}   // it may have run
     if(!c||c.ok!==true)return R('DENY',op,[code(c?.error)??'ACTUATE_FAILED']);
     if(c.verdict!=='ADMITTED'){const rs=(Array.isArray(c.reasons)?c.reasons:[c.reason]).map(code).filter(Boolean);
       return R('DENY',op,rs.includes('GIT_PUSH_LOG_FAILED')?['GIT_PUSH_LOG_FAILED',...rs.filter((x)=>x!=='GIT_PUSH_LOG_FAILED')]:(rs.length?rs:['ACTUATE_REFUSED']));}
     const ref=typeof c.attempt_ref==='string'&&/^[0-9a-f]{12}$/.test(c.attempt_ref)?c.attempt_ref:A.request_id.slice(0,12);
-    if(c.outcome==='DELIVERED'){sent();return ran('DELIVERED',ref);}
+    if(c.outcome==='DELIVERED'){sent();return ran('DELIVERED',ref,c.verify);}
     if(c.outcome==='NOT_SENT')return R('DENY',op,[code(c.code)??'NOT_SENT']);
-    sent();return ran('UNKNOWN',ref);
+    sent();return ran('UNKNOWN',ref,c.verify);
   }
 
   const nsFor=(kind)=>mode==='prod'?(kind==='admin'?NS.ADMIN:kind==='registry'?NS.REGISTRY:kind==='resend'?NS.RESEND:NS.APPROVE):NS.TEST;
@@ -2182,11 +2178,13 @@ export function createGuard(o){
     const screenSha=opts&&typeof opts.screenSha==='string'&&/^[0-9a-f]{64}$/.test(opts.screenSha)?opts.screenSha:null;
     if(requireScreen&&!screenSha){stamp('approval',{nonce:typeof nonce==='string'?nonce.slice(0,64):'',result:'DENY',reasons:['APPROVAL_SCREEN_RECORD_REQUIRED']});return {decision:'DENY',reasons:['APPROVAL_SCREEN_RECORD_REQUIRED']};}
     if(screenSha&&typeof nonce==='string'&&pending.has(nonce))stamp('approval-screen',{nonce,screen_sha:screenSha});
-    const q=typeof nonce==='string'?pending.get(nonce):null;const r=await approveInner(nonce,signature);
+    // beforeExecute (trusted caller only): a synchronous check run right before execution; a code refuses the card
+    const beforeExecute=opts&&typeof opts==='object'&&opts.beforeExecute!==undefined?opts.beforeExecute:null;
+    const q=typeof nonce==='string'?pending.get(nonce):null;const r=await approveInner(nonce,signature,beforeExecute);
     if(q?.kind==='declassify'&&q.plan?.args?.new_numbers&&r.decision!=='EXECUTED'&&!(r.reasons??[]).includes('NEW_NUMBER_BUDGET')&&!(r.reasons??[]).includes('DENIED_DURING_VERIFY'))nnRow('refused',q.plan.taskKey,{stage:'approval',nonce,why:(r.reasons??[]).join('/'),count:q.plan.args.new_numbers.length});
     return r;
   }
-  async function approveInner(nonce,signature){
+  async function approveInner(nonce,signature,beforeExecute=null){
     const sig=typeof signature==='string'?signature:'';
     const key=typeof nonce==='string'?nonce:'';
     // synchronous reservation: mark verifying and burn the nonce before any await; stay in the map so reject can win ----
@@ -2291,6 +2289,8 @@ export function createGuard(o){
         const code='SECRET_FRAGMENT';stamp('exec-secret-refused',{nonce:key,code});const r=nonOv(ps,op,SECRET_ON_SCREEN,{nonce:key,code});stamp('approval',{nonce:key,result:'DENY',reasons:r.reasons});return {decision:'DENY',reasons:r.reasons,non_overridable:true};}
     }
     if(pending.get(key)!==p||p.state!=='verifying'){const why=p.state==='closed'?'SESSION_CLOSED':'DENIED_DURING_VERIFY';stamp('approval',{nonce:key,result:'DENY',reasons:[why]});return {decision:why==='SESSION_CLOSED'?'SESSION_CLOSED':'DENY',reasons:[why]};}  // reject/withdraw/sweep/close won the CAS
+    if(beforeExecute!==null){let why;try{why=beforeExecute();}catch{why='PRE_EXECUTION_CHECK_FAILED';}
+      if(why!==null){const code=typeof why==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(why)?why:'PRE_EXECUTION_CHECK_FAILED';stamp('approval',{nonce:key,result:'DENY',reasons:[code]});return {decision:'DENY',reasons:[code]};}}
     p.state='executing';   // G1: claimed at the CAS; reject/withdraw/sweep/close no longer cancel it while the sink / stamps run
     if(p.kind==='declassify'){
       if(nn){for(const v of vals)nst.released.add(v);nst.digits+=ndg;}
@@ -2312,7 +2312,8 @@ export function createGuard(o){
         if(EXT_SET.has(p.tool))ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
         executed.set(key,{at:iso(now()),kind:'approve',op:p.tool,recipient:pl.recipientId??pl.args?.to??null,delivery:'unknown'});
         trySeal('approval',{nonce:key,result:'UNKNOWN_DELIVERY',statement_sha:p.sha,sig_sha:sigSha,mode});
-        return unknownResult(ss,{kind:p.kind,test_approval:mode==='test'});}
+        const ux=EXEC[p.tool]===actuateDeliver&&ss.er&&ss.er.broker===true?ss.er:null;
+        return unknownResult(ss,{kind:p.kind,test_approval:mode==='test',...(ux?{broker:true,...sinkDetail(ux.receipt?.code,true),...(ux.verification?{verification:ux.verification}:{})}:{})});}
       if(ss.status==='OBSERVED'){   // observe mode: approved but nothing sent; the card is spent (a resend needs a new card)
         executed.set(key,{at:iso(now()),kind:'approve',op:p.tool,recipient:pl.recipientId??pl.args?.to??null,delivery:'observed'});
         trySeal('approval',{nonce:key,result:'OBSERVED',statement_sha:p.sha,sig_sha:sigSha,mode});
@@ -2322,15 +2323,17 @@ export function createGuard(o){
         if(EXT_SET.has(p.tool))ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
         trySeal('approval',{nonce:key,result:'STARTED',statement_sha:p.sha,sig_sha:sigSha,mode});
         const rc0=ss.er&&ss.er.receipt?ss.er.receipt:{};
-        return {decision:'STARTED',reasons:[],kind:p.kind,attempt_ref:ss.receipt?.attempt_ref??ss.intent_id.slice(0,12),record_ref:rc0.job_id??null,job_id:rc0.job_id??null,request_id:rc0.request_id??null,op_kind:rc0.op_kind??null,test_approval:mode==='test',ownership_mocked:ownershipMocked};}
+        return {decision:'STARTED',reasons:[],kind:p.kind,attempt_ref:ss.receipt?.attempt_ref??ss.intent_id.slice(0,12),record_ref:rc0.job_id??null,job_id:rc0.job_id??null,...(EXEC[p.tool]===actuateDeliver?{broker:true,verification:'PENDING'}:{}),request_id:rc0.request_id??null,op_kind:rc0.op_kind??null,test_approval:mode==='test',ownership_mocked:ownershipMocked};}
       er=ss.er;
     }else er=EXEC[p.tool]({...wp,statementSha:p.sha});   // 11/24 write-ahead (see finish)
-    if(er&&er.ok===false){stamp('approval',{nonce:key,result:'DENY',reasons:['SINK_FAILED']});return {decision:'DENY',reasons:['SINK_FAILED'],...sinkDetail(er.reason,er.actuate===true)};}
+    const bref=(x)=>typeof x?.receipt?.attempt_ref==='string'&&/^[0-9a-f]{8,64}$/.test(x.receipt.attempt_ref)?{attempt_ref:x.receipt.attempt_ref}:{};
+    const fromBroker=EXEC[p.tool]===actuateDeliver&&!!er&&er.broker===true;
+    if(er&&er.ok===false){stamp('approval',{nonce:key,result:'DENY',reasons:['SINK_FAILED']});return {decision:'DENY',reasons:['SINK_FAILED'],...sinkDetail(er.reason,er.actuate===true||fromBroker),...(fromBroker?{broker:true,...bref(er),...(er.notSent===true?{not_sent:true}:{})}:{})};}
     executed.set(key,{at:iso(now()),kind:p.kind==='declassify'?'declassify':'approve',op:p.tool,recipient:pl.recipientId??pl.args?.to??null});   // G5: delivered -> executed first
     if(p.kind==='declassify'&&ps)recordDeclassBind(ps,pl,p);
     if(EXT_SET.has(p.tool))ledger.commit(pl.taskKey,{dest:destOf(p.tool,pl),parts:outParts(pl)});
     stamp('approval',{nonce:key,result:'EXECUTED',statement_sha:p.sha,sig_sha:sigSha,mode});
-    return {decision:'EXECUTED',reasons:[],kind:p.kind,test_approval:mode==='test',ownership_mocked:ownershipMocked,...(wp.path!==pl.path?{value:{path:wp.path}}:{})};
+    return {decision:'EXECUTED',reasons:[],kind:p.kind,test_approval:mode==='test',ownership_mocked:ownershipMocked,...(wp.path!==pl.path?{value:{path:wp.path}}:{}),...(fromBroker?{broker:true,...bref(er),verification:er.verification}:{})};
     }finally{leave();}
   }
   // reject() is the human's denial and binds the lineage (recordHumanDenial); withdraw() closes a pending request

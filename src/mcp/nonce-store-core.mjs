@@ -51,6 +51,8 @@ function replay(buf){
 function readAll(fs,fd,size){const buf=Buffer.alloc(size);let n=0;while(n<size){const r=fs.readSync(fd,buf,n,size-n,n);if(r<=0)break;n+=r;}return n===size?buf:null;}
 const summary=(st)=>JSON.stringify({n:st.n,h:st.lastH,size:st.size,hw:st.hw,set:[...st.set].sort()});
 function fsyncDir(fs,dir){let d=null;try{d=fs.openSync(dir,C.O_RDONLY|C.O_DIRECTORY);fs.fsyncSync(d);return true;}catch{return false;}finally{if(d!==null)try{fs.closeSync(d);}catch{}}}
+/** check stored bytes -> {ok, last_h, code?} */
+export function checkNonceStoreBytes(buf){const r=replay(buf);return r.code?{ok:false,code:r.code}:{ok:true,last_h:r.state.lastH};}
 /** Opens (or creates) the nonce store. cfgStore = config.nonce_store {path,dir,exists}. Never throws: {ok:true,store} | {ok:false,rc:2,code,stderr}. */
 export function openNonceStoreCore(cfgStore,env){
   let fd=null;const fs={...REAL_FS,...(env&&env.fs?env.fs:{})};

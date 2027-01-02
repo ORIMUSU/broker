@@ -121,7 +121,7 @@ test('M8 end to end: MCP client cannot approve; forgery, tampering, cross-op / c
     assert.ok(lj.cards.some((c)=>c.pending_id===k10.c.pending_id&&c.target===k10.card.target),'the owner sees the card');
     const t0=Date.now();
     const okr=await cli(['approve','--socket',sock,'--pending-id',k10.c.pending_id,'--key',br.ap.key,'--ns','immune-guard-test-v1','--confirm',k10.card.target]);
-    assert.equal(okr.rc,0,okr.err);assert.equal(okr.out,'executed\n');assert.ok(Date.now()-t0<30000);
+    assert.equal(okr.rc,0,okr.err);assert.match(okr.out,/^executed\nExecuted \(attempt [0-9a-f]{12}\): read-back MATCH\.\n$/);assert.ok(Date.now()-t0<30000);
     assert.equal(await runs(),1,'exactly one run at the counterparty');assert.equal(await status(k10.c.pending_id),'executed');
     // 9. replay of the used approval: the CLI again, the same signature raw, and the same signature for a fresh card
     const again=await cli(['approve','--socket',sock,'--pending-id',k10.c.pending_id,'--key',br.ap.key,'--ns','immune-guard-test-v1','--confirm',k10.card.target]);
@@ -231,7 +231,8 @@ test('M8 journal fail-closed (a): after a successful list, a read-only (0444) jo
   assert.deepEqual(await ask(sock,env8b(c,br.ap.sign(Buffer.from(c.statement)))),{ok:false,code:RC.JOURNAL});
   assert.equal(await br.records(),0,'0 counterparty runs');assert.equal(readFileSync(jpath,'utf8'),before,'the journal is unchanged');
   chmodSync(jpath,0o600);
-  assert.deepEqual(await ask(sock,env8b(c,br.ap.sign(Buffer.from(c.statement)))),{ok:true,status:'executed'},'with the journal writable again the same card runs once');
+  const {attempt_ref,...ran}=await ask(sock,env8b(c,br.ap.sign(Buffer.from(c.statement))));
+  assert.match(attempt_ref,/^[0-9a-f]{12}$/);assert.deepEqual(ran,{ok:true,status:'executed',verification:'MATCH'},'with the journal writable again the same card runs once');
   assert.equal(await br.records(),1);
   const types=readFileSync(jpath,'utf8').trim().split('\n').map((x)=>JSON.parse(x).type);assert.deepEqual(types,['card','approve_intent','approve']);
   const gm=spawnSync(process.execPath,[join(ROOT,'tools','guard-metrics.mjs'),'--json',jpath],{encoding:'utf8'});assert.equal(gm.status,0,gm.stderr);const M=JSON.parse(gm.stdout);

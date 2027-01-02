@@ -76,7 +76,7 @@ By making a contribution to this project, I certify that:
 
 - Keep the change small and explain why it is needed.
 - Do not include credentials, tokens, private keys, personal paths, or production host names.
-- Do not weaken honest limitation language (simulated Broker, not production-qualified, no physical isolation claim).
+- Do not weaken honest limitation language (not production-qualified, no credential isolation in the light profile).
 - Match the surrounding documentation style: English, plain language, no internal project nicknames.
 - If you change an example, say how you ran it (Node version, operating system, package SHA-256).
 - Sign off every commit (`git commit -s`).

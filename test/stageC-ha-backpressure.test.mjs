@@ -1,88 +1,64 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { BackpressureController } from '../src/security/backpressure.mjs';
-import { DistributedTxCoordinator, FencedExternalAdapter } from '../src/security/distributed-coordinator.mjs';
-import { FileAtomicDistributedStore } from '../src/security/distributed-store.mjs';
-import { runRealSigkillHaFailover } from '../tools/load-test-stageC.mjs';
+import { connect } from 'node:net';
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInFlightLimit, MAX_IN_FLIGHT } from '../src/security/backpressure.mjs';
+import { sockDir } from './helpers/sock-dir.mjs';
+import { brokerDir, startBroker } from './rig.mjs';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-
-function makeScratch(prefix) {
-  const base = process.env.TMPDIR && !process.env.TMPDIR.startsWith('/tmp')
-    ? resolve(process.env.TMPDIR)
-    : join(ROOT, '.tmp-run');
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  return mkdtempSync(join(base, prefix));
-}
-
-test('C-3.1 Backpressure sheds excess load with BROKER_OVERLOADED, 0 budget leaks, 0 lost commits', async () => {
-  const dir = makeScratch('sc-c3-bp-');
-  try {
-    const store = new FileAtomicDistributedStore({ stateDir: join(dir, 'store') });
-    const adapter = new FencedExternalAdapter({ statePath: join(dir, 'adapter.json') });
-    const coord = new DistributedTxCoordinator({ store, adapter, workerId: 'bp-worker' });
-    const lease = await coord.acquireLease({ tenantId: 'tenant-bp', resourceKey: 'ops', ttlMs: 30_000 });
-
-    const bp = new BackpressureController({
-      maxConcurrent: 2,
-      maxQueueDepth: 3,
-      perTenantRatePerSec: 1,
-      perTenantBurst: 6,
-    });
-
-    const reqs = [];
-    for (let i = 0; i < 30; i++) {
-      reqs.push(
-        bp.execute('tenant-bp', async () => {
-          await new Promise((r) => setTimeout(r, 20));
-          return coord.executeFenced({
-            tenantId: 'tenant-bp',
-            resourceKey: 'ops',
-            idempotencyKey: `bp-op-${i}`,
-            amount: 5,
-            limit: 500,
-            fencingToken: lease.lease.fencing_token,
-          });
-        }),
-      );
-    }
-
-    const results = await Promise.all(reqs);
-    const admitted = results.filter((r) => r.ok && r.result?.status === 'COMMITTED');
-    const overloaded = results.filter((r) => !r.ok && r.code === 'BROKER_OVERLOADED');
-
-    assert.ok(admitted.length >= 1 && admitted.length <= 6, 'admitted must respect burst/queue cap');
-    assert.equal(admitted.length + overloaded.length, 30, 'every request must either commit or shed BROKER_OVERLOADED');
-    assert.ok(overloaded.length >= 24, 'excess flood must be shed with BROKER_OVERLOADED');
-
-    const budget = store.getBudget({ tenantId: 'tenant-bp', resourceKey: 'ops' });
-    assert.equal(budget.reserved, 0, '0 reserved budget leaks');
-    assert.equal(budget.spent, admitted.length * 5, 'spent must exactly match admitted commits');
-    assert.equal(adapter.getExecutionCount('tenant-bp'), admitted.length, '0 lost or duplicate commits');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test('C-3.1 the in-flight limit counts slots', () => {
+  const l = createInFlightLimit();
+  for (let i = 1; i < MAX_IN_FLIGHT; i++) assert.equal(l.take(), true);
+  assert.deepEqual([l.take(), l.take()], [true, false]);
+  l.release();
+  assert.equal(l.take(), true);
 });
 
-test('C-3.2 Real OS SIGKILL HA failover: secondary takes over, blocks zombie, reconciles UNKNOWN -> COMMITTED with 0 duplicates & 0 budget drift', async () => {
-  const dir = makeScratch('sc-c3-ha-');
+test('C-3.1 the Broker socket refuses operations beyond the in-flight limit and keeps other traffic flowing', async () => {
+  const base = sockDir('bo-', 12);
+  const d = brokerDir(base, { port: 9 });
+  const sock = join(base, 'b.sock');
+  const b = await startBroker(base, d, sock, join(base, 'b.ready'));
+  const c = connect(sock);
   try {
-    const res = await runRealSigkillHaFailover(dir);
-    assert.equal(res.primary_fencing_token, 1);
-    assert.equal(res.secondary_fencing_token, 2);
-    assert.equal(res.zombie_store_blocked, true, 'zombie store write must fail with STALE_FENCING_TOKEN');
-    assert.equal(res.zombie_actuator_blocked, true, 'zombie actuator execution must fail with STALE_FENCING_TOKEN');
-    assert.equal(res.reconciled_status, 'COMMITTED', 'read-back must reconcile to COMMITTED');
-    assert.equal(res.total_executions, 1);
-    assert.equal(res.duplicate_executions, 0, '0 duplicate external executions');
-    assert.equal(res.budget_spent, 40);
-    assert.equal(res.budget_reserved, 0);
-    assert.equal(res.budget_drift, 0, '0 budget drift');
-    assert.ok(res.failover_recovery_ms > 0 && res.failover_recovery_ms < 5000);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+    const got = []; let buf = ''; const waiters = [];
+    c.setEncoding('utf8');
+    c.on('data', (x) => { buf += x; let i; while ((i = buf.indexOf('\n')) >= 0) { got.push(JSON.parse(buf.slice(0, i))); buf = buf.slice(i + 1); } for (const w of [...waiters]) w(); });
+    const until = (n) => new Promise((res, rej) => { const t = setTimeout(() => rej(Error('timeout at ' + got.length)), 15000);
+      const w = () => { if (got.length >= n) { clearTimeout(t); waiters.splice(waiters.indexOf(w), 1); res(); } }; waiters.push(w); w(); });
+    c.write(JSON.stringify({ id: 0, op: 'health' }) + '\n');
+    await until(1);
+    assert.equal(got[0].ok, true);
+    const n = MAX_IN_FLIGHT + 6;
+    let batch = '';
+    for (let i = 1; i <= n; i++) batch += JSON.stringify({ id: i, op: 'actuate_prepare' }) + '\n';
+    batch += JSON.stringify({ id: n + 1, op: 'health' }) + '\n';
+    c.write(batch);
+    await until(n + 2);
+    const burst = got.slice(1, n + 1);
+    assert.deepEqual(burst.map((x) => x.id), Array.from({ length: n }, (_, i) => i + 1), 'answers stay in order');
+    assert.deepEqual(burst.slice(0, MAX_IN_FLIGHT).map((x) => x.error), Array(MAX_IN_FLIGHT).fill('ACTUATORS_NOT_CONFIGURED'));
+    assert.deepEqual(burst.slice(MAX_IN_FLIGHT).map((x) => x.error), Array(6).fill('BROKER_OVERLOADED'));
+    assert.equal(got[n + 1].ok, true, 'health is not limited');
+    c.write(JSON.stringify({ id: 'after', op: 'actuate_prepare' }) + '\n');
+    await until(n + 3);
+    assert.equal(got[n + 2].error, 'ACTUATORS_NOT_CONFIGURED', 'slots were released');
+    // long-lived clients that poll one request at a time never fill the limit
+    const clients = Array.from({ length: MAX_IN_FLIGHT + 16 }, () => connect(sock));
+    try {
+      await Promise.all(clients.map(async (s) => {
+        s.setEncoding('utf8');
+        let rb = '', next;
+        s.on('data', (x) => { rb += x; const i = rb.indexOf('\n'); if (i >= 0) { const m = JSON.parse(rb.slice(0, i)); rb = rb.slice(i + 1); next(m); } });
+        for (let k = 0; k < 3; k++) {
+          const m = await new Promise((res) => { next = res; s.write(JSON.stringify({ id: k, op: 'actuate_status' }) + '\n'); });
+          assert.equal(m.error, 'ACTUATORS_NOT_CONFIGURED');
+        }
+      }));
+      c.write(JSON.stringify({ id: 'idle', op: 'actuate_prepare' }) + '\n');
+      await until(n + 4);
+      assert.equal(got[n + 3].error, 'ACTUATORS_NOT_CONFIGURED', 'idle connections hold no slot');
+    } finally { for (const s of clients) s.destroy(); }
+  } finally { c.destroy(); b.child.kill('SIGKILL'); await b.exited; rmSync(base, { recursive: true, force: true }); }
 });

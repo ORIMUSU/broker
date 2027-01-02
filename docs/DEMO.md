@@ -1,5 +1,7 @@
 # Five-minute concept demo
 
+> **Historical.** This page describes the earlier Guard CLI package (`0.1.0-preview.x`), not the current ORIMUSU Broker. For the current package, see the [README](../README.md) and [HTTP-SDK.md](HTTP-SDK.md).
+
 `demo.mjs` is in the git repository, not in the npm package, and it needs the package installed next to it. From a clone of this repository, in its top directory: `npm init -y`, then `npm install --offline --ignore-scripts /path/to/ground-immune-guard-0.1.0-preview.4.tgz` (download and checksum: [Quickstart](../QUICKSTART.md)), then `node demo.mjs`. Without the package it exits 2 and says what to do. (The Linux Discord pack demo is a different command: `node examples/loopback-demo.mjs`.) No account, credential, GitHub connection or write is required.
 
 1. Inspect the example: Agent input contains intent and a fingerprint, no credential.

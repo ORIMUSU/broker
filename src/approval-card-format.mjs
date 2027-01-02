@@ -5,10 +5,21 @@
 // - The top summary (What / Where / What changes) is derived deterministically ONLY from normalized,
 //   signed payload fields. Agent-supplied free text (note, description, reason, summary, comment,
 //   message, etc.) is NEVER mixed into the top summary and is always separated under
-//   "Requester note (agent-supplied)".
+//   "Agent's description (agent-supplied)".
+// - MCP gate and HTTP card summaries are built only from the server, the tool and owner-declared fields;
+//   the call arguments are shown separately under "Call arguments (caller-supplied)".
+// - Amount, currency, risk and reversibility come only from signed structured fields and the operation manifest.
+//   The body text of a Broker operation is never parsed.
 // - Reversibility ("REVERSIBLE") is shown ONLY when confirmed by structured operation metadata.
 import { createHash } from 'node:crypto';
 import { reviewText } from './mcp/gate-core.mjs';
+import { parseStatement, REFUND_OP, isRefundAmount, isRefundCurrency, previewObjMatches } from './approval.mjs';
+import { AXES } from './actuators/index.mjs';
+import { getActuatorAssurance, ASSURANCE_FLOOR_RANK } from './actuators/manifest.mjs';
+import { GRANT_HIGH_RISK_OPS } from './grant.mjs';
+import { declaredAmount, declaredAmountText, CALL_ARGS_LABEL } from './security/approval-ux.mjs';
+
+export const AGENT_NOTE_LABEL = "Agent's description (agent-supplied)";
 
 export const WHAT_CARD_LIMIT = 160;
 export const WHAT_TRUNC_HINT = '... (press s for full)';
@@ -54,6 +65,10 @@ export function isHighRiskGateCard(card, recentRejection = false) {
   if (recentRejection === true) return true;
   if (card.review) return true;
   if (card.risk === 'HIGH' || card.risk === 'high') return true;
+  const pr = card.policy && typeof card.policy === 'object' ? card.policy.risk : undefined;
+  if (pr === 'HIGH' || pr === 'high') return true;
+  const d = card.declared_op;
+  if (d !== undefined && (!d || typeof d !== 'object' || typeof d.op_kind !== 'string' || operationRisk(d.op_kind).high)) return true;
   return HIGH_RISK_GATE_TOOL_RE.test(String(card.tool ?? ''));
 }
 
@@ -178,19 +193,47 @@ function tryParseJsonObject(text) {
   }
 }
 
-function extractKvLines(text) {
-  const kv = {};
-  if (typeof text !== 'string') return kv;
-  for (const ln of text.split('\n')) {
-    const idx = ln.indexOf(':');
-    if (idx > 0) {
-      const k = ln.slice(0, idx).trim();
-      const v = ln.slice(idx + 1).trim();
-      if (k && !Object.hasOwn(kv, k)) kv[k] = v;
-    }
-  }
-  return kv;
+const CURRENCY_DIGITS = Object.freeze(Object.fromEntries(([
+  [0, 'BIF CLP DJF GNF JPY KMF KRW PYG RWF VND VUV XAF XOF XPF'],
+  [2, 'AED AUD BRL CAD CHF CNY CZK DKK EUR GBP HKD ILS INR MXN MYR NOK NZD PHP PLN SAR SEK SGD THB USD ZAR'],
+  [3, 'BHD JOD KWD OMR TND'],
+]).flatMap(([d, codes]) => codes.split(' ').map((c) => [c, d]))));
+
+function decimal(n, d) {
+  const s = String(n);
+  if (!d) return s;
+  const p = s.padStart(d + 1, '0');
+  return p.slice(0, -d) + '.' + p.slice(-d);
 }
+function refundText(n, c) {
+  if (!Object.hasOwn(CURRENCY_DIGITS, c)) return n + ' minor units ' + c;
+  const d = CURRENCY_DIGITS[c];
+  return decimal(n, d) + ' ' + c + (d ? ' (' + n + ' minor units)' : '');
+}
+
+// Bodies the Broker itself renders or reads from its own store. Shown verbatim as what happens, never interpreted.
+const BROKER_BODY_OPS = new Set(['authority.grant', 'resource.delete', 'git.push_commits', 'file.move', 'file.delete']);
+const RISK_CLASSES = new Set(['money', 'delete', 'send', 'state_change', 'other']);
+
+/** risk and reversibility of one Broker operation from the operation manifest, AXES and the hash-verified core fields */
+export function operationRisk(opKind, core = null) {
+  const m = getActuatorAssurance(opKind);
+  if (m.registered) {
+    const ax = Object.hasOwn(AXES, opKind) ? AXES[opKind] : { reversible: false, widens_authority: true };
+    const riskClass = m.axes.risk_class;
+    const widens = m.axes.widens_authority !== false || ax.widens_authority !== false;
+    const reversibility = m.axes.reversibility === 'reversible' && ax.reversible !== true ? 'irreversible' : m.axes.reversibility;
+    const high = widens || GRANT_HIGH_RISK_OPS.has(opKind) || riskClass === 'money' || riskClass === 'delete'
+      || reversibility === 'irreversible' || ASSURANCE_FLOOR_RANK[m.floor] >= ASSURANCE_FLOOR_RANK.critical_approval;
+    return { riskClass, widens, reversibility, high, known: true };
+  }
+  if (core && RISK_CLASSES.has(core.risk_class) && typeof core.reversible === 'boolean') {
+    const high = core.reversible !== true || core.risk_class === 'money' || core.risk_class === 'delete';
+    return { riskClass: core.risk_class, widens: false, reversibility: core.reversible ? 'reversible' : 'irreversible', high, known: true };
+  }
+  return { riskClass: 'other', widens: true, reversibility: 'irreversible', high: true, known: false };
+}
+
 
 function extractRequesterNoteFromObj(obj) {
   if (!obj || typeof obj !== 'object') return null;
@@ -274,32 +317,30 @@ function buildDeterministicBrokerSummary({ opKind, target, fields, amount }) {
   return amount ? (op + ' \u00b7 ' + tgt + ' \u00b7 ' + amount) : (op + ' \u00b7 ' + tgt);
 }
 
-function buildFactualBrokerRiskLine({ opKind, target, riskClass, reversible, amount, executionMode }) {
+function buildFactualBrokerRiskLine({ opKind, target, riskClass, reversible, reversibility, amount, widens, known }) {
   const tgt = oneLine(target || 'target', 90);
-  if (riskClass === 'money' || opKind === 'payment.refund' || opKind === 'stripetest.refund') {
-    return 'External financial side effect on ' + tgt + (amount ? ' (' + amount + ')' : '') + '; irreversible once executed.';
+  if (!known) return 'Unknown operation on ' + tgt + ' with no verified operation metadata; treated as high risk.';
+  if (riskClass === 'money') {
+    return 'External financial side effect on ' + tgt + (amount ? ' (' + amount + ')' : ' (no signed amount)') + '; irreversible once executed.';
   }
-  if (riskClass === 'delete' || opKind === 'resource.delete' || opKind === 'file.delete' || opKind === 'objstore.delete') {
-    return 'Destructive deletion on ' + tgt + '; removed data may not be recoverable.';
+  if (widens) return 'Grants or exercises authority on ' + tgt + '; effects may be used immediately and are hard to take back.';
+  if (riskClass === 'delete') {
+    return reversible === true ? 'Removes ' + tgt + '; operation metadata marks it recoverable.' : 'Destructive deletion on ' + tgt + '; removed data may not be recoverable.';
   }
-  if (opKind === 'deploy.staging_release' || opKind.startsWith('deploy.')) {
-    const revTxt = reversible === true ? 'reversible by redeploying previous artifact' : (reversible === false ? 'irreversible' : 'reversibility unconfirmed');
-    return 'External deployment to ' + tgt + ' (async job with SHA read-back; ' + revTxt + ').';
+  if (opKind.startsWith('deploy.')) {
+    const revTxt = reversible === true ? 'reversible by redeploying previous artifact' : 'irreversible';
+    return 'External deployment to ' + tgt + ' (' + revTxt + ').';
   }
   if (opKind === 'git.push_commits' || opKind === 'git.push') {
-    return 'External git ref update on ' + tgt + (reversible === true ? '; reversible via revert/force-push if allowed.' : '; reversibility depends on remote policy.');
+    return 'External git ref update on ' + tgt + '; can be undone only by a later compensating change.';
   }
-  if (reversible === false) {
-    return 'Irreversible external side effect on ' + tgt + '; cannot be undone once executed.';
-  }
-  if (reversible === true) {
-    return 'External state change on ' + tgt + (executionMode === 'async' ? ' (async)' : '') + '; operation metadata marks it reversible.';
-  }
-  return 'External operation on ' + tgt + '; reversibility is not confirmed by operation metadata.';
+  if (reversible === true) return 'External state change on ' + tgt + '; operation metadata marks it reversible.';
+  if (reversibility === 'compensatable') return 'External state change on ' + tgt + '; can be undone only by a later compensating change.';
+  return 'Irreversible external side effect on ' + tgt + '; cannot be undone once executed.';
 }
 
 /**
- * Parse and normalize a Broker MCP card ([mcp-broker]) into the unified view model.
+ * Normalize a Broker MCP card ([mcp-broker]) into the unified view model.
  */
 export function formatBrokerApprovalCard(card, { nowMs = Date.now(), timeZone } = {}) {
   const opKind = String(card?.op_kind ?? '');
@@ -309,123 +350,73 @@ export function formatBrokerApprovalCard(card, { nowMs = Date.now(), timeZone } 
     ? card.statement_sha256
     : (statement ? sha(Buffer.from(statement, 'utf8')) : '');
 
-  let parsedStmt = null;
-  try {
-    const nl = statement.indexOf('\n');
-    if (nl >= 0) parsedStmt = JSON.parse(statement.slice(nl + 1));
-  } catch {
-    parsedStmt = null;
-  }
+  let st = null;
+  try { const v = parseStatement(statement); if (v && typeof v === 'object' && !Array.isArray(v) && v.v === 1 && v.kind === 'approve') st = v; } catch { st = null; }
+  const pvText = typeof st?.preview?.text === 'string' ? st.preview.text : '';
 
-  const pvText = typeof parsedStmt?.preview?.text === 'string' ? parsedStmt.preview.text : '';
-  const pvJson = tryParseJsonObject(pvText);
-  const pvKv = pvJson ? {} : extractKvLines(pvText);
-  const cf = parsedStmt?.preview_obj?.core_fields && typeof parsedStmt.preview_obj.core_fields === 'object'
-    ? parsedStmt.preview_obj.core_fields
-    : null;
-  const facts = parsedStmt?.facts && typeof parsedStmt.facts === 'object' ? parsedStmt.facts : null;
+  const previewOk = !!st && previewObjMatches(st);
+  const core = previewOk && st.preview_obj !== undefined ? st.preview_obj.core_fields : null;
+  const consistent = !!st && previewOk && st.kind === 'approve'
+    && (st.op_kind === undefined || st.op_kind === opKind)
+    && st.recipient?.id === target
+    && (st.preview_sha256 === undefined || core !== null);
 
-  // Structured non-note fields (only from signed statement)
   const fields = {};
-  const addStructured = (src) => {
-    if (!src || typeof src !== 'object') return;
-    for (const [k, v] of Object.entries(src)) {
-      if (AGENT_FREE_TEXT_KEYS.has(k.toLowerCase())) continue;
-      if (v !== undefined && v !== null && !Object.hasOwn(fields, k)) fields[k] = v;
-    }
-  };
-  addStructured(facts);
-  addStructured(cf);
-  addStructured(pvJson);
-  addStructured(pvKv);
-
-  // Extract agent-supplied requester note separately (NEVER into summary)
-  let requesterNote = null;
-  if (pvJson) requesterNote = extractRequesterNoteFromObj(pvJson);
-  if (!requesterNote) {
-    for (const k of AGENT_FREE_TEXT_KEYS) {
-      if (Object.hasOwn(pvKv, k) && pvKv[k]) {
-        requesterNote = reviewText(pvKv[k]);
-        break;
-      }
-    }
-  }
-  if (!requesterNote && typeof parsedStmt?.preview_obj?.adapter_note === 'string' && parsedStmt.preview_obj.adapter_note.trim()) {
-    const an = reviewText(parsedStmt.preview_obj.adapter_note.trim());
-    // adapter_note may carry requester note; treat it as separate requester note when it looks free-form
-    requesterNote = an;
+  if (core) {
+    for (const [k, v] of Object.entries(core)) if (v !== undefined && v !== null) fields[k] = v;
+    const bf = core.bound_fields;
+    if (bf && typeof bf === 'object' && !Array.isArray(bf)) for (const [k, v] of Object.entries(bf)) if (!Object.hasOwn(fields, k) && (typeof v === 'string' || Number.isSafeInteger(v))) fields[k] = v;
   }
 
-  // Amount / scope
   let amount = null;
-  if (cf && cf.amount !== undefined && cf.unit) {
-    amount = oneLine(cf.amount + ' ' + cf.unit + (cf.exponent ? ' (10^-' + cf.exponent + ')' : ''), 80);
-  } else if (pvKv.amount) {
-    amount = oneLine(pvKv.amount, 80);
-  } else if (parsedStmt?.refund && typeof parsedStmt.refund === 'object' && parsedStmt.refund.amount_minor !== undefined) {
-    amount = oneLine(parsedStmt.refund.amount_minor + ' ' + (parsedStmt.refund.currency ?? ''), 80);
-  } else {
-    const m = /\b(\d+)\s+([A-Za-z]{3})\b/.exec(pvText);
-    if (m) amount = oneLine(m[1] + ' ' + m[2].toUpperCase(), 80);
+  let currency = null;
+  let amountBad = false;
+  if (st && (opKind === REFUND_OP || Object.hasOwn(st, 'refund_amount_minor') || Object.hasOwn(st, 'refund_currency'))) {
+    if (opKind === REFUND_OP && isRefundAmount(st.refund_amount_minor) && isRefundCurrency(st.refund_currency)) {
+      currency = st.refund_currency;
+      amount = refundText(st.refund_amount_minor, currency);
+    } else amountBad = true;
+  } else if (core && core.amount !== undefined) {
+    const e = core.exponent ?? 0;
+    if (Number.isSafeInteger(core.amount) && core.amount >= 0 && typeof core.unit === 'string' && /^[A-Za-z0-9_.-]{1,32}$/.test(core.unit) && Number.isInteger(e) && e >= 0 && e <= 6) {
+      currency = core.unit;
+      amount = decimal(core.amount, e) + ' ' + core.unit + (e ? ' (' + core.amount + ' x 10^-' + e + ')' : '');
+    } else amountBad = true;
   }
 
-  // Risk class & honest reversibility (only true when explicitly confirmed)
-  const riskClass = (cf && typeof cf.risk_class === 'string' ? cf.risk_class : null)
-    || pvKv.risk_class
-    || (opKind === 'payment.refund' || opKind === 'stripetest.refund' ? 'money'
-      : (opKind === 'resource.delete' || opKind === 'objstore.delete' || opKind === 'file.delete' ? 'delete' : ''));
-
-  let reversible = null;
-  if (cf && typeof cf.reversible === 'boolean') {
-    reversible = cf.reversible;
-  } else if (pvKv.reversible === 'true') {
-    reversible = true;
-  } else if (pvKv.reversible === 'false') {
-    reversible = false;
-  } else if (riskClass === 'money' || riskClass === 'delete') {
-    reversible = false;
-  }
-
-  const isHighRiskOp = reversible === false || riskClass === 'money' || riskClass === 'delete' || riskClass === 'high' || riskClass === 'critical';
+  const op = operationRisk(opKind, consistent ? core : null);
+  const riskClass = op.riskClass;
+  if (riskClass === 'money' && !amount) amountBad = true;
+  const reversible = op.reversibility === 'reversible' ? true : op.reversibility === 'irreversible' ? false : null;
+  const isHighRiskOp = op.high || !consistent || amountBad;
   const recentRejection = card?.recent_target_rejection === true;
   const highRisk = isHighRiskOp || recentRejection;
 
-  // Deterministic factual summary (NEVER contains requesterNote)
   const summary = buildDeterministicBrokerSummary({ opKind, target, fields, amount });
 
-  // Factual "What happens" preview (excluding agent-supplied free-text keys from JSON)
-  let whatFull = '';
-  if (pvJson) {
-    const factualObj = {};
-    for (const [k, v] of Object.entries(pvJson)) {
-      if (!AGENT_FREE_TEXT_KEYS.has(k.toLowerCase())) factualObj[k] = v;
-    }
-    whatFull = Object.keys(factualObj).length > 0 ? JSON.stringify(factualObj) : summary;
-  } else {
-    const nonNoteLines = pvText
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => {
-        if (!l) return false;
-        const idx = l.indexOf(':');
-        if (idx > 0) {
-          const k = l.slice(0, idx).trim().toLowerCase();
-          if (AGENT_FREE_TEXT_KEYS.has(k) || k === 'reversible') return false;
-        }
-        return true;
-      });
-    whatFull = nonNoteLines.length > 0 ? nonNoteLines.join(' · ') : summary;
-  }
+  const body = pvText ? reviewText(pvText) : '';
+  const brokerBody = BROKER_BODY_OPS.has(opKind);
+  const noteParts = [];
+  if (core && typeof st.preview_obj.adapter_note === 'string' && st.preview_obj.adapter_note.trim()) noteParts.push(reviewText(st.preview_obj.adapter_note));
+  if (body && !brokerBody) noteParts.push(body);
+  const requesterNote = noteParts.length ? noteParts.join('\n\n') : null;
+
+  const pre = core && core.precondition && typeof core.precondition === 'object' ? core.precondition : null;
+  let whatFull = summary;
+  if (core && core.bound_fields && typeof core.bound_fields === 'object') for (const [k, v] of Object.entries(core.bound_fields)) if (!(pre && pre.kind === k && pre.expected === v) && !String(core.target_id).endsWith(':' + String(v))) whatFull += ' · ' + oneLine(reviewText(k + '=' + String(v)), 180);
+  if (pre && typeof pre.kind === 'string') whatFull += ' · requires ' + oneLine(reviewText(pre.kind + '=' + String(pre.expected)), 120);
+  if (brokerBody && body) whatFull = body;
   const what = whatForWatch(whatFull, oneLine(whatFull, WHAT_CARD_LIMIT));
 
-  // Collect full SHAs for details
   const fullShas = [];
   for (const [k, v] of Object.entries(fields)) {
     if (looksLikeSha(v)) fullShas.push({ label: k, value: String(v) });
   }
+  if (st && looksLikeSha(st.bind_sha256)) fullShas.push({ label: 'bind_sha256', value: st.bind_sha256 });
 
-  const executionMode = typeof parsedStmt?.execution_mode === 'string' ? parsedStmt.execution_mode : null;
-  const riskLine = buildFactualBrokerRiskLine({ opKind, target, riskClass, reversible, amount, executionMode });
+  const riskLine = !st ? 'The statement cannot be read; do not approve without inspecting it.'
+    : !consistent ? 'The statement fields do not match this card or lack verified operation metadata; treat as high risk.'
+    : buildFactualBrokerRiskLine({ opKind, target, riskClass, reversible, reversibility: op.reversibility, amount, widens: op.widens, known: op.known });
   const warning = recentRejection
     ? 'A similar request on this target was recently rejected — verify this is not an automated retry.'
     : null;
@@ -446,6 +437,9 @@ export function formatBrokerApprovalCard(card, { nowMs = Date.now(), timeZone } 
     what,
     what_full: whatFull,
     amount,
+    currency,
+    riskClass,
+    reversibility: op.reversibility,
     requesterNote: requesterNote ? oneLine(requesterNote, 400) : null,
     requesterNoteFull: requesterNote,
     risk: highRisk ? 'HIGH' : 'normal',
@@ -489,37 +483,14 @@ export function formatGateApprovalCard(card, { recentRejection = false, cardSha2
   // Extract agent-supplied requester note separately (NEVER into summary)
   const requesterNote = pvJson ? extractRequesterNoteFromObj(pvJson) : null;
 
-  // Build deterministic summary from server/tool + structured non-note scalar keys
-  const keyBits = [];
-  if (pvJson) {
-    const priorityKeys = ['env', 'path', 'file', 'target', 'repo', 'branch', 'ref', 'channel', 'id', 'url', 'table', 'key', 'name'];
-    const seen = new Set();
-    for (const k of priorityKeys) {
-      if (Object.hasOwn(pvJson, k) && !AGENT_FREE_TEXT_KEYS.has(k.toLowerCase())) {
-        const v = pvJson[k];
-        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-          keyBits.push(k + '=' + oneLine(reviewText(String(v)), 48));
-          seen.add(k);
-        }
-      }
-      if (keyBits.length >= 2) break;
-    }
-    if (keyBits.length === 0) {
-      for (const [k, v] of Object.entries(pvJson)) {
-        if (seen.has(k) || AGENT_FREE_TEXT_KEYS.has(k.toLowerCase())) continue;
-        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-          keyBits.push(k + '=' + oneLine(reviewText(String(v)), 48));
-          if (keyBits.length >= 2) break;
-        }
-      }
-    }
-  }
-  const summary = keyBits.length > 0
-    ? ('MCP ' + oneLine(opLabel, 64) + ' \u00b7 ' + keyBits.join(', '))
-    : ('MCP ' + oneLine(opLabel, 80));
+  // Only the server, the tool and what the owner declared; the call arguments are shown apart under their own label
+  const amount = pvJson && sha(Buffer.from(pvRaw, 'utf8')) === card?.args_sha256 ? declaredAmountText(declaredAmount(card?.declared_op, pvJson)) : null;
+  const declKind = card?.declared_op && typeof card.declared_op.op_kind === 'string' ? oneLine(reviewText(card.declared_op.op_kind), 48) : null;
+  const facts = [declKind, amount].filter(Boolean);
+  const summary = 'MCP ' + oneLine(opLabel, 80) + (facts.length ? ' \u00b7 ' + facts.join(', ') : '');
 
   // Honest reversibility: MCP gate tools do NOT provide verified rollback metadata, so NEVER claim REVERSIBLE.
-  const reversible = card?.reversible === true ? true : (highRisk ? false : null);
+  const reversible = highRisk ? false : null;
   const reversibilityLabel = reversible === true ? 'REVERSIBLE' : (reversible === false ? 'IRREVERSIBLE' : null);
 
   const badge = highRisk
@@ -559,7 +530,8 @@ export function formatGateApprovalCard(card, { recentRejection = false, cardSha2
     summary,
     what: what || '(press s to view full card)',
     what_full: pvFull,
-    amount: null,
+    argsLabel: CALL_ARGS_LABEL,
+    amount,
     requesterNote: requesterNote ? oneLine(requesterNote, 400) : null,
     requesterNoteFull: requesterNote,
     risk: highRisk ? 'HIGH' : 'normal',
@@ -599,10 +571,12 @@ export function formatTerminalWatchCard(view) {
     '  Action       : ' + oneLine(view.op_kind, 64) + '  ' + view.badge,
     '  Target       : ' + oneLine(view.target, 120),
     ...(view.amount ? ['  Amount/Scope : ' + oneLine(view.amount, 80)] : []),
-    '  What happens : ' + (view.what || '(press s to view full statement)'),
-    ...(view.requesterNote ? ['  Requester note (agent-supplied): ' + whatForWatch(view.requesterNoteFull ?? view.requesterNote, oneLine(view.requesterNote, WHAT_CARD_LIMIT))] : []),
+    ...(view.argsLabel ? [] : ['  What happens : ' + (view.what || '(press s to view full statement)')]),
+    ...(view.riskClass ? ['  Risk class   : ' + oneLine(view.riskClass + ' · ' + view.reversibility, 64)] : []),
+    ...(view.requesterNote ? ['  ' + AGENT_NOTE_LABEL + ': ' + whatForWatch(view.requesterNoteFull ?? view.requesterNote, oneLine(view.requesterNote, WHAT_CARD_LIMIT))] : []),
     '  Risk & Impact: ' + oneLine(view.riskLine, 200),
     ...(view.warning ? ['  Warning      : ' + oneLine(view.warning, 200)] : []),
+    ...(view.argsLabel ? ['  ' + view.argsLabel + ': ' + (view.what || '(press s to view full card)')] : []),
     '  Expires      : ' + oneLine(view.expiresDisplay, 64),
     '  Details      : press [s] for Source, Pending ID, Statement hash, and full payload',
   ];

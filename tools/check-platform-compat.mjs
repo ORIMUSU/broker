@@ -148,7 +148,7 @@ export function checkPlatformCompat({
     'tools/bench-stageA.mjs',
     'tools/conformance-kit.mjs',
     'tools/check-governance-invariants.mjs',
-    'tools/live-e2e-harness.mjs',
+    'tools/guard-live-e2e.mjs',
     'tools/check-platform-compat.mjs',
     'packaging/build-rc-pack.sh',
   ];

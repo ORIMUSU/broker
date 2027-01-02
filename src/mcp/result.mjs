@@ -2,6 +2,7 @@
 // What the LLM may see: status, a code (^[A-Z][A-Z0-9_]{0,39}$ or the fallback), pending_id, tool, expires_at (ISO), duplicate,
 // record_ref (short id), a fixed message from MESSAGES. Never: statement bytes, signature, nonce, bind values, paths, stack traces,
 // Guard / Broker error text. Every output object is rebuilt from an allowlist (pick) before it is serialised.
+import {READBACKS} from './outcome-view.mjs';
 export const CODE_RE=/^[A-Z][A-Z0-9_]{0,39}$/;
 const ISO_RE=/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const PID_RE=/^p_[0-9a-f]{32}$/;
@@ -10,7 +11,7 @@ const TOOL_RE=/^[a-z][a-z0-9_]{0,39}$/;
 const ENV_RE=/^[a-z][a-z0-9._-]{0,31}$/;
 const SHA_RE=/^(?:[0-9a-f]{40,64}|sha256:[0-9a-f]{64})$/;
 const JOB_STATUSES=Object.freeze(['started','running','succeeded','failed','timed_out']);
-const VERIFICATIONS=Object.freeze(['PENDING','MATCH','MISMATCH','FAILED','UNREACHABLE']);
+const VERIFICATIONS=READBACKS;
 const TIERS=Object.freeze(['E0','E1','E2','E3']);
 export const STATUSES=Object.freeze(['pending_approval','refused','executed','started','running','succeeded','failed','mismatch','unknown','unresolved','expired','not_pending','unknown_id']);
 export const MESSAGES=Object.freeze({
@@ -22,6 +23,8 @@ export const MESSAGES=Object.freeze({
   refused_early:'Refused before anything was sent to the Guard.',
   refused_latched:'Refused, and this shell is now latched until it restarts. It cannot rule out that the Guard or the Broker acted. Ask the owner to check before asking again.',
   executed:'The Broker reported the operation as delivered.',
+  executed_verified:'The Broker reported the operation as delivered and read-back confirmed it (MATCH).',
+  executed_unverified:'The Broker reported the operation as delivered, but read-back did NOT confirm it. Do not assume the result is as approved and do not retry automatically; ask the owner to check.',
   started:'The Broker started the async job. Poll guard_status with pending_id until completion and read-back verification.',
   running:'The async job is still running. Poll guard_status with pending_id until completion and read-back verification.',
   succeeded:'The async job completed and independent read-back verified the expected environment and artifact SHA (MATCH).',
@@ -59,6 +62,7 @@ export function pick(o){
   if(o&&typeof o.expires_at==='string'&&ISO_RE.test(o.expires_at))out.expires_at=o.expires_at;
   if(o&&o.duplicate===true)out.duplicate=true;
   if(o&&typeof o.record_ref==='string'&&REF_RE.test(o.record_ref))out.record_ref=o.record_ref;
+  if(o&&typeof o.attempt_ref==='string'&&/^[0-9a-f]{8,64}$/.test(o.attempt_ref))out.attempt_ref=o.attempt_ref;
   if(o&&typeof o.job_id==='string'&&REF_RE.test(o.job_id))out.job_id=o.job_id;
   if(o&&typeof o.job_status==='string'&&JOB_STATUSES.includes(o.job_status))out.job_status=o.job_status;
   if(o&&typeof o.verification==='string'&&VERIFICATIONS.includes(o.verification))out.verification=o.verification;
@@ -73,7 +77,7 @@ export function pick(o){
     out.human_rejected=true;
     out.do_not_retry=true;
   }
-  out.message=messageFor(status,out.code);
+  out.message=status==='executed'&&out.verification?(out.verification==='MATCH'?MESSAGES.executed_verified:MESSAGES.executed_unverified):messageFor(status,out.code);
   return out;
 }
 /** MCP CallToolResult. isError marks a tool-level failure (refused / unknown_id); pending_approval is a normal result. */

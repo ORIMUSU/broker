@@ -4,13 +4,11 @@ import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
-import { sha256, canon } from '../../src/canon.mjs';
-import { CARD_FORMAT } from '../../src/mcp/gate-core.mjs';
+import { pinRemoteCards, remoteCard } from '../helpers/remote-cards.mjs';
 import { gatePaths } from '../../src/mcp/generic-gate.mjs';
 import { verifyGateHmacJournal } from '../../src/mcp/gate-hmac-journal.mjs';
 import { createRemoteApproveServer } from '../../src/remote/remote-approve-server.mjs';
-import { buildSlackApprovalPayload, signSlackRequest } from '../../src/remote/slack-relay.mjs';
+import { signSlackRequest } from '../../src/remote/slack-relay.mjs';
 
 const TMP_BASE = process.env.TMPDIR;
 if (!TMP_BASE) throw new Error('TMPDIR must be set (never /tmp)');
@@ -26,22 +24,7 @@ function makeSignerFile(dir) {
 }
 
 function writeTestCard(wsDir, { server = 'stripe', tool = 'refund', args = { amount: 1500, currency: 'USD' }, ttlMs = 300_000 } = {}) {
-  const P = gatePaths(wsDir);
-  mkdirSync(P.cards, { recursive: true, mode: 0o700 });
-  const cardId = randomBytes(16).toString('hex');
-  const preview = canon(args);
-  const card = {
-    format: CARD_FORMAT,
-    card_id: cardId,
-    server,
-    tool,
-    args_sha256: sha256(preview),
-    preview,
-    created_at: new Date().toISOString(),
-    expires_at: new Date(Date.now() + ttlMs).toISOString(),
-  };
-  writeFileSync(join(P.cards, cardId + '.json'), JSON.stringify(card, null, 2) + '\n', { mode: 0o600 });
-  return card;
+  return remoteCard(wsDir, { server, tool, args, ttlMs });
 }
 
 function httpRaw({ port, method = 'GET', path, headers = {}, rawBody = null }) {
@@ -79,6 +62,7 @@ test('Phase 6A Security Hardening & Slack Relay Verification', async (t) => {
 
   const wsDir = join(work, 'ws');
   mkdirSync(wsDir, { recursive: true, mode: 0o700 });
+  pinRemoteCards(wsDir, ['stripe/refund', 's3/delete_version', 'github/update_issue', 'discord/post']);
   const signersPath = makeSignerFile(work);
   const P = gatePaths(wsDir);
 
@@ -222,20 +206,6 @@ test('Phase 6A Security Hardening & Slack Relay Verification', async (t) => {
         note: 'token ghp_1234567890abcdefghij',
       },
     });
-
-    // Secret-free payload builder check
-    const slackMsg = buildSlackApprovalPayload({
-      card: secretCard,
-      statementSha256: 'a'.repeat(64),
-      remoteUrl: 'https://user:pass@approve.example.com/v1/approvals/' + secretCard.card_id + '?token=LEAKED',
-    });
-    const serialized = JSON.stringify(slackMsg);
-    assert.ok(!serialized.includes('sk_test_SUPERSECRETVALUE12345'));
-    assert.ok(!serialized.includes('SECRETTOKEN'));
-    assert.ok(!serialized.includes('ghp_1234567890abcdefghij'));
-    assert.ok(!serialized.includes('LEAKED'));
-    assert.ok(!serialized.includes('user:pass'));
-    assert.ok(serialized.includes('ssh-keygen -Y sign'));
 
     const slackSecret = 'slack_signing_secret_for_offline_test_123456';
     const srv = createRemoteApproveServer({

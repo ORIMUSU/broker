@@ -21,7 +21,7 @@ Requirements: Node.js 22.15+, `/usr/bin/ssh-keygen`, and a C compiler (`cc`) to 
 ## What the Demo Verifies (47/47 Checks)
 
 1. **Zero-edit core registration:** registers `demo.ticket` using only `demo-op.mjs` and a mode `0600` static manifest, confirming the SHA-256 digest of `src/` is unchanged and `src/` contains 0 references to `demo.ticket`.
-2. **Delegation & out-of-scope refusal:** computes `delegation_sha` with `tools/delegation-sha.mjs --manifest` (confirming `DELEGATION_MALFORMED OP_KIND` without `--manifest`), and verifies refusal for `DELEGATION_CONDITION_VIOLATED`, `DELEGATION_TARGET_OUT_OF_SCOPE`, and missing proof (`IFC_PROOF_REQUIRED`).
+2. **Delegation & out-of-scope refusal:** computes `delegation_sha` with `guard delegation sha --manifest` (confirming `DELEGATION_MALFORMED OP_KIND` without `--manifest`), and verifies refusal for `DELEGATION_CONDITION_VIOLATED`, `DELEGATION_TARGET_OUT_OF_SCOPE`, and missing proof (`IFC_PROOF_REQUIRED`).
 3. **Owner approval card → execute → read-back:** `CARD_PENDING` → owner signs the card statement and calls `actuate_approve` → retry returns `DELIVERED` → `actuate_verify` returns `MATCH`.
 4. **Tamper detection:** mutating the target store returns `MISMATCH` (held as `UNVERIFIED`); restoring it returns `MATCH`.
 5. **Lost response & Broker restart:**
@@ -37,6 +37,6 @@ Requirements: Node.js 22.15+, `/usr/bin/ssh-keygen`, and a C compiler (`cc`) to 
 
 ## Scope & Notes
 
-- This demo exercises the **direct Broker path**. For the MCP path, see `test/generic-v1-h11-mcp.test.mjs`, `examples/ops/stripe-test-refund/`, and [`docs/ADD-OPERATION-GUIDE.md`](../../../docs/ADD-OPERATION-GUIDE.md) §3.5.
+- This demo exercises the **direct Broker path**. For the MCP path, see `test/generic-v1-h11-mcp.test.mjs`, `examples/ops/stripe-test-refund/`, and [`docs/ADD-OPERATION-GUIDE.md`](../../../docs/ADD-OPERATION-GUIDE.md) section 3.5.
 - Approval mode uses a local throwaway key (`test`) for practice, not a production deployment.
 - Fault injection (`lost_after_commit`, etc.) is a test feature of the demo adapter, not of Guard Core.

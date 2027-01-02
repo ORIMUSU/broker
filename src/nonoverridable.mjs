@@ -1,4 +1,5 @@
 import {readonlySet} from './readonly-set.mjs';
+import {previewObjMatches} from './approval.mjs';
 import {isExternalSend,EXTERNAL_SEND_TOOLS} from './external-send.mjs';
 // Non-overridable deny class.
 // A decision in this class is final: no approval, re-request or admin operation turns it into AUTO/EXECUTED.
@@ -74,7 +75,7 @@ export function bindingProblems({st,p,pl,session,guardId,guardAlias,guardFp,sess
       // the Broker's own body check still bind the destination and the exact text)
       chk((typeof st.bind_sha256==='string'&&st.bind_sha256===pl.actuate.bind_sha256)||
         (pl.actuate.op_kind==='discord.post'&&st.bind_sha256===undefined&&pl.actuate.bind_sha256===undefined),'bind_sha256');
-      if(pl.actuate.preview_sha256!==undefined||st.preview_sha256!==undefined)chk(st.preview_sha256===pl.actuate.preview_sha256,'preview_sha256');
+      if(pl.actuate.preview_sha256!==undefined||st.preview_sha256!==undefined){chk(st.preview_sha256===pl.actuate.preview_sha256,'preview_sha256');chk(previewObjMatches(st),'preview_obj');}
       // the signed refund amount / currency are the ones actuate_prepare gave (both absent for every other operation)
       chk(st.refund_amount_minor===pl.actuate.refund_amount_minor&&st.refund_currency===pl.actuate.refund_currency&&
         (pl.actuate.op_kind!=='payment.refund'||(Number.isSafeInteger(st.refund_amount_minor)&&st.refund_amount_minor>=1&&typeof st.refund_currency==='string'&&/^[A-Z]{3}$/.test(st.refund_currency))),'refund');}

@@ -41,7 +41,7 @@ Common Spec v2 preserves **100% backward compatibility** with all built-in opera
   - `guard init` writes `owner/grant_signers` with `namespaces="immune-guard-grant-v1,immune-guard-grant-v2"`; the grant verifier accepts only these two namespaces in that file, so signatures in any other namespace are refused.
   - Grant v2 uses a distinct header (`IMMUNE-GUARD-GRANT-v2\n`) and SSH signature namespace (`immune-guard-grant-v2`), separate from Grant v1 (`IMMUNE-GUARD-GRANT-v1\n` / `immune-guard-grant-v1`), so a v1 signature never verifies as v2.
   - Grant v2 carries `budget: { metric, unit, max_total, max_per_op, per_window? }` and optional `allow_high_risk: true` (all part of the canonical signed statement) in addition to `max_uses`.
-  - Before calling `execute()`, the core writes a durable `grant-reserve` journal line. On `DELIVERED` (or verified `MATCH`), it writes `grant-commit`. On `NOT_SENT`, it writes `grant-release`.
+  - Before calling `execute()`, the core writes a durable `grant-reserve` journal line. On `DELIVERED` (or verified `MATCH`), it writes `grant-commit`. When the core refuses before calling `execute()`, or a built-in actuator refuses before sending anything, it writes `grant-release`. A `NOT_SENT` from an external actuator keeps the reservation.
   - On `UNKNOWN` or `PENDING`, the reservation is **held indefinitely** (no automatic timeout release) and is released only on proven `E3` `not_executed` reconciliation or an explicit owner `not_delivered` resolution (`actuate_resolve`, owner-only socket; it may carry the owner's SSH signature `sig` over `IMMUNE-GUARD-RESOLVE-v1\n` + canonical JSON `{"attempt_id":...,"resolution":...,"v":1}` + newline, refused with `RESOLVE_BAD_SIGNATURE` when it does not verify and journaled as `signed: true` when it does). Journal replay on Broker restart restores all active reservations and committed totals deterministically.
 
 ### Pillar 2 — Preconditions & TOCTOU Protection
@@ -67,6 +67,7 @@ Execution outcome (`NOT_EXECUTED | DELIVERED | NOT_SENT | OBSERVED | PENDING | U
 
 - **Owner ceiling (`max_evidence_tier`):** The core clamps any adapter-claimed `evidence_tier` to `min(adapterClaim, ownerSpec.max_evidence_tier)`. An adapter can never inflate its recorded evidence tier above the owner's manifest ceiling.
 - **Evidence-tier floor (Delegation v2):**
+  - **Scope:** the floor applies only to external operations loaded from an owner manifest, which carry an owner-pinned `ownerSpec`. It compares that operation's declared `max_evidence_tier` with the floor before execution. Built-in operations have no `ownerSpec`, so no minimum evidence tier is enforced for them, including `payment.refund` and `resource.delete`, and a Delegation v2 `min_evidence_tier` does not apply to them. Their risk rating is fixed in the Broker and their read-back is whatever each built-in adapter does. For `mcp.call`, read-back is optional: it happens only when the owner configures a read-back tool under `receipts` in the `mcp.call` configuration; otherwise the result is `NOT_FOUND`.
   - Default minimum evidence tier is `E2` for general operations (`state_change`, `send`, `other`) and `E3` for `money` and `delete`.
   - Allowing `E1` is forbidden for `money` and `delete`, and for other classes requires an explicit Delegation v2 record with `min_evidence_tier: "E1"` and a valid owner signature `allow_e1_sig` over `IMMUNE-DELEGATION-E1-v2\n` (namespace `immune-guard-delegation-e1-v2`).
 - **Settling and pending windows:** `settle_delay_s` (minimum seconds after `begin` before `not_executed` auto-resolution is permitted) and `pending_max_s` (maximum seconds an attempt may stay `PENDING` before transitioning to `UNKNOWN`) are configured in `actuators.json`.
@@ -75,13 +76,14 @@ Execution outcome (`NOT_EXECUTED | DELIVERED | NOT_SENT | OBSERVED | PENDING | U
 ### Pillar 4 — Hybrid Core-Rendered Approval Preview & `preview_sha256` Binding
 
 - The core builds the canonical preview object directly from signed `bind`/`args` and owner-pinned manifest fields:
-  - `core_fields`: `op_kind`, `target_kind`, `target_id`, `risk_class`, `reversible`, optional `amount`/`unit`/`exponent`, optional `precondition`, `body_sha256`, `body_length`.
+  - `core_fields`: `op_kind`, `target_kind`, `target_id`, `risk_class`, `reversible`, optional `amount`/`unit`/`exponent`, optional `precondition`, optional `bound_fields`, `body_sha256`, `body_length`. `bound_fields` holds the `plan.bind` fields named by the owner-pinned `preview_fields` list of the manifest.
   - `adapter_note`: optional bounded string (`<= 256` chars) supplied by `plan.preview_note`.
 - **Strict input hygiene (fail-closed, no silent truncation):**
   - C0 controls (except `\n`), DEL/C1, ANSI escape (`0x1b`), zero-width characters (`U+200B..U+200D`, `U+2060`, `U+FEFF`), and BiDi marks/overrides/isolates (`U+061C`, `U+200E..U+200F`, `U+202A..U+202E`, `U+2066..U+2069`) are rejected (`PREVIEW_FORBIDDEN_CHARS`).
   - `adapter_note` exceeding 256 characters is rejected (`PREVIEW_NOTE_TOO_LONG`).
   - `adapter_note` containing forged core field labels (e.g. `amount:`, `op_kind:`, `target_id:`, `risk_class:`, `precondition:`) is rejected (`PREVIEW_NOTE_FORGED_LABEL`).
 - **Cryptographic binding:** `preview_sha256 = sha256(canon({ v: 2, core_fields, adapter_note }))` is bound into both the Broker approval statement and the MCP approval card (`guard-mcp` + `guard-approve-mcp`). Any mismatch is rejected fail-closed (`IFC_PROOF_MISMATCH`).
+- **Signed preview fields:** the MCP Guard's approval statement also carries the same object as `preview_obj`, so CLI and Web UI cards show amount, unit, risk and reversibility from it. Verifiers reject a `preview_obj` that does not hash to `preview_sha256`. A statement with `preview_sha256` but no `preview_obj` (issued by an older Guard) still verifies, but its card is shown as high risk.
 
 ---
 
@@ -108,7 +110,8 @@ Execution outcome (`NOT_EXECUTED | DELIVERED | NOT_SENT | OBSERVED | PENDING | U
         "unit_field": "currency_code",
         "unit_exponents": { "JPY": 0, "USD": 2 }
       },
-      "target_charset": "ascii | utf8"
+      "target_charset": "ascii | utf8",
+      "preview_fields": ["<bind field>"]
     }
   }
 }
@@ -194,4 +197,4 @@ The attempt's `request_id` is the idempotency key sent to the counterparty. Repe
 
 ### 6.4 Reference implementation
 
-[`examples/ops/staging-deploy/`](../examples/ops/staging-deploy/) implements `deploy.staging_release` against an offline loopback staging server with fault injection (`match`, `mismatch`, `failed`, `failed_not_executed`, `timed_out`). Enable it in any workspace in one command (Linux or macOS `light` + Cursor MCP) with `node bin/guard.mjs add deploy.staging_release --dir <ws>`, configure `broker/actuator-config/deploy.staging_release.json` (or `GUARD_STAGING_DEPLOY_URL` / `GUARD_STAGING_DEPLOY_TOKEN`), and verify with `node bin/guard.mjs doctor --dir <ws>`. End-to-end coverage: `node --test test/staging-deploy-async.test.mjs test/guard-add-op.test.mjs`.
+[`examples/ops/staging-deploy/`](../examples/ops/staging-deploy/) implements `deploy.staging_release` against an offline loopback staging server with fault injection (`match`, `mismatch`, `failed`, `failed_not_executed`, `timed_out`). It is a practice example and is not integrated with a real deployment service. Enable it in any workspace in one command (Linux or macOS `light` + Cursor MCP) with `node bin/guard.mjs add deploy.staging_release --dir <ws>`, configure `broker/actuator-config/deploy.staging_release.json` (or `GUARD_STAGING_DEPLOY_URL` / `GUARD_STAGING_DEPLOY_TOKEN`), and verify with `node bin/guard.mjs doctor --dir <ws>`. End-to-end coverage: `node --test test/staging-deploy-async.test.mjs test/guard-add-op.test.mjs`.

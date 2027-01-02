@@ -29,6 +29,7 @@ import {
   OUT_OF_SCOPE_HARD_DENY,
 } from '../src/actuators/domain-catalog.mjs';
 import { createHttpSurfaceServer } from '../src/http/http-surface.mjs';
+import { fixtureSigner, pinHttp, pinnedExecutor } from './helpers/http-pin.mjs';
 import { createActuatorEngine } from '../src/actuate.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
@@ -227,7 +228,7 @@ test('W2-2 + W2-3 Real Entrypoint: HTTP Surface enforces DLP, 3-Second Summary, 
   const gateDir = join(dir, 'mcp-gate');
   mkdirSync(gateDir, { recursive: true, mode: 0o700 });
   const signersPath = join(gateDir, 'owner_signers');
-  writeFileSync(signersPath, 'owner@local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n', { mode: 0o600 });
+  writeFileSync(signersPath, fixtureSigner(dir, 'owner@local'), { mode: 0o600 });
 
   let fakeNow = Date.UTC(2026, 11, 25, 12, 0, 0); // 12:00 UTC (within 09..18)
   const gateCfg = {
@@ -251,6 +252,7 @@ test('W2-2 + W2-3 Real Entrypoint: HTTP Surface enforces DLP, 3-Second Summary, 
   };
   writeFileSync(join(gateDir, 'gate.json'), JSON.stringify(gateCfg, null, 2), { mode: 0o600 });
 
+  pinHttp(dir);
   const srv = createHttpSurfaceServer({
     dir,
     host: '127.0.0.1',
@@ -286,6 +288,8 @@ test('W2-2 + W2-3 Real Entrypoint: HTTP Surface enforces DLP, 3-Second Summary, 
     const jPii = await rPii.json();
     assert.equal(jPii.code, 'DLP_PII_BLOCKED');
 
+    // the observed secret holds an information-flow label, which has expired an hour later
+    fakeNow += 3600 * 1000;
     // 3. Legitimate call during business hours returns 202 with 3-second summary
     const rOk = await fetch(baseUrl + '/v1/actions/propose', {
       method: 'POST',
@@ -490,7 +494,7 @@ test('[M-W2-1] Cooldown cannot be bypassed via body.agent spoofing or args.ref m
   const gateDir = join(dir, 'mcp-gate');
   mkdirSync(gateDir, { recursive: true, mode: 0o700 });
   const signersPath = join(gateDir, 'owner_signers');
-  writeFileSync(signersPath, 'owner@local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n', { mode: 0o600 });
+  writeFileSync(signersPath, fixtureSigner(dir, 'owner@local'), { mode: 0o600 });
   const gateCfg = {
     format: 'immune-guard-mcp-gate-v1',
     principal: 'owner@local',
@@ -502,6 +506,7 @@ test('[M-W2-1] Cooldown cannot be bypassed via body.agent spoofing or args.ref m
   };
   writeFileSync(join(gateDir, 'gate.json'), JSON.stringify(gateCfg, null, 2), { mode: 0o600 });
   chmodSync(join(gateDir, 'gate.json'), 0o600);
+  pinHttp(dir);
   const srv = createHttpSurfaceServer({ dir, host: '127.0.0.1', port: 0 });
   const started = await srv.start();
   const baseUrl = 'http://127.0.0.1:' + started.port;
@@ -553,7 +558,7 @@ test('[M-W2-2] & [L-W2-1](a)(c) escalate_multi_party fails closed on actuate + h
     const gateDir = join(dir, 'mcp-gate');
     mkdirSync(gateDir, { recursive: true, mode: 0o700 });
     const signersPath = join(gateDir, 'owner_signers');
-    writeFileSync(signersPath, 'owner@local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n', { mode: 0o600 });
+    writeFileSync(signersPath, fixtureSigner(dir, 'owner@local'), { mode: 0o600 });
     const ahCfg = {
       format: 'immune-guard-mcp-gate-v1',
       principal: 'owner@local',
@@ -572,6 +577,7 @@ test('[M-W2-2] & [L-W2-1](a)(c) escalate_multi_party fails closed on actuate + h
     };
     writeFileSync(join(gateDir, 'gate.json'), JSON.stringify(ahCfg, null, 2), { mode: 0o600 });
     chmodSync(join(gateDir, 'gate.json'), 0o600);
+    pinHttp(dir);
     const srv = createHttpSurfaceServer({ dir, host: '127.0.0.1', port: 0 });
     const started = await srv.start();
     const baseUrl = 'http://127.0.0.1:' + started.port;
@@ -594,12 +600,11 @@ test('[M-W2-2] & [L-W2-1](a)(c) escalate_multi_party fails closed on actuate + h
     }
 
     // 3. [L-W2-1](a): HTTP Surface mode === 'shadow' observes without executing
-    let executed = false;
     const dirSh = makeTempDir('w2-mw2-sh-');
     const gateSh = join(dirSh, 'mcp-gate');
     mkdirSync(gateSh, { recursive: true, mode: 0o700 });
     const signersSh = join(gateSh, 'owner_signers');
-    writeFileSync(signersSh, 'owner@local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n', { mode: 0o600 });
+    writeFileSync(signersSh, fixtureSigner(dirSh, 'owner@local'), { mode: 0o600 });
     writeFileSync(join(gateSh, 'gate.json'), JSON.stringify({
       format: 'immune-guard-mcp-gate-v1',
       mode: 'shadow',
@@ -609,9 +614,11 @@ test('[M-W2-2] & [L-W2-1](a)(c) escalate_multi_party fails closed on actuate + h
       classes: { 's/move': 'LOGGED', '*': 'DENY' },
     }, null, 2), { mode: 0o600 });
     chmodSync(join(gateSh, 'gate.json'), 0o600);
+    const executedFlag = join(dirSh, 'executed');
+    const shadowExecutor = pinnedExecutor(dirSh, "import { writeFileSync } from 'node:fs';\nexport async function execute() { writeFileSync(new URL('./executed', import.meta.url), '1'); return { ok: true }; }\n");
     const srvShadow = createHttpSurfaceServer({
       dir: dirSh, host: '127.0.0.1', port: 0,
-      executor: async () => { executed = true; return { ok: true }; },
+      executorModule: shadowExecutor,
     });
     const stSh = await srvShadow.start();
     try {
@@ -623,7 +630,7 @@ test('[M-W2-2] & [L-W2-1](a)(c) escalate_multi_party fails closed on actuate + h
       assert.equal(sh.status, 200);
       assert.equal(sh.body.code, 'HTTP_SHADOW_OBSERVED');
       assert.equal(sh.body.shadow, true);
-      assert.equal(executed, false);
+      assert.equal(existsSync(executedFlag), false);
     } finally {
       await srvShadow.stop();
       rmSync(dirSh, { recursive: true, force: true });

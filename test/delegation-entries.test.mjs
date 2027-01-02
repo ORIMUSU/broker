@@ -10,7 +10,7 @@ import {createGuard} from '../src/guard.mjs';
 import {createEvidence} from '../src/evidence.mjs';
 import {createPlacement} from '../src/placement.mjs';
 import {createRegistry} from '../src/registry.mjs';
-import {createDiscordWebhookSink} from '../src/webhook-sink.mjs';
+import {createDiscordWebhookSink} from '../src/delegated-sink.mjs';
 import {sha256} from '../src/canon.mjs';
 const base=mkdtempSync(join(process.env.TMPDIR||tmpdir(),'de-'));const kids=[];
 test.after(()=>{for(const k of kids)try{k();}catch{}rmSync(base,{recursive:true,force:true});});

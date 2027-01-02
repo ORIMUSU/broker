@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // guard-metrics: approval-fatigue metrics from Guard evidence logs and Broker actuator journals. Zero dependencies, READ-ONLY (files are
 // only opened for reading; nothing is written, created, locked or sent).
-//   guard-metrics [--json] [--now <ISO time>] <file-or-directory>...
+//   guard-metrics [--json|--prometheus|--otlp] [--now <ISO time>] <file-or-directory>...
 // Inputs: actuator-journal.jsonl (Broker: card / approve / reject / burn / begin / end / git-push-logged lines, each with "at"), the guard-mcp
 // approval receiver journal (card / approve_intent / approve / reject / burn lines with "at" and "chain"; given together with the Broker
 // journal, an approval is counted once, not as both a receiver card and a Broker run) and
@@ -16,7 +16,7 @@ import {fileURLToPath} from 'node:url';
 const HERE=dirname(fileURLToPath(import.meta.url));
 const VERSION=(()=>{try{return JSON.parse(readFileSync(join(HERE,'..','package.json'),'utf8')).version;}catch{return 'unknown';}})();
 const MAX_FILE=64*1024*1024,MAX_FILES=10000,RUBBER_MS=2000;
-const USAGE=`usage: guard-metrics [--json] [--now <ISO time>] <file-or-directory>...
+const USAGE=`usage: guard-metrics [--json|--prometheus|--otlp] [--now <ISO time>] <file-or-directory>...
 
 Approval-fatigue metrics from Guard evidence and Broker actuator journals (read-only).
 
@@ -24,6 +24,8 @@ Approval-fatigue metrics from Guard evidence and Broker actuator journals (read-
                        or a directory holding them (*.jsonl / *.json, up to 3 levels deep;
                        configuration and other non-evidence files are skipped)
   --json               machine-readable JSON instead of the summary table
+  --prometheus         Prometheus text format (0.0.4)
+  --otlp               OpenTelemetry (OTLP/JSON) metrics
   --now <ISO time>     the time used to decide whether a still-pending card has expired (default: now)
   -h, --help           this text
   -v, --version        the version
@@ -37,15 +39,18 @@ class UsageError extends Error{}
 const die=(msg,next)=>{throw new UsageError(`guard-metrics: ${msg}\nNext step: ${next}`);};
 // ---------- arguments
 export function parseArgs(argv){
-  const o={json:false,now:null,paths:[],help:false,version:false};
+  const o={json:false,prometheus:false,otlp:false,now:null,paths:[],help:false,version:false};
   for(let i=0;i<argv.length;i++){const a=argv[i];
     if(a==='-h'||a==='--help')o.help=true;
     else if(a==='-v'||a==='--version')o.version=true;
     else if(a==='--json')o.json=true;
+    else if(a==='--prometheus')o.prometheus=true;
+    else if(a==='--otlp')o.otlp=true;
     else if(a==='--now'){const v=argv[++i];const t=typeof v==='string'?Date.parse(v):NaN;if(!Number.isFinite(t))die('--now needs an ISO time (e.g. 2026-12-12T00:00:00Z).','pass --now <ISO time> or leave it out.');o.now=t;}
     else if(a==='--')o.paths.push(...argv.slice(i+1)),i=argv.length;
     else if(a.startsWith('-'))die(`unknown option ${JSON.stringify(a.slice(0,40))}.`,'run guard-metrics --help for the options.');
     else o.paths.push(a);}
+  if(!o.help&&!o.version&&[o.json,o.prometheus,o.otlp].filter(Boolean).length>1)die('more than one output format.','pass one of --json, --prometheus and --otlp.');
   if(!o.help&&!o.version&&!o.paths.length)die('no input given.','pass an actuator-journal.jsonl, a Guard evidence file or a directory (guard-metrics --help).');
   return o;
 }
@@ -80,7 +85,7 @@ function collect(p,depth,out){let st;try{st=lstatSync(p);}catch(e){die(`cannot r
 /** rows of one file: [{row, src:'journal'|'evidence'}] */
 export function parseText(text,file){
   const rows=[];const t=text.replace(/^\uFEFF/,'');const trimmed=t.trimStart();
-  const take=(o,where)=>{if(!o||typeof o!=='object'||Array.isArray(o)||typeof o.type!=='string')die(`${file}${where}: not a Guard evidence row or actuator journal line.`,'pass only Guard evidence or actuator-journal files.');
+  const take=(o,where)=>{if(o&&typeof o==='object'&&o.type===undefined&&typeof o.hash==='string'&&typeof o.at==='string'&&isRow(o.row))o={...o.row,at:o.row.at??o.at};if(!o||typeof o!=='object'||Array.isArray(o)||typeof o.type!=='string')die(`${file}${where}: not a Guard evidence row or actuator journal line.`,'pass only Guard evidence or actuator-journal files.');
     rows.push({row:o,src:(typeof o.mac==='string'||typeof o.chain==='string')&&typeof o.at==='string'?'journal':'evidence'});};
   if(trimmed.startsWith('[')){let a;try{a=JSON.parse(t);}catch{die(`${file}: not valid JSON.`,'check that the file is a complete JSON array or JSON Lines.');}
     if(!Array.isArray(a))die(`${file}: not a JSON array.`,'pass JSON Lines or a JSON array of rows.');a.forEach((o,i)=>take(o,` row ${i+1}`));return rows;}
@@ -121,8 +126,9 @@ export function computeMetrics(rows,{now=Date.now()}={}){
       // the approval-receiver journal is hash-chained (`chain`), the Broker's journal is HMAC-chained (`mac`)
       if(r.type==='approve'&&rid&&typeof r.chain==='string'&&typeof r.mac!=='string')recvApproved.add(rid);
       if(typeof r.mac==='string'){const gid=typeof r.grant_id==='string'?r.grant_id:null;
-        if(r.type==='grant'&&gid&&!grants.has(gid))grants.set(gid,{max:Number.isInteger(r.max_uses)&&r.max_uses>0?r.max_uses:0,uses:0,revoked:false});
-        else if(r.type==='grant-use'&&gid){const g=grants.get(gid);if(g)g.uses++;}
+        if(r.type==='grant'&&gid&&!grants.has(gid))grants.set(gid,{...(typeof r.parent_grant_id==='string'?{up:r.parent_grant_id}:{}),max:Number.isInteger(r.max_uses)&&r.max_uses>0?r.max_uses:0,uses:0,revoked:false});
+        else if(r.type==='grant-use'&&gid){let g=grants.get(gid);for(let n=0;g&&n<4;n++){g.uses++;g=g.up?grants.get(g.up):null;}}
+        else if(r.type==='grant-release'&&gid&&r.v1===true){let g=grants.get(gid);for(let n=0;g&&n<4;n++){g.uses=Math.max(0,g.uses-1);g=g.up?grants.get(g.up):null;}}
         else if(r.type==='grant-revoke'&&gid){const g=grants.get(gid);if(g)g.revoked=true;}
         else if(r.type==='batch-approve')batches++;
         else if(r.type==='approve'&&rid&&r.via==='batch')viaBatch.add(rid);
@@ -212,6 +218,54 @@ export function renderTable(m){
   if(m.guard_approvals.rows){L.push('');L.push('Guard approval rows');row('rows / denied / expired',`${m.guard_approvals.rows} / ${m.guard_approvals.denied} / ${m.guard_approvals.expired}`);}
   return L.join('\n')+'\n';
 }
+// ---------- Prometheus and OTLP: the same figures as the JSON report, under fixed names and labels
+const PRE='orimusu_broker_';
+/** [{name, help, unit, points:[{labels, value}]}]; a figure with no value is left out */
+function series(m){
+  const S=[];
+  const add=(name,help,points,unit='1')=>{const p=points.filter((x)=>Number.isFinite(x.value));if(p.length)S.push({name:PRE+name,help,unit,points:p});};
+  const one=(name,help,value,unit)=>add(name,help,[{labels:{},value}],unit);
+  const by=(name,help,label,obj,unit='1')=>add(name,help,Object.entries(obj).map(([k,value])=>({labels:{[label]:k},value})),unit);
+  const pick=(o,ks)=>Object.fromEntries(ks.map((k)=>[k,o[k]]));
+  by('input_rows','Rows read.','source',{journal:m.inputs.journal_rows,evidence:m.inputs.evidence_rows});
+  one('cards','Owner cards.',m.cards.total);
+  one('cards_per_day_mean','Owner cards per day with cards.',m.cards.per_day_mean);
+  add('cards_by_op','Owner cards by operation kind.',Object.entries(m.cards.by_op).map(([k,value])=>({labels:{op:opName(k)},value})));
+  by('decisions','Decisions by kind.','decision',pick(m.decisions,['AUTO','APPROVE','DENY']));
+  by('decision_share','Share of each decision kind.','decision',pick(m.decisions.share,['AUTO','APPROVE','DENY']));
+  by('auto_decisions','AUTO decisions by source.','source',Object.fromEntries(['read_audit','git_push_logged','other'].map((k)=>[k,m.decisions.auto_breakdown[k].count])));
+  by('card_outcomes','Owner cards by outcome.','outcome',pick(m.outcomes,['approved','rejected','bad_signature','expired','pending']));
+  one('card_deny_rate','Rejected share of owner cards.',m.outcomes.deny_rate);
+  one('card_expiry_rate','Expired share of owner cards.',m.outcomes.expiry_rate);
+  one('approval_latency_count','Timed approvals.',m.approval_latency_ms.count);
+  by('approval_latency_ms','Time from owner card to approval.','stat',{avg:m.approval_latency_ms.avg,min:m.response_time_ms.min,p50:m.approval_latency_ms.p50,p95:m.approval_latency_ms.p95,max:m.approval_latency_ms.max},'ms');
+  one('approvals_under_2s','Approvals given within 2 s.',m.response_time_ms.under_2s.count);
+  one('approvals_under_2s_rate','Share of timed approvals given within 2 s.',m.response_time_ms.under_2s.rate);
+  by('guard_approval_rows','Guard approval evidence rows.','result',pick(m.guard_approvals,['rows','denied','expired']));
+  by('grants','Grants.','state',pick(m.grants,['registered','revoked','exhausted']));
+  by('grant_uses','Grant uses, budget and runs.','kind',pick(m.grants,['uses','budget','runs']));
+  one('grant_consumption_rate','Grant uses over the granted budget.',m.grants.consumption_rate);
+  one('batches','Batch approvals.',m.batch.batches);
+  one('batched_approvals','Owner cards approved in a batch.',m.batch.approved_via_batch);
+  one('batch_ratio','Share of approvals given in a batch.',m.batch.batch_ratio);
+  by('logged_runs','Logged runs.','kind',pick(m.logged_runs,['git_push','other_kinds']));
+  return S;
+}
+const promLabel=(v)=>String(v).replace(/\\/g,'\\\\').replace(/"/g,'\\"').replace(/\n/g,'\\n');
+const promLabels=(l)=>{const e=Object.entries(l);return e.length?'{'+e.map(([k,v])=>k+'="'+promLabel(v)+'"').join(',')+'}':'';};
+/** Prometheus text exposition format 0.0.4 */
+export function renderPrometheus(m){
+  const L=[];for(const s of series(m)){L.push('# HELP '+s.name+' '+s.help,'# TYPE '+s.name+' gauge');for(const p of s.points)L.push(s.name+promLabels(p.labels)+' '+p.value);}
+  return L.join('\n')+'\n';
+}
+const otlpAttrs=(o)=>Object.entries(o).map(([key,v])=>({key,value:{stringValue:String(v)}}));
+/** OTLP/JSON metrics (ExportMetricsServiceRequest) */
+export function renderOtlp(m,{now=Date.now()}={}){
+  const timeUnixNano=(BigInt(Math.trunc(now))*1000000n).toString(),version=String(m.version);
+  const metrics=series(m).map((s)=>({name:s.name,description:s.help,unit:s.unit,gauge:{dataPoints:s.points.map((p)=>({attributes:otlpAttrs(p.labels),timeUnixNano,
+    ...(Number.isSafeInteger(p.value)?{asInt:String(p.value)}:{asDouble:p.value})}))}}));
+  return {resourceMetrics:[{resource:{attributes:otlpAttrs({'service.name':'orimusu-broker','service.version':version})},scopeMetrics:[{scope:{name:'guard-metrics',version},metrics}]}]};
+}
 export function main(argv,{stdout=process.stdout,stderr=process.stderr}={}){
   try{const o=parseArgs(argv);
     if(o.help){stdout.write(USAGE+'\n');return 0;}
@@ -222,8 +276,8 @@ export function main(argv,{stdout=process.stdout,stderr=process.stderr}={}){
     if(!files.length&&!SKIPPED.length&&!EMPTY.length)die('no *.jsonl or *.json file found in the given directories.','pass the Broker workdir (actuator-journal.jsonl) or a Guard evidence file.');
     if(files.length>MAX_FILES)die('more than 10000 input files.','pass a narrower directory.');
     const rows=[];for(const f of files)rows.push(...parseText(readOnly(f),f));
-    const m=computeMetrics(rows,{now:o.now??Date.now()});
-    stdout.write(o.json?JSON.stringify(m,null,2)+'\n':renderTable(m));return 0;}
+    const now=o.now??Date.now(),m=computeMetrics(rows,{now});
+    stdout.write(o.json?JSON.stringify(m,null,2)+'\n':o.prometheus?renderPrometheus(m):o.otlp?JSON.stringify(renderOtlp(m,{now}))+'\n':renderTable(m));return 0;}
   catch(e){if(e instanceof UsageError){stderr.write(e.message+'\n');return 2;}stderr.write('guard-metrics: internal error ('+String(e&&e.code||'unexpected')+').\nNext step: run again; if it repeats, report the command line (not the log contents).\n');return 2;}
 }
 // run as a program (also through an npm bin symlink), not when imported by a test

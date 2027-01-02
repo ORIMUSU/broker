@@ -15,6 +15,7 @@ import {storeUsage} from '../src/mcp/store-usage-prod.mjs';
 import {ownerClear} from '../src/mcp/owner-clear-prod.mjs';
 import {hintFor} from '../src/mcp/hints.mjs';
 import {SERVER_VERSION} from '../src/mcp/tool-table.mjs';
+import {readFileSync} from 'node:fs';
 const USAGE=`usage: mcp-shell-admin <command> <arguments>   (manual admin commands of the guard-mcp shell; paths are absolute)
 
   release-stale-lock <config-path>     remove the single-instance lock left by a crashed shell (refused while the shell runs)
@@ -22,14 +23,14 @@ const USAGE=`usage: mcp-shell-admin <command> <arguments>   (manual admin comman
   owner-clear <config-path> <statement-file> <signature-file>
                                        clear a blocked re-request with the owner's signed IMMUNE-CLEAR-v1 statement
   -h, --help                           this text
-  -v, --version                        print the version
+  -v, --version                        print the shell version and the package version
 
 A refusal prints one code line on stderr and exits 2; "guard-mcp --explain <CODE>" prints its cause and next step.
 See docs/MCP-QUICKSTART.md, sections 6 "Config file" and 8 "Errors and fixes".
 `;
 const argv=process.argv.slice(2);
 if(argv.length===1&&(argv[0]==='--help'||argv[0]==='-h')){process.stdout.write(USAGE);process.exit(0);}
-if(argv.length===1&&(argv[0]==='--version'||argv[0]==='-v')){process.stdout.write(`mcp-shell-admin ${SERVER_VERSION}\n`);process.exit(0);}
+if(argv.length===1&&(argv[0]==='--version'||argv[0]==='-v')){const pkgVersion=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;process.stdout.write(`mcp-shell-admin ${SERVER_VERSION} (package ${pkgVersion})\n`);process.exit(0);}
 const r=argv[0]==='owner-clear'
   ?await runOwnerClear(argv,{load:loadConfigForStartup,readInput:readInputFile,clear:ownerClear})
   :runAdmin(argv,{load:loadConfigForStartup,release:releaseStaleLock,usage:storeUsage});

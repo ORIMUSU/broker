@@ -227,3 +227,54 @@ test('guard-metrics: grant consumption rate, batch ratio and approval latency fr
   assert.deepEqual(m.approval_latency_ms,{count:3,avg:3000,p50:3000,p95:5000,max:5000});
   assert.deepEqual(m.logged_runs,{git_push:0,other_kinds:1});
 });
+
+test('chained delegation: runs only while every link from the root down narrows',async()=>{
+  const A=toy('http.request');const acts=new Map([['http.request',A]]);
+  const root=D({conditions:[{fact:'chars',cmp:'le',value:20}]});
+  const kid=(o={})=>D({delegator:'agent:a1',agent:'agent:b2',parent:delegationSha(root),target:{kind:'counter',id_pattern:'counter:team-*'},conditions:[{fact:'chars',cmp:'le',value:10}],expires_at:'2026-12-19T00:00:00Z',...o});
+  const child=kid();const s=setup({acts,dels:[root,child]});
+  const req=(d)=>({request_id:RID(),agent:'agent:b2',op_kind:'http.request',delegation_sha:delegationSha(d),args:{to:'counter:team-1',text:'hi'}});
+  const b2={uid:AGENT_UID+1};
+  assert.equal((await s.e.prepare(req(child),b2)).verdict,'PREPARED');
+  for(const [o,code] of [[{target:{kind:'counter',id_pattern:'*'}},'DELEGATION_CHAIN_WIDENS'],[{conditions:[{fact:'chars',cmp:'le',value:30}]},'DELEGATION_CHAIN_WIDENS'],[{conditions:[]},'DELEGATION_CHAIN_WIDENS'],
+    [{expires_at:'2026-12-21T00:00:00Z'},'DELEGATION_CHAIN_WIDENS'],[{delegator:'owner:s'},'DELEGATION_CHAIN_BAD']]){
+    const w=kid(o);s.store.set(delegationSha(w),w);
+    assert.equal((await s.e.request(req(w),b2)).reason,code,JSON.stringify(o));
+    assert.equal((await s.e.prepare(req(w),b2)).reason,code);
+  }
+  const strict={...root,approval:'card'};const loose=kid({parent:delegationSha(strict)});
+  s.store.set(delegationSha(strict),strict);s.store.set(delegationSha(loose),loose);
+  assert.equal((await s.e.request(req(loose),b2)).reason,'DELEGATION_CHAIN_WIDENS');
+  // a chain of five
+  let top=child;for(let i=0;i<3;i++){const nx={...top,parent:delegationSha(top),delegator:'agent:b2'};s.store.set(delegationSha(nx),nx);top=nx;}
+  assert.equal((await s.e.request(req(top),b2)).reason,'DELEGATION_CHAIN_TOO_DEEP');
+  const g=G({agent:'agent:b2'});await s.e.grantAdd(signed(g));
+  assert.equal((await s.e.request({...req(child),grant_id:g.grant_id},b2)).outcome,'DELIVERED');
+  // the root is taken away while the target is being resolved
+  const resolve0=A.resolveTarget;A.resolveTarget=(r)=>{s.store.delete(delegationSha(root));return resolve0(r);};
+  assert.equal((await s.e.request({...req(child),grant_id:g.grant_id,args:{to:'counter:team-1',text:'yo'}},b2)).reason,'DELEGATION_PARENT_MISSING');
+  assert.equal(A.calls,1);
+});
+
+test('chained grant: bounded by its parent, spends from it and ends with it',async()=>{
+  const A=toy('http.request');const acts=new Map([['http.request',A]]);
+  const s=setup({acts});
+  const p=G({max_uses:3,max_bytes:10});await s.e.grantAdd(signed(p));
+  const sub=(o={})=>G({parent_grant_id:p.grant_id,target_pattern:'counter:team-1*',max_uses:2,max_bytes:10,expires_at:new Date(T0+3600000).toISOString(),...o});
+  const why=async(g)=>{try{await s.e.grantAdd(signed(g));return 'ok';}catch(e){return e.code;}};
+  assert.equal(await why(sub({parent_grant_id:'ab'.repeat(16)})),'GRANT_PARENT_MISSING');
+  for(const o of [{max_uses:4},{max_bytes:11},{target_pattern:'counter:*'},{expires_at:new Date(T0+3*3600000).toISOString()}])assert.equal(await why(sub(o)),'GRANT_CHAIN_WIDENS',JSON.stringify(o));
+  const noBound=sub();delete noBound.max_bytes;assert.equal(await why(noBound),'GRANT_CHAIN_WIDENS');
+  const c1=sub(),c2=sub();assert.equal(await why(c1),'ok');assert.equal(await why(c2),'ok');
+  assert.equal((await useGrant(s.e,c1.grant_id)).outcome,'DELIVERED');
+  assert.equal((await useGrant(s.e,c1.grant_id)).outcome,'DELIVERED');
+  assert.equal((await useGrant(s.e,c2.grant_id)).outcome,'DELIVERED');
+  const s2=setup({acts,dir:s.dir});
+  assert.equal(s2.e.grantList().grants.find((x)=>x.grant_id===p.grant_id).uses,3);
+  assert.equal((await useGrant(s2.e,c2.grant_id)).reason,'GRANT_BUDGET_EXHAUSTED');
+  const q=G();await s2.e.grantAdd(signed(q));const under=G({parent_grant_id:q.grant_id,max_uses:1});await s2.e.grantAdd(signed(under));
+  s2.e.grantRevoke({grant_id:q.grant_id});
+  assert.equal((await useGrant(s2.e,under.grant_id)).reason,'GRANT_REVOKED');
+  const row=s2.e.grantList().grants.find((x)=>x.grant_id===under.grant_id);
+  assert.deepEqual([row.parent_grant_id,row.state],[q.grant_id,'revoked']);
+});

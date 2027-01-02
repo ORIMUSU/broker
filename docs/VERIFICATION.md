@@ -1,5 +1,7 @@
 # Verification scope
 
+`0.8.0-rc1` was verified offline on Linux; see [GUARANTEE-BOUNDARIES.md](GUARANTEE-BOUNDARIES.md) and [WAVE1-MATRIX-REPORT.md](WAVE1-MATRIX-REPORT.md). This page keeps the records of earlier versions.
+
 The frozen 0.1.0-preview.1 package was built from a source checkpoint in a private development repository (not included here). Rebuilding that checkpoint twice reproduces the exact package SHA-256 `709691519c8cf91743188eaa2a65b0978c36df3fc02e7e8d4a961603cf9fc441`.
 
 Later Broker evidence and the tested Broker runtime source are recorded in the same private repository. They are separate from the bundled Guard package. The recorded shared-host, non-production run used distinct OS users, a Broker-only dummy credential, authenticated local IPC and real local file mutations. Credential-file access from Admission was denied; normal DENIED/UNRESOLVED paths sent no Broker requests. Restart/replay checks and a bounded application canary scan passed in that record. This summary is based on a review of those retained records; physical qualification was not rerun for it.

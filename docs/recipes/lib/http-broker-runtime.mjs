@@ -1,5 +1,5 @@
 // Local runtime shared by the LangGraph-style (03) and OpenAI Agents SDK-style (04) recipes.
-// Starts the real ORIMUSU Broker v0.6.0-rc2 loopback HTTP API ("guard http-serve") on 127.0.0.1 with a
+// Starts the real ORIMUSU Broker v0.8.0-rc1 loopback HTTP API ("guard http-serve") on 127.0.0.1 with a
 // practice workspace, and loads the real zero-dependency JS SDK from the Broker tree (read-only import).
 // The executor is a SIMULATED payments ledger on local disk (lib/practice-executor.mjs).
 import { spawn } from 'node:child_process';
@@ -31,10 +31,15 @@ export async function startHttpBroker({ workDir, preset = 'logged' }) {
   const gate = readJson(gatePath);
   gate.classes['payments/stripe_refund'] = 'APPROVE';
   writeJson(gatePath, gate, 0o600);
+  const executor = join(RECIPES_DIR, 'lib', 'practice-executor.mjs');
+  // with an MCP upstream configured, HTTP also obeys the gate pin
+  r = guard(bin, ['pin', 'mcp', '--dir', ws]);
+  if (r.status !== 0) throw new Error('pin mcp failed: ' + r.stderr + r.stdout);
+  r = guard(bin, ['pin', 'http', '--dir', ws, '--executor', executor]);
+  if (r.status !== 0) throw new Error('pin http failed: ' + r.stderr + r.stdout);
 
   const ledger = join(workDir, 'practice-ledger', 'http-ledger.jsonl');
   mkdirSync(join(workDir, 'practice-ledger'), { recursive: true, mode: 0o700 });
-  const executor = join(RECIPES_DIR, 'lib', 'practice-executor.mjs');
   const tokenFile = join(workDir, 'http-token.json');
   const child = spawn(process.execPath, [bin, 'http-serve', '--dir', ws, '--port', '0', '--token-file', tokenFile, '--executor', executor, '--json'], {
     stdio: ['ignore', 'pipe', 'pipe'],
